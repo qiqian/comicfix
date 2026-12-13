@@ -88,3 +88,75 @@ def black_edges(pages, vertical) -> list[int]:
             if b:
                 return [a, b]
     return [0, 0]
+
+
+def _paper_end(light, tint):
+    """白纸带上有灰尘或压缩杂点时，找到画面整片开始的那一列。没有明确起点返回 0。"""
+    paper = np.median(light[0])
+    if paper < 244 or np.median(tint[0]) > 8:
+        return 0
+    marks = (light < paper - 28) | (tint > 34)
+    plain = ((light.mean(axis=1) >= paper - 8) & (marks.mean(axis=1) <= .035)
+             & ((light < 110).mean(axis=1) <= .01))
+    blocked = np.flatnonzero(~plain)
+    if not blocked.size or not blocked[0]:
+        return 0
+    end = int(blocked[0])
+    # 起点之后必须是成片的画面。零星笔画接着又是白纸，说明仍在页边内，不猜。
+    if marks[end:end+4].mean(axis=1).max() < .06:
+        return 0
+    from scipy import ndimage
+    # 连着画面的笔尖、清楚的短线和图案都保留。只放过小杂点，以及发虚、
+    # 四周全是白纸的淡墨痕。它们是扫描脏迹，不是画面。
+    labels, count = ndimage.label(marks[:end+1], structure=np.ones((3, 3)))
+    speck, smear = max(4, light.shape[1] // 230), light.shape[1] // 24
+    for index, (deep, along) in enumerate(ndimage.find_objects(labels, max_label=count), 1):
+        if deep.start >= end:
+            continue
+        rim = slice(deep.start, min(deep.stop, end)), along   # 不含画面起点那一列
+        spot = labels[rim] == index
+        faint = light[rim][spot].min() >= 110 and tint[rim][spot].max() <= 34
+        if deep.stop > end:
+            # 画面边上一两列淡淡的毛边可以去掉，两列以上的深色笔尖要留。
+            if end - deep.start >= (3 if faint else 2):
+                end = deep.start
+            continue
+        depth, width = deep.stop - deep.start, along.stop - along.start
+        # 墨痕只沿页边浅浅一层。彩色的、向页内伸得较深的，都按画面保留。
+        if depth > speck or width > (smear if faint else speck):
+            end = deep.start
+    return end
+
+
+def _pale_copy(light, tint):
+    """最外一列只是相邻一列与白纸的混色时返回真。含有自己的笔迹就保留。"""
+    edge, inner = 255 - light[0], 255 - light[1]
+    dark = inner > 128
+    if dark.sum() < 24 or tint[:2].max() > 40:
+        return False
+    share = edge[dark].mean() / inner[dark].mean()
+    # 正常画面相邻两列深浅接近。只有明显整列变淡才可能是扫描或缩放留下的混色。
+    if not .04 <= share <= .65:
+        return False
+    # 变淡要出现在几乎所有深色处，不能只是某一块图案恰好在这里结束。
+    faint = edge[dark] <= .80 * inner[dark]
+    if faint.mean() < .93:
+        return False
+    extra = edge - np.maximum(inner, 255 - light[2]) * max(share, .35) > 64
+    runs = np.flatnonzero(np.diff(np.r_[False, extra, False])).reshape(-1, 2)
+    return not runs.size or (np.diff(runs).max() <= max(4, len(edge) // 160) and extra.mean() <= .03)
+
+
+def clear_rim(page, vertical, first, cut):
+    """在已确认的白边之后，再去掉带杂点的白纸和一列淡化边。只增不减，不确定就维持原值。"""
+    axis = int(vertical)
+    length, room = page.size[1-axis], page.size[axis]
+    reach = min(32, max(8, length // 58))
+    if page.mode != "RGB" or length < 256 or room < 4 * (cut + reach + 1):
+        return cut
+    pixels = _rows(page, vertical, first, cut + reach + 6)[cut:].astype(np.int16)
+    light, tint = pixels.mean(axis=2), np.ptp(pixels, axis=2)
+    end = _paper_end(light, tint)
+    if end > reach:
+        end = 0
+    return cut + end + int(_pale_copy(light[end:], tint[end:]))

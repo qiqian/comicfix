@@ -178,7 +178,7 @@ class BackfillTests(TestCase):
             self.assertEqual(check.call_count, 2)
 
     def test_previous_pair_scan_marker_is_reused_after_ui_upgrade(self):
-        for version in ("pairs-1", "pairs-2"):
+        for version in pairscan.PREVIOUS_VERSIONS:
             with self.subTest(version=version):
                 with self.workspace.use() as db, db.conn:
                     db.conn.execute("""INSERT OR REPLACE INTO pair_scans
