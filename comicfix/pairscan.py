@@ -11,8 +11,9 @@ from .pages import PACKAGES, regular_size, typical_size
 from .vision import advice
 
 
-# 仅在需要重新计算接缝时升级。补查入口与方向确认保护沿用已完成的检测。
-VERSION = "pairs-1"
+# 窄画格检测只补查仍有未复核配对的旧书，已完成的检查照常有效。
+PREVIOUS_VERSION = "pairs-1"
+VERSION = "pairs-2"
 STRONG_SEAM = .65
 
 
@@ -61,7 +62,7 @@ def install(conn):
     conn.execute(f"""CREATE TEMP VIEW review_candidates AS SELECT coalesce(q.pair_anchor,q.name) AS name, q.*,
         EXISTS(SELECT 1 FROM pair_scans s JOIN files f USING(path_key)
                WHERE s.path_key=q.path_key AND s.sha256=f.sha256
-               AND s.version='{VERSION}' AND s.available=1)
+               AND s.version IN ('{PREVIOUS_VERSION}','{VERSION}') AND s.available=1)
         AND NOT EXISTS(SELECT 1 FROM pair_unchecked u WHERE u.path_key=q.path_key AND u.name=q.name)
         AS pair_checked
         FROM questions q WHERE q.confirmed_at IS NOT NULL OR q.pair_info IS NOT NULL OR (
@@ -89,13 +90,24 @@ def install(conn):
         WHERE p.id IS NULL OR (a.id IS NOT NULL AND b.id IS NOT NULL)""")
 
 
+def _unreviewed_pairs(conn, pk):
+    return conn.execute("""SELECT pair_anchor,partner,id FROM questions
+        WHERE path_key=? AND model=? AND pair_info IS NOT NULL AND confirmed_at IS NULL
+          AND precheck='waiting' AND review_reason='' AND review_sending=0
+          AND review_until<=unixepoch() AND review_token IS NULL""", (pk, PREVIOUS_VERSION))
+
+
 def needed(db, path, sha):
     from .ledger import key
     if not db.precheck_enabled or path.suffix.lower() not in PACKAGES:
         return False
     with db.guard:
-        return not db.conn.execute("""SELECT 1 FROM pair_scans WHERE path_key=? AND sha256=?
-            AND version=?""", (key(path), sha, VERSION)).fetchone()
+        pk = key(path)
+        row = db.conn.execute("SELECT version FROM pair_scans WHERE path_key=? AND sha256=?",
+                              (pk, sha)).fetchone()
+        if row and row[0] == PREVIOUS_VERSION:
+            return _unreviewed_pairs(db.conn, pk).fetchone() is not None
+        return not row or row[0] != VERSION
 
 
 def invalidate_page(conn, pk, name):
@@ -149,7 +161,7 @@ def publish(db, pk, result, *, preserve=False):
     if not preserve:
         conn.execute("""DELETE FROM questions WHERE path_key=? AND pair_info IS NOT NULL
             AND precheck='waiting' AND review_until<=unixepoch() AND review_sending=0""", (pk,))
-    result.published = _activate(db, pk, result.matches)
+    result.published = _activate(db, pk, result.matches, refresh=preserve)
     if result.order is not None:
         inbox_order.publish(conn, pk, result.order)
     # 合并计数只扣掉被配对替代的单页。双转向时，第二页仍独立显示。
@@ -161,7 +173,7 @@ def publish(db, pk, result, *, preserve=False):
     return result.published
 
 
-def _activate(db, pk, matches):
+def _activate(db, pk, matches, *, refresh=False):
     """同一页只出现一次。保留被其他组合占用的相邻边，用户否决时可立即递补。"""
     from .ledger import now
     conn = db.conn
@@ -170,22 +182,40 @@ def _activate(db, pk, matches):
                 for name in row if name}
     active = set(map(tuple, conn.execute("""SELECT pair_anchor,partner FROM questions
         WHERE path_key=? AND pair_info IS NOT NULL""", (pk,))))
-    reserved = {name for pair in active for name in pair}
     occupied.update(r[0] for r in conn.execute("""SELECT name FROM questions WHERE path_key=?
         AND spread_edit>0""", (pk,)))
     occupied.update(r[0] for r in conn.execute("""SELECT name FROM edits WHERE path_key=?
         AND replaced_by IS NULL AND accepted_at IS NULL""", (pk,)))
     rejected = set(map(tuple, conn.execute("SELECT first,second FROM pair_rejections WHERE path_key=?", (pk,))))
+    # 仅让这次仍命中的旧待办参与重排。若胜出则保留原 ID，换边时才转为备选。
+    reconsider = {}
+    if refresh and active:
+        occupied.update(r[0] for r in conn.execute("""SELECT name FROM questions WHERE path_key=?
+            AND (review_until>unixepoch() OR review_sending=1)""", (pk,)))
+        seen = {(m["first"], m["second"]) for m in matches}
+        reconsider = {(a, b): qid for a, b, qid in _unreviewed_pairs(conn, pk)
+                      if (a, b) in seen and (a, b) not in rejected and not occupied.intersection((a, b))}
+        active.difference_update(reconsider)
+    reserved = {name for pair in active for name in pair}
+
+    def priority(m):
+        # 接近的分数维持原建议，避免轻微波动造成待办来回切换。
+        return m["score"] + (.05 if (m["first"], m["second"]) in reconsider else 0.)
+
     rows = []
-    for item in sorted(matches, key=lambda m: -m["score"]):
+    for item in sorted(matches, key=priority, reverse=True):
         a, b = item["first"], item["second"]
         if a in occupied or b in occupied or (a, b) in rejected or (a, b) in active:
             continue
         if a in reserved or b in reserved:
+            if (a, b) in reconsider:
+                conn.execute("DELETE FROM questions WHERE id=?", (reconsider[a, b],))
             conn.execute("INSERT OR IGNORE INTO pair_alternatives VALUES(?,?,?,?)",
                          (pk, a, b, json.dumps(item, ensure_ascii=False)))
             continue
         reserved.update((a, b))
+        if (a, b) in reconsider:
+            continue
         conn.execute("""UPDATE questions SET review_token=NULL,review_until=0,review_sending=0
             WHERE path_key=? AND name IN (?,?) AND confirmed_at IS NULL AND review_token IS NOT NULL""", (pk, a, b))
         rows.append((pk, "\0pair:" + a, float(item["score"]), VERSION, now(),

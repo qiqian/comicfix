@@ -25,11 +25,47 @@ def spread():
     return canvas.crop((300, 0, 600, 450)), canvas.crop((0, 0, 300, 450))
 
 
+def narrow_panel(rows=(20, 29, 34, 47, 56, 61), *, other=None, shift=0, margin=0):
+    # 画格只伸入右页 6 列，再往里是大片空白和另一格的竖框。
+    right = Image.new("L", (256, 256), 255)
+    left = right.copy()
+    draw = ImageDraw.Draw(right)
+    draw.rectangle((28, 3, 248, 235), outline=0, width=2)
+    draw.ellipse((65, 70, 200, 175), fill=64)
+    for y in rows:
+        draw.line((margin, y, margin+5, y), fill=0)
+    draw = ImageDraw.Draw(left)
+    draw.rectangle((8, 10, 204, 246), outline=0, width=2)
+    draw.rectangle((20, 65, 100, 180), fill=80)
+    for y in rows if other is None else other:
+        draw.line((205, y+shift, 255, y+shift), fill=0)
+    return right, left
+
+
 def compare(first, second, **options):
     return pairmodel.match(pairmodel.features(first), pairmodel.features(second), **options)
 
 
 class PairModelTests(unittest.TestCase):
+    def test_narrow_panel_at_physical_edge_survives_margin_detection(self):
+        right, left = narrow_panel(shift=1, margin=2)
+        for first, second, rtl in ((right, left, True), (left, right, False)):
+            result = compare(first, second, rtl=rtl)
+            self.assertGreater(result["score"], pairscan.STRONG_SEAM)
+            self.assertEqual((result["reverse"], result["vertical"]), (rtl, False))
+        vertical = compare(*(p.transpose(Image.Transpose.TRANSPOSE) for p in (right, left)))
+        self.assertTrue(vertical["vertical"])
+        self.assertTrue(vertical["reverse"])
+
+    def test_narrow_panel_needs_separate_irregular_strokes_inside_frame(self):
+        for options in (dict(rows=(20, 21, 22, 59, 60, 61)),  # 仅有上下框
+                        dict(rows=(24, 29, 34, 39, 44, 49)),  # 周期排线
+                        dict(rows=(20, 22, 24, 26, 28, 52)),  # 一簇密集的点
+                        dict(other=(20, 25, 38, 43, 52, 61)),  # 框内笔迹错开
+                        dict(margin=9)):  # 离真实页边太远
+            with self.subTest(options=options):
+                self.assertIsNone(compare(*narrow_panel(**options)))
+
     def test_horizontal_order_and_vote(self):
         a, b = spread()
         self.assertEqual(a.size, (300, 450))

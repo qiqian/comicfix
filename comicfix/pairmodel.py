@@ -37,6 +37,54 @@ def features(image):
 class Edge:
     profiles: np.ndarray
     metrics: np.ndarray
+    fragment: np.ndarray | None
+
+
+def _fragment(x):
+    """窄画格有时只伸到邻页一小截，整页估白边会直接跨过它。保留实际外沿的笔迹。"""
+    # 只允许跳过几列纯纸，不向页内搜寻恰好相似的分格框。
+    active = np.flatnonzero((x[:, :6] > .12).sum(axis=0) >= 6)
+    if not active.size:
+        return None
+    start = active[0]
+    profile = x[:, start:start+2].mean(axis=1)
+    ink = np.flatnonzero(profile > .12)
+    if not (6 <= ink.size <= 64 and 18 <= ink[-1] - ink[0] <= 112):
+        return None
+    # 忽略纸色差异，限制特别粗的框线对结果的影响。
+    return np.clip(profile - .04, 0, .52)
+
+
+def _fragment_score(a, b):
+    """比较同一小段内的画线、转折和位置。空白或只有上下框相同不算跨页。"""
+    if a is None or b is None:
+        return 0.
+
+    def similarity(x, y):
+        return float(2 * (x @ y) / (x @ x + y @ y + .001))
+
+    best = 0.
+    for shift in (0, -1, 1, -2, 2):
+        x = a[2:-2]
+        y = b[2+shift:_SIDE-2+shift]
+        fit = similarity(x, y)
+        if fit < .77:
+            continue
+        slope = similarity(np.diff(x), np.diff(y))
+        if slope < .60:
+            continue
+        # 首末两条往往是画框，框内还要有多处独立、非等间隔的笔迹相接。
+        common = (x > .10) & (y > .10)
+        groups = np.flatnonzero(np.diff(np.r_[False, common, False])).reshape(-1, 2)
+        if len(groups) < 5 or np.ptp(np.diff(groups[:, 0])) < 3:
+            continue
+        # 密集网点在阈值附近反复穿越，不能把这些小起伏当成多条轮廓。
+        if np.count_nonzero(groups[1:, 0] - groups[:-1, 1] >= 3) < 2:
+            continue
+        inner = slice(groups[0, 1]+2, groups[-1, 0]-2)
+        if similarity(x[inner], y[inner]) >= .54:
+            best = max(best, (fit + slope) / 2 - .012 * abs(shift))
+    return best
 
 
 @lru_cache(maxsize=32)
@@ -70,7 +118,7 @@ def _edge(page, angle, vertical, trailing):
                       float(extent[margin:margin+4].max() - extent[margin+4:margin+12].mean()),
                       float((mid > .08).reshape(8, 32).mean(1).max()),
                       float((mid > .08).reshape(8, 32).mean(1).min())], dtype=np.float32)
-    return Edge(taps.reshape(len(taps), -1, 2).mean(axis=-1), stats)
+    return Edge(taps.reshape(len(taps), -1, 2).mean(axis=-1), stats, _fragment(x))
 
 
 _IDX = np.arange(8, 120)
@@ -179,6 +227,14 @@ def _match(first, second, angles, rtl, weights, bias, fixed=(False, False)):
     for pair, vertical, reverse, ratio in _hypotheses(first, second, angles, rtl):
         if any(angle and locked for angle, locked in zip(pair, fixed)):
             continue
+        # 局部证据只支持尺寸相近且朝向已知的组合，不据此推断另一页要旋转。
+        if pair == angles and ratio >= .97:
+            x = _edge(first, pair[0], vertical, not reverse)
+            y = _edge(second, pair[1], vertical, reverse)
+            local = _fragment_score(x.fragment, y.fragment)
+            if local and (best is None or local > best["score"]):
+                best = dict(score=local, angles=list(pair), vertical=vertical, reverse=reverse,
+                            reason=("纵向" if vertical else "横向") + "窄画格内多处笔画在页边接续，请检查跨页")
         v = _vector(first, second, pair, vertical, reverse)
         if v[3] < .025 or v[15] >= 1:
             continue

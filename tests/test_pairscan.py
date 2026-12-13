@@ -60,6 +60,59 @@ class BookScanTests(TestCase):
     def scan(self):
         return self.engine.process(self.path, apply=True)
 
+    def legacy_pair(self):
+        self.book()
+        with patch.object(pairmodel, "match", side_effect=[None, hint(score=.714)]):
+            self.scan()
+        with self.db.conn:
+            self.db.conn.execute("UPDATE pair_scans SET version='pairs-1'")
+            self.db.conn.execute("UPDATE questions SET model='pairs-1' WHERE pair_info IS NOT NULL")
+        old, = history.records(self.db, "inbox")
+        self.assertEqual(old["pair"]["names"], ["10.png", "2.png"])
+        return old["id"]
+
+    def test_old_unreviewed_pair_can_lose_to_stronger_neighbor_on_rescan(self):
+        old_id = self.legacy_pair()
+        before = digest(self.path)
+        with patch.object(pairmodel, "match", side_effect=[hint(score=.814), hint(score=.714)]):
+            self.assertEqual(self.scan().action, "matched")
+        best, = history.records(self.db, "inbox")
+        self.assertEqual(best["pair"]["names"], ["2.png", "1.png"])
+        self.assertNotEqual(best["id"], old_id)
+        self.assertEqual(self.scan().action, "skipped")
+        # 换边不等于否决。若新建议被否决，旧建议仍能递补。
+        history.dismiss_pair(self.db, best["id"])
+        alternative, = history.records(self.db, "inbox")
+        self.assertEqual(alternative["pair"]["names"], ["10.png", "2.png"])
+        self.assertEqual(digest(self.path), before)
+
+    def test_old_pair_keeps_id_for_small_score_difference(self):
+        old_id = self.legacy_pair()
+        with patch.object(pairmodel, "match", side_effect=[hint(score=.73), hint(score=.714)]):
+            self.assertEqual(self.scan().action, "matched")
+        kept, = history.records(self.db, "inbox")
+        self.assertEqual(kept["id"], old_id)
+        self.assertEqual(self.scan().action, "skipped")
+
+    def test_old_pair_claimed_during_scan_cannot_be_displaced(self):
+        old_id = -self.legacy_pair()  # 待办使用负数 ID，直接查 questions 时还原数据库主键。
+        with self.db.conn:
+            self.db.conn.execute("UPDATE questions SET precheck='manual' WHERE id=?", (old_id,))
+        self.assertEqual(self.scan().action, "skipped")
+        with self.db.conn:
+            self.db.conn.execute("UPDATE questions SET precheck='waiting' WHERE id=?", (old_id,))
+
+        def claim(*args, **kwargs):
+            with self.db.conn:
+                self.db.conn.execute("""UPDATE questions SET review_token='test',review_until=unixepoch()+300
+                    WHERE id=?""", (old_id,))
+            return hint(score=.96 if args[0].shape[0] == 201 else .714)
+
+        with patch.object(pairmodel, "match", side_effect=claim):
+            self.assertEqual(self.scan().action, "matched")
+        row, = self.db.conn.execute("SELECT id,review_token FROM questions WHERE pair_info IS NOT NULL")
+        self.assertEqual(tuple(row), (old_id, "test"))
+
     def test_spine_first_both_normal_and_manual_override_persists(self):
         self.book("ltr", ("10", "1", "2"), epub=True)
         before = digest(self.path)
