@@ -31,7 +31,8 @@ class Window:
         base = ttk.Frame(host, padding=18)
         base.pack(fill="both", expand=True)
         ttk.Label(base, text="漫画朝向校正", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
-        ttk.Label(base, style="Subtle.TLabel", text="添加国漫、日漫、美漫中的目录或文件。自动跳过 PDF 和已处理的页面，模型升级后重查存疑页。").pack(anchor="w", pady=(4, 12))
+        tip = "选择目录或文件。新书完整检查朝向和拼接，旧书自动补查遗漏的拼接，跳过已完成的书和 PDF。"
+        ttk.Label(base, style="Subtle.TLabel", text=tip).pack(anchor="w", pady=(4, 12))
         tools = ttk.Frame(base)
         tools.pack(fill="x")
         self.controls = []

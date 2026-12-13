@@ -149,19 +149,22 @@ def _hypotheses(first, second, angles, rtl):
                 yield pair, vertical, reverse, ratio
 
 
-def match(first, second, angles=(0, 0), *, rtl=True):
+def match(first, second, angles=(0, 0), *, rtl=True, fixed=(False, False)):
     """按阅读顺序比较一对。分数只用于候选排序，绝不据此写回。"""
-    return _match(first, second, angles, rtl, _WEIGHTS, _BIAS)
+    return _match(first, second, angles, rtl, _WEIGHTS, _BIAS, fixed)
 
 
-def _match(first, second, angles, rtl, weights, bias):
+def _match(first, second, angles, rtl, weights, bias, fixed=(False, False)):
     if first is None or second is None or np.array_equal(first.image, second.image):
         return None
     angles = tuple(int(a) % 360 for a in angles)
     if len(angles) != 2 or any(a % 90 for a in angles):
         raise ValueError("需要两页各自的直角旋转量")
+    angles = tuple(0 if locked else angle for locked, angle in zip(fixed, angles, strict=True))
     best = None
     for pair, vertical, reverse, ratio in _hypotheses(first, second, angles, rtl):
+        if any(angle and locked for angle, locked in zip(pair, fixed)):
+            continue
         v = _vector(first, second, pair, vertical, reverse)
         if v[3] < .025 or v[15] >= 1:
             continue

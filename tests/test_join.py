@@ -209,6 +209,9 @@ class JoinTest(TestCase):
             self.assertEqual(history.count(db, "inbox"), 3)
             self.assertEqual(history.count(db, "kept"), 0)
             merged, former = history.records(db, "all")
+            kept, = json.loads(merged["join_info"])["prior_kept"]
+            self.assertEqual(kept["name"], "2.png")
+            self.assertTrue(kept["confirmed_at"])
             self.assertTrue(former["absorbed"])
             self.assertEqual(former["replaced_by"], merged["id"])
             a, b, _ = history.join_comparison(merged)

@@ -18,6 +18,7 @@ from comicfix.vision import Detector
 
 LABELS = {
     "skipped": "已核验跳过", "matched": "相同内容跳过",
+    "supplemented": "已补查拼接", "unavailable": "无法核实页序",
     "checked": "原样保留", "corrected": "替换完成", "recovered": "恢复完成记录",
     "pending": "待恢复记录", "error": "失败", "known": "已记录", "new": "未匹配",
 }
@@ -47,7 +48,7 @@ def _log(fp, payload):
 
 def run(args, db, paths, log, home, backups, workspace, stop, progress, say, factory):
     counts = Counter()
-    pages = turns = review = supplemented = 0
+    pages = turns = review = 0
     applying = args.action == "apply"
     engine = Engine(db, home, backups, None)
     model = None
@@ -111,9 +112,12 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
                 if not args.quiet:
                     say(f"[{index}/{len(paths)}] {path}")
                 result = engine.process(path, apply=True, verify=args.verify, progress=progress, stop=stop)
-            counts[result.action] += 1
-            data = {"path": str(path), "action": result.action, "reused": result.reused}
             pairs = result.pairs
+            action = result.action
+            if action == "matched" and pairs is not None:
+                action = "unavailable" if pairs.unavailable else "supplemented"
+            counts[action] += 1
+            data = {"path": str(path), "action": action, "reused": result.reused}
             paired = 0
             if pairs is not None:
                 paired = pairs.published
@@ -148,10 +152,9 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
                         say(f"  {LABELS[result.action]}，{r.pages} 页，{summary}")
                     for name, angle in r.changes.items():
                         say(f"    {name}  顺时针 {angle}°")
-            elif not args.quiet:
+            elif not args.quiet and pairs is None:
                 say("  " + LABELS[result.action])
             if result.action == "matched":
-                supplemented += int(pairs is not None)
                 review += paired
                 committed(path, 0)
             _log(log, data)
@@ -166,7 +169,7 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
                 db.error(path, message)
             if model_failed:
                 raise
-        if args.limit and sum(counts.values()) - counts["skipped"] - counts["matched"] + supplemented >= args.limit:
+        if args.limit and sum(counts.values()) - counts["skipped"] - counts["matched"] >= args.limit:
             break
     say("，".join(f"{LABELS[k]} {v}" for k, v in sorted(counts.items())))
     extra = ""

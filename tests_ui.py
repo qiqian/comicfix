@@ -16,7 +16,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from comicfix import history, jobs, neighbors, pairscan, spread
+from comicfix import history, jobs, neighbors, pairscan, precheck, spread
 from comicfix.engine import Engine
 from comicfix.ledger import Ledger, stamp
 from comicfix.pages import Report
@@ -742,22 +742,58 @@ def check(root, app_class):
                     app.close()
                     wait(lambda: app.closed)
 
-        # 只走临时书库和本机测试桥。扫描时可保留明确正向页，旋转仅生成建议。
+        # 已登记的旧书首次选中时自动补查拼接，第二次跳过。启动和补查都保留既有确认。
+        recheck_state = base / "拼接回查"
+        prior_book = review / "拼接回查.cbz"
+        with ZipFile(prior_book, "w") as archive:
+            for i, data in enumerate(originals):
+                archive.writestr(f"{i}.png", data)
+        with closing(Ledger(recheck_state / "records.sqlite3")) as db:
+            db.finish(prior_book, stamp(prior_book), digest(prior_book), "checked",
+                      Report(pages=2, review={"0.png": {}, "1.png": {}}))
+            kept, edit = history.records(db, "inbox")
+            history.accept(db, kept["id"])
+            approved = history.repair(Engine(db, base, None, None), base, edit["id"], 90)
+            history.accept(db, approved)
+            db.remember([str(folder)])
+        saved_book = prior_book.read_bytes()
+        app = open_test(recheck_state, precheck=True)
+        panel, run = app.review, app.run
+        try:
+            wait(lambda: app.worker.is_alive() and not panel.busy and not panel.live_running)
+            assert not panel.total and not app.waiting_count and run.targets == [str(folder)]
+            detect.device = "窗口补查自测"
+            app.detector_factory = lambda device: detect
+            run.clear()
+            assert not run.targets and run.start_button.instate(["disabled"])
+            run.start()
+            assert not run.busy
+            run.add([prior_book])
+            with patch.object(pairscan, "scan", wraps=pairscan.scan) as scan_pairs:
+                for _ in range(2):
+                    assert run.start_button.instate(["!disabled"])
+                    run.start_button.invoke()
+                    assert run.busy and run.start_button.instate(["disabled"])
+                    wait(lambda: not run.busy)
+                    assert "校正已完成" in run.status.get(), run.log.get("1.0", "end")
+                    scan_pairs.assert_called_once()
+                    assert scan_pairs.call_args.args[1] == prior_book
+                    assert prior_book.read_bytes() == saved_book
+            assert run.targets == [str(prior_book)]
+            with app.workspace.use() as db:
+                assert not db.resume() and not history.count(db, "inbox")
+                assert history.records(db, "accepted")[0]["id"] == approved
+                assert history.records(db, "kept")[0]["id"] == kept["id"]
+                assert jobs.status(db) == (0, 0, "")
+        finally:
+            app.close()
+            wait(lambda: app.closed)
+        assert prior_book.read_bytes() == saved_book
+
+        # 旧版本已退回的拼接疑点仍可手工处理。在临时库模拟旧版状态，启动不再自动退回。
         if sys.platform == "win32":
-            # 新版只在桌面第一次启动退回已确认的单页。重开时仅保留尚未处理的拼接疑点。
-            recheck_state = base / "拼接回查"
-            prior_book = review / "拼接回查.cbz"
-            with ZipFile(prior_book, "w") as archive:
-                for i, data in enumerate(originals):
-                    archive.writestr(f"{i}.png", data)
             with closing(Ledger(recheck_state / "records.sqlite3")) as db:
-                db.finish(prior_book, stamp(prior_book), digest(prior_book), "checked",
-                          Report(pages=2, review={"0.png": {}, "1.png": {}}))
-                kept, edit = history.records(db, "inbox")
-                history.accept(db, kept["id"])
-                approved = history.repair(Engine(db, base, None, None), base, edit["id"], 90)
-                history.accept(db, approved)
-            saved_book = prior_book.read_bytes()
+                assert precheck.reopen_spreads_once(db) == 2
             for turn in (1, 2):
                 app = open_test(recheck_state, precheck=True)
                 panel = app.review
@@ -782,7 +818,6 @@ def check(root, app_class):
                     assert window.images[1].tobytes() == panel.images[0].rotate(-90, expand=True).tobytes()
                     if turn == 1:
                         assert_pending(2)
-                        assert "回查拼接" in app.run.live.get()
                         def review_request(method, **params):
                             return request(method, params, state=recheck_state, home=base, library=base)
                         scan_id = review_request("status")["scan_id"]

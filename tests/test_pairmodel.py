@@ -53,6 +53,18 @@ class PairModelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(a, b, angles=(0, 37))
 
+    def test_fixed_pages_never_rotate_even_with_old_hints_and_mixed_shapes(self):
+        a, b = spread()
+        r = compare(a, b, angles=(90, 90), fixed=(True, True))
+        self.assertEqual(r["angles"], [0, 0])
+        self.assertFalse(r["vertical"])
+        b = b.transpose(Image.Transpose.ROTATE_90)
+        r = compare(a, b, angles=(90, 90), fixed=(True, False))
+        self.assertEqual(r["angles"], [0, 90])
+        locked = compare(a, b, angles=(90, 90), fixed=(True, True))
+        if locked is not None:
+            self.assertEqual(locked["angles"], [0, 0])
+
     def test_both_sideways_pages_keep_orientation_hint(self):
         a, b = spread()
         for first, second, rtl in ((a, b, True), (b, a, False)):

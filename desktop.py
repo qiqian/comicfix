@@ -2053,8 +2053,7 @@ class App:
             # 窗口存续期间共用同一连接，避免在网络盘上为每次点击重新打开数据库。
             db = self.resources.enter_context(self.workspace.use())
             with db.guard:
-                reopened = precheck.reopen_spreads_once(db) if self.workspace.precheck else 0
-                return db.resume(), history.count(db, "inbox"), job_counts(db), precheck.waiting(db), reopened
+                return db.resume(), history.count(db, "inbox"), job_counts(db), precheck.waiting(db)
         self.restore = self.review.pool.submit(read)
         def display():
             if self.closing:
@@ -2063,7 +2062,7 @@ class App:
                 self.root.after(60, display)
                 return
             try:
-                targets, pending, status, waiting, reopened = self.restore.result()
+                targets, pending, status, waiting = self.restore.result()
             except Exception as exc:
                 self.run.live.set(f"无法读取上次进度，{exc}")
                 self.show_job_error(exc)
@@ -2078,8 +2077,6 @@ class App:
                     self.run.add(targets)
                     if self.run.targets:
                         self.run.status.set("已载入上次未完成的任务，点击“开始校正”继续")
-                if reopened:
-                    self.run.live.set(f"本次启动已将 {reopened} 页退回待处理，仅回查拼接。可在聊天中说「复核漫画」。")
             else:
                 self.job_changed.set()
         self.root.after(50, display)

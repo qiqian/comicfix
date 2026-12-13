@@ -11,6 +11,7 @@ from .pages import PACKAGES
 from .vision import advice
 
 
+# 仅在需要重新计算接缝时升级。补查入口与方向确认保护沿用已完成的检测。
 VERSION = "pairs-1"
 
 
@@ -81,7 +82,17 @@ def invalidate_page(conn, pk, name):
         conn.execute(f"DELETE FROM {table} WHERE path_key=? AND (first=? OR second=?)", (pk, name, name))
 
 
-def publish(db, pk, result):
+def supplement(db, path, signature, result):
+    """只发布补查结果。调用方持有库锁和事务，书版本变化时不能清空或替换原进度。"""
+    from .ledger import key
+    pk = key(path)
+    current = db.current(path, signature)
+    if not current or current["sha256"] != result.sha256 or db.queued(path) or db.pending(path):
+        raise ValueError("补查时本书状态已变化")
+    return publish(db, pk, result, preserve=True)
+
+
+def publish(db, pk, result, *, preserve=False):
     """在与 files 同一个事务提交。扫描期间新的人工决定或入队页优先。"""
     conn = db.conn
     pinned = conn.execute("SELECT rtl FROM reading_preferences WHERE path_key=?", (pk,)).fetchone()
@@ -89,7 +100,16 @@ def publish(db, pk, result):
         return 0  # 检测过程中用户切换方向，下次补查。
     if not conn.execute("SELECT 1 FROM files WHERE path_key=? AND sha256=?", (pk, result.sha256)).fetchone():
         raise ValueError("拼接检测时原书版本已变化")
-    if conn.execute("SELECT 1 FROM pair_scans WHERE path_key=? AND rtl<>?", (pk, result.rtl)).fetchone():
+    if preserve and result.matches:
+        # 扫描途中用户可以确认方向。已失效的试转不能覆盖新决定或标成检测完成。
+        _, _, joined, _, _, fixed = _context(db, pk, result.sha256)
+        for pair in result.matches:
+            if any(name in joined or (name in fixed and angle)
+                   for name, angle in zip(pair["names"], pair["angles"], strict=True)):
+                raise ValueError("检测期间本书出现了新的方向确认或拼接操作，请稍后重新扫描")
+    # 明确改选阅读方向时，左右已互换，允许重新比较该接缝。
+    if pinned and conn.execute("SELECT 1 FROM pair_scans WHERE path_key=? AND rtl<>?", (pk, result.rtl)).fetchone():
+        preserve = False
         conn.execute("DELETE FROM pair_rejections WHERE path_key=?", (pk,))
     conn.execute("INSERT OR REPLACE INTO pair_scans VALUES(?,?,?,?,?,?)",
                  (pk, result.sha256, VERSION, result.rtl, result.source, not result.unavailable))
@@ -102,8 +122,9 @@ def publish(db, pk, result):
     if result.unavailable:
         return 0
     # 只刷新本书的配对建议。过期的取图令牌不能提交给其他建议。
-    conn.execute("""DELETE FROM questions WHERE path_key=? AND pair_info IS NOT NULL
-        AND precheck='waiting' AND review_until<=unixepoch() AND review_sending=0""", (pk,))
+    if not preserve:
+        conn.execute("""DELETE FROM questions WHERE path_key=? AND pair_info IS NOT NULL
+            AND precheck='waiting' AND review_until<=unixepoch() AND review_sending=0""", (pk,))
     result.published = _activate(db, pk, result.matches)
     result.combined = conn.execute('''SELECT count(*) FROM questions q WHERE q.path_key=?
         AND q.pair_info IS NULL AND q.confirmed_at IS NULL AND EXISTS(
@@ -138,7 +159,7 @@ def _activate(db, pk, matches):
             continue
         reserved.update((a, b))
         conn.execute("""UPDATE questions SET review_token=NULL,review_until=0,review_sending=0
-            WHERE path_key=? AND name IN (?,?) AND review_token IS NOT NULL""", (pk, a, b))
+            WHERE path_key=? AND name IN (?,?) AND confirmed_at IS NULL AND review_token IS NOT NULL""", (pk, a, b))
         rows.append((pk, "\0pair:" + a, float(item["score"]), VERSION, now(),
                      "waiting" if db.precheck_enabled else "manual", a, b, json.dumps(item, ensure_ascii=False)))
     conn.executemany("""INSERT INTO questions
@@ -204,18 +225,29 @@ def _context(db, pk, sha):
         saved = conn.execute("SELECT report FROM results WHERE sha256=?", (sha,)).fetchone()
         evidence = json.loads(saved["report"])["review"] if saved else {}
         if not conn.execute("SELECT 1 FROM files WHERE path_key=? AND sha256=?", (pk, sha)).fetchone():
-            return pinned, {n: advice(d)[1] for n, d in evidence.items()}, set(), [], evidence
+            return pinned, {n: advice(d)[1] for n, d in evidence.items()}, set(), [], evidence, set()
         angles = dict(conn.execute("""SELECT name,suggestion FROM questions WHERE path_key=?
                       AND pair_info IS NULL AND confirmed_at IS NULL AND suggestion<>0""", (pk,)))
+        # 已保留、已接受或恢复的方向以现书为准，仍可与相邻页组成跨页。
+        fixed = {r[0] for r in conn.execute("""SELECT name FROM questions WHERE path_key=?
+                 AND pair_info IS NULL AND (confirmed_at IS NOT NULL OR spread_edit IS NOT NULL)""", (pk,))}
         joined, previous = set(), []
-        for row in conn.execute(_SELECT + " WHERE e.path_key=? AND e.join_info IS NOT NULL", (pk,)):
-            if not row["other_book"]:
+        for row in conn.execute(_SELECT + """ WHERE e.path_key=?
+                AND (e.join_info IS NOT NULL OR e.replaced_by IS NULL)""", (pk,)):
+            if row["other_book"]:
+                continue
+            if row["accepted_at"] is not None and row["replaced_by"] is None:
+                fixed.add(row["name"])
+            if row["join_info"]:
                 joined.add(row["name"])
                 detail = json.loads(row["join_info"])
                 if not detail["vertical"] and row["accepted_at"]:
                     a, b = detail["positions"]
                     previous.append(a > b)
-        return pinned, angles, joined, previous, evidence
+        for name in fixed:
+            angles.pop(name, None)
+            evidence.pop(name, None)
+        return pinned, angles, joined, previous, evidence, fixed
 
 
 def _direction(pinned, declared, previous, edges, compare):
@@ -297,7 +329,7 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
     from .rotation import prepare_image
     from .spread import _order
 
-    pinned, angles, joined, previous, evidence = _context(db, key(path), sha)
+    pinned, angles, joined, previous, evidence, fixed = _context(db, key(path), sha)
     if report:
         for name in report.rechecked or ():
             evidence.pop(name, None)
@@ -345,6 +377,8 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                     and all(evidence.get(n, {}).get("guess") == sum(turns) for n in edge)
                     and 0 in turns and sum(turns) in (90, 270)):
                 turns = (sum(turns),) * 2
+            if a in fixed or b in fixed:
+                return pairmodel.match(x, y, turns, rtl=rtl, fixed=(a in fixed, b in fixed))
             return pairmodel.match(x, y, turns, rtl=rtl)
 
         rtl, why = _direction(pinned, declared, previous, edges, compare)
@@ -362,7 +396,8 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                 if match and a not in evidence and b not in evidence and match["score"] < .65:
                     match = None
                 if match:
-                    match = _upright(z, a, b, match, evidence, detect)
+                    if a not in fixed and b not in fixed:
+                        match = _upright(z, a, b, match, evidence, detect)
                     names, turns = [a, b], list(match["angles"])
                     if match["reverse"]:
                         names.reverse()

@@ -42,7 +42,7 @@ _CANDIDATES = """
 
 @serialized
 def reopen_spreads_once(db):
-    """只由桌面启动调用。回查和完成标记一起提交，不读漫画、不重置未提交的 AI 令牌。"""
+    """旧版回查迁移，保留供兼容性测试构造历史状态。新版启动和扫描都不调用。"""
     con = db.conn
     if con.execute("PRAGMA user_version").fetchone()[0] >= 2:
         return 0

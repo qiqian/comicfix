@@ -210,7 +210,7 @@ class Ledger:
             # 老客户端已取的图片继续沿用原截止时间，不提前重发。
             self.conn.execute("ALTER TABLE questions ADD COLUMN review_sending INTEGER NOT NULL DEFAULT 0")
         # NULL 为普通候选，0 为已保留页的拼接回查，正数关联已写回的编辑。
-        # 建列不触发回查。只有桌面窗口首次启动才登记已有记录。
+        # 兼容旧版留下的回查，升级和启动均不再撤销已有确认。
         if "spread_edit" not in {c[1] for c in self.conn.execute("PRAGMA table_info(questions)")}:
             self.conn.execute("ALTER TABLE questions ADD COLUMN spread_edit INTEGER")
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS spread_link ON questions(spread_edit)"
@@ -377,6 +377,11 @@ class Ledger:
         pk = key(path)
         with self.conn:
             prior = self.conn.execute("SELECT sha256,stamp FROM files WHERE path_key=?", (pk,)).fetchone()
+            # 同一册只缺拼接结果时，与普通扫描共用完成标记，无需重建单页进度或新增操作记录。
+            if (action == "matched" and pairs is not None and prior and prior[0] == sha
+                    and prior[1] == signature and not self.pending(path)):
+                pairscan.supplement(self, path, signature, pairs)
+                return
             manual = report.manual if report else None
             saved = report
             same_hash_recheck = False
@@ -389,6 +394,13 @@ class Ledger:
                     # 拼接参数只在操作记录保存一份，去重报告不保留已删除的两页或队列明细。
                     saved = replace(report, manual=None)
                 for item in items:
+                    if item.get("removed") and item.get("join_info"):
+                        # 合并后只保留最终页。原页曾被确认保留的时间、来源随拼接记录保存。
+                        kept = [dict(row) for row in self.conn.execute("""SELECT name,confirmed_at,precheck
+                            FROM questions WHERE path_key=? AND name IN (?,?) AND confirmed_at IS NOT NULL
+                            AND pair_info IS NULL""", (pk, item["name"], item["removed"]))]
+                        if kept:
+                            item["join_details"]["prior_kept"] = kept
                     pairscan.invalidate_page(self.conn, pk, item["name"])
                     if item.get("removed"):
                         pairscan.invalidate_page(self.conn, pk, item["removed"])
@@ -459,7 +471,7 @@ class Ledger:
                     # 单页旋转会改变实际接边，下次选中这本书时补查。
                     self.conn.execute("UPDATE pair_scans SET version='' WHERE path_key=?", (pk,))
             if pairs is not None:
-                pairscan.publish(self, pk, pairs)
+                pairscan.publish(self, pk, pairs, preserve=bool(prior and prior[0] == sha))
             event = self.conn.execute("INSERT INTO history(path,action,original,output,backup,recorded_at) "
                                       "VALUES (?,?,?,?,?,?)",
                                       (str(path), "manual" if manual else action, original or sha, sha,
