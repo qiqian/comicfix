@@ -174,6 +174,58 @@ class BookScanTests(TestCase):
         self.assertIsNone(row["pair"])
         self.assertEqual((row["name"], row["suggestion"]), ("1.png", 90))
 
+    def test_weak_seam_does_not_hide_sideways_second_page_after_joint_detection(self):
+        self.book(names=("1", "2"), epub=True)
+        # 第一页原向，未到强正立门槛。第二页和临时合图都建议右转。
+        self.engine.detector = lambda im: (Decision(0, 0, .82) if im.width == 201 else
+                                           Decision(90, 90, .98))
+        before = digest(self.path)
+        with patch.object(pairmodel, "match", return_value=hint(score=.4625)):
+            result = self.scan()
+        self.assertEqual(result.pairs.checked, 1)
+        self.assertEqual(result.pairs.matches, [])
+        row, = history.records(self.db, "inbox")
+        self.assertEqual((row["name"], row["suggestion"], row["pair"]), ("2.png", 90, None))
+        self.assertEqual(digest(self.path), before)
+        self.assertEqual(self.scan().action, "skipped")
+
+    def test_shared_turn_filter_preserves_supported_and_mixed_pairs(self):
+        match = dict(hint(score=.4625), vertical=True, angles=[270, 270])
+        unsupported = pairscan._unsupported_shared_turn
+        left = {"a": 270}
+        self.assertTrue(unsupported("a", "b", match, left, {}))
+        self.assertFalse(unsupported("a", "b", dict(match, score=.94), left, {}))
+        self.assertFalse(unsupported("a", "b", dict(match, angles=[270, 0]), left, {}))
+        self.assertFalse(unsupported("a", "b", match, {"a": 270, "b": 270}, {}))
+        self.assertFalse(unsupported("a", "b", match, left, {"b": dict(guess=270, score=.75)}))
+
+    def test_search_partner_can_confirm_just_its_single_turn(self):
+        self.book(names=("10", "2"), epub=True)
+        sha = digest(self.path)
+        match = dict(first="10.png", second="2.png", names=["2.png", "10.png"],
+                     angles=[90, 90], vertical=True, score=.4625, reason="试拼")
+        self.db.finish(self.path, stamp(self.path), sha, "checked",
+                       Report(pages=2, review={"2.png": dict(deferred_angle=90)}),
+                       pairs=pairscan.Result(sha, True, "default", [match]))
+        original, = history.records(self.db, "inbox")
+        hit, = history.records(self.db, "inbox", " 2.PNG ")
+        self.assertEqual((hit["id"], hit["pair"], hit["guess"]), (original["id"], match, 0))
+        self.assertEqual((hit["name"], hit["partner"], hit["single_turns"]), ("2.png", "10.png", {"2.png": 90}))
+        self.assertEqual(history.records(self.db, "inbox", ".png"), [original])
+        self.assertEqual(history.preview_row(self.db, hit)["name"], "2.png")
+        with self.assertRaises(ValueError):
+            history.preview_row(self.db, dict(hit, name="3.png"))
+        with self.assertRaises(ValueError):
+            jobs.enqueue_pair_turn(self.db, dict(hit, name="3.png"), 90)
+        self.assertEqual(history.records(self.db, "inbox"), [original])
+        jobs.enqueue_pair_turn(self.db, hit, 90)
+        queued, = self.db.conn.execute("SELECT * FROM repair_queue")
+        self.assertEqual((queued["name"], queued["angle"], queued["partner"]), ("2.png", 90, None))
+        self.assertEqual(tuple(self.db.conn.execute("SELECT first,second FROM pair_rejections").fetchone()),
+                         ("10.png", "2.png"))
+        self.assertEqual(history.count(self.db, "inbox"), 0)
+        self.assertEqual(digest(self.path), sha)
+
     def test_pair_turn_preserves_partner_and_rolls_back_if_queue_fails(self):
         self.book(names=("1", "2"))
         sha = digest(self.path)

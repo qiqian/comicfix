@@ -13,6 +13,7 @@ from .vision import advice
 
 # 仅在需要重新计算接缝时升级。补查入口与方向确认保护沿用已完成的检测。
 VERSION = "pairs-1"
+STRONG_SEAM = .65
 
 
 @dataclass
@@ -333,6 +334,19 @@ def _upright(z, a, b, match, evidence, detect):
                 reason="邻页拼合后画面横放，建议整体转正并纵向拼接")
 
 
+def _unsupported_shared_turn(a, b, match, angles, evidence):
+    """弱接缝不能靠一张横放的单页，把另一张也带着转。按正文顺序核对，先于左右交换。"""
+    first, second = match["angles"]
+    if match["score"] >= STRONG_SEAM or first != second or first not in (90, 270):
+        return False
+    singles = (angles.get(a, 0), angles.get(b, 0))
+    if singles.count(0) != 1 or not any(t in (90, 270) for t in singles):
+        return False
+    # 另一半即使未达到单页建议门槛，也可能有与合图一致的独立方向证据。
+    other = evidence.get((a, b)[singles.index(0)], {})
+    return not (first in singles and other.get("guess") == first and other.get("score", 0) >= .70)
+
+
 def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None):
     """扫描所有有效相邻边，不要求任一页先被方向检测器选中。"""
     from .ledger import key
@@ -403,12 +417,12 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                 match = compare((a, b), rtl)
                 result.checked += 1
                 # 方向完全明确的两页也检查。没有任何单页疑点时，要求更强的连续证据。
-                if match and a not in evidence and b not in evidence and match["score"] < .65:
+                if match and a not in evidence and b not in evidence and match["score"] < STRONG_SEAM:
                     match = None
                 if match:
                     if a not in fixed and b not in fixed:
                         match = _upright(z, a, b, match, evidence, detect)
-                        if not match:
+                        if not match or _unsupported_shared_turn(a, b, match, angles, evidence):
                             continue
                     names, turns = [a, b], list(match["angles"])
                     if match["reverse"]:

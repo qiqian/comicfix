@@ -337,6 +337,60 @@ def check(root, app_class):
                 app.close()
                 wait(lambda: app.closed)
 
+        # 已经入库的弱配对。按文件名定位第二页，或直接在侧栏只接受该页的转向。
+        for search_partner in (False, True):
+            single_state = base / f"单页建议{search_partner}"
+            book = review / f"单页建议{search_partner}.cbz"
+            names = ["0.png", "1.png", "moe-008081.png"]
+            with ZipFile(book, "w") as archive:
+                for n, name in enumerate(names):
+                    archive.writestr(name, originals[n % 2])
+            sha = digest(book)
+            pair = dict(first=names[1], second=names[2], names=names[2:0:-1],
+                        angles=[90, 90], vertical=True, score=.4625, reason="试拼")
+            with closing(Ledger(single_state / "records.sqlite3")) as db:
+                db.finish(book, stamp(book), sha, "checked",
+                          Report(pages=3, review={names[2]: dict(deferred_angle=90)}),
+                          pairs=pairscan.Result(sha, True, "default", [pair]))
+            with patch("comicfix.history.repair_batch", repair_batch):
+                app = open_test(single_state)
+                panel, window = app.review, app.review.inline
+                try:
+                    wait(lambda: not panel.busy and window.pages)
+                    assert panel.total == 1 and "单页建议右 90°" in window.labels[2]
+                    assert not window.side_accept[2].winfo_manager()
+                    if search_partner:
+                        panel.search.set("8081")
+                        panel.load()
+                        wait(lambda: not panel.busy and window.pages and window.pages.names[1] == names[2])
+                        values = panel.table.item(panel.table.selection()[0], "values")
+                        assert values[1] == names[2] and values[3] == "右 90°"
+                        assert window.suggested_order() == (1, 0) and window.angles == [0, 0, 0]
+                        rotate()
+                        button = window.accept
+                    else:
+                        window.rotate_buttons[0].invoke()
+                        assert not window.side_accept[0].winfo_manager()
+                        window.rotate_buttons[2].invoke()
+                        button = window.side_accept[2]
+                    assert button.winfo_manager() and button.instate(["!disabled"])
+                    with app.workspace.use() as db:
+                        assert history.count(db, "inbox") == 1
+                        assert not db.conn.execute("SELECT 1 FROM repair_queue").fetchone()
+                    assert digest(book) == sha
+                    button.invoke()
+                    wait(lambda: not panel.busy and panel.total == 0 and "后台写回完成" in app.job_text.get())
+                    with ZipFile(book) as archive:
+                        assert [archive.read(name) for name in names[:2]] == list(originals[:2])
+                        assert Image.open(BytesIO(archive.read(names[2]))).size == (20, 14)
+                    with app.workspace.use() as db:
+                        record, = history.records(db, "accepted")
+                        assert record["name"] == names[2] and record["total"] == 90
+                        assert not history.count(db, "joined")
+                finally:
+                    app.close()
+                    wait(lambda: app.closed)
+
         # 左右按钮始终选择屏幕上的对应一侧。EPUB 正文顺序故意与文件名排序不同。
         browse_state = base / "翻页测试"
         browse_book = review / "正文.epub"
@@ -536,7 +590,7 @@ def check(root, app_class):
                 window = compare()
                 wait(lambda: not window.poll_id and not window.redraw)
                 assert [int(c.grid_info()["column"]) for c in window.canvases] == [2, 1, 0]
-                assert all([btn["text"] for btn in group.winfo_children() if "转" in btn["text"]]
+                assert all([btn["text"] for btn in group.grid_slaves() if "转" in btn["text"]]
                            == ["右转90°"] for group in window.turns)
                 for i, count in enumerate((2, 1, 3)):
                     for _ in range(count):

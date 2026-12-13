@@ -25,13 +25,16 @@ def enqueue(db, edit_id, angle, *, accept_after=False):
 
 @serialized
 def enqueue_pair_turn(db, preview, angle):
-    """一次提交否决配对、释放另一页并只旋转中图。失败则保留原待办。"""
+    """一次提交否决配对、释放另一页并只旋转选中页。失败则保留原待办。"""
     from . import pairscan
 
     if (not preview.get("pair") or preview["id"] >= 0 or type(angle) is not int
             or angle not in (90, 180, 270)):
         raise ValueError("请先试转配对中的当前页")
-    pk, name, partner = preview["path_key"], preview["name"], preview["partner"]
+    pk, name = preview["path_key"], preview["name"]
+    first, second = preview["pair"]["first"], preview["pair"]["second"]
+    if {name, preview["partner"]} != {first, second}:
+        raise ValueError("所选页面与配对不符，请刷新")
     with db.conn as conn:
         source = history._neighbor_record(db, Path(preview["path"]), name)
         if any(source[k] != preview[k] for k in ("path_key", "current_stamp", "current_sha")):
@@ -40,15 +43,15 @@ def enqueue_pair_turn(db, preview, angle):
             raise ValueError("本书正在写回，请稍后再试")
         pair = conn.execute("""SELECT id FROM questions WHERE id=? AND path_key=?
             AND pair_anchor=? AND partner=? AND confirmed_at IS NULL""",
-            (-preview["id"], pk, name, partner)).fetchone()
+            (-preview["id"], pk, first, second)).fetchone()
         if pair:
-            # 中图即将改变方向，旧角度的候补接缝不能再占用它。另一页仍可参与递补。
+            # 选中页即将改变方向，旧角度的候补接缝不能再占用它。另一页仍可参与递补。
             conn.execute("DELETE FROM pair_alternatives WHERE path_key=? AND ? IN (first,second)", (pk, name))
             pairscan.dismiss(db, pair["id"])
         elif not conn.execute("SELECT 1 FROM pair_rejections WHERE path_key=? AND first=? AND second=?",
-                              (pk, name, partner)).fetchone():
+                              (pk, first, second)).fetchone():
             raise ValueError("配对已变化，请刷新")
-        # AI 恰好在试转期间放行这对时，仍允许提交，前提是中图没有新的配对。
+        # AI 恰好在试转期间放行这对时，仍允许提交，前提是选中页没有新的配对。
         if conn.execute("SELECT 1 FROM questions WHERE path_key=? AND ? IN (pair_anchor,partner)",
                         (pk, name)).fetchone():
             raise ValueError("此页已有新配对，请刷新")

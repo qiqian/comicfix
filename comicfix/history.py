@@ -116,12 +116,27 @@ _SELECT = f"""
 # 负数 ID 与已发生的修改区分。待复核页还未写回，页码和对照图都取自当前文件。
 _QUESTION_SELECT = f"""
     SELECT {_DIRECTION},e.pair_info,e.partner,-e.id AS id, NULL AS event, e.path_key, e.name, e.guess, e.score, e.model,
+           CASE WHEN e.pair_info IS NOT NULL THEN
+             (SELECT s.suggestion FROM questions s WHERE s.path_key=e.path_key AND s.name=e.name
+              AND s.confirmed_at IS NULL AND s.spread_edit IS NULL AND s.suggestion<>0) END AS anchor_turn,
+           CASE WHEN e.pair_info IS NOT NULL THEN
+             (SELECT s.suggestion FROM questions s WHERE s.path_key=e.path_key AND s.name=e.partner
+              AND s.confirmed_at IS NULL AND s.spread_edit IS NULL AND s.suggestion<>0) END AS partner_turn,
            e.guess AS raw_guess, e.priority, e.suggestion, {_review_fields("e")},
            0 AS angle, 0 AS total, e.confirmed_at AS accepted_at, NULL AS replaced_by,
            h.path, 'question' AS action, e.opened_at AS recorded_at, h.path AS backup,
            h.path AS basis, h.sha256 AS basis_sha, h.sha256 AS original, h.sha256 AS output,
            h.sha256 AS current_sha, h.stamp AS current_stamp
 """ + _QUESTIONS
+
+
+def focus_pair(row, name):
+    """仅切换配对的显示中心。记录 ID、正文顺序和试拼方案始终以原配对为准。"""
+    if not row.get("pair") or name not in (row["name"], row["partner"]):
+        raise ValueError("所选页面不在当前配对中")
+    if name == row["name"]:
+        return row
+    return dict(row, name=name, partner=row["name"])
 
 
 @serialized
@@ -140,8 +155,12 @@ def records(db: Ledger, mode="pending", search="", limit=100, offset=0) -> list[
             chunk = records(db, part, search, limit, offset)
             if part == "review":
                 # review 直接查询保留原始判断。列表只显示已核验的建议角度。
-                for row in chunk:
+                term = search.strip().casefold()
+                for i, row in enumerate(chunk):
                     row["guess"] = row["suggestion"]
+                    if (row.get("pair") and term and term not in row["name"].casefold()
+                            and term in row["partner"].casefold()):
+                        chunk[i] = focus_pair(row, row["partner"])
             rows.extend(chunk)
             offset = 0
             if limit > 0:
@@ -154,6 +173,9 @@ def records(db: Ledger, mode="pending", search="", limit=100, offset=0) -> list[
     for record in db.conn.execute(query, (*values, limit, offset)):
         row = dict(record)
         row["pair"] = json.loads(row["pair_info"]) if row.get("pair_info") else None
+        if row["pair"]:
+            turns = ((row["name"], row.pop("anchor_turn")), (row["partner"], row.pop("partner_turn")))
+            row["single_turns"] = {name: angle for name, angle in turns if angle}
         if mode in ("important", "optional", "kept"):
             row["guess"] = row["suggestion"]
         row["time"] = datetime.fromisoformat(row["recorded_at"]).astimezone().strftime("%Y-%m-%d %H:%M")
@@ -198,10 +220,11 @@ def preview_row(db, row):
             return dict(row, **dict(current))
     with db.guard:
         fresh = db.conn.execute(_QUESTION_SELECT + " WHERE e.id=?", (-row["id"],)).fetchone()
-        if not fresh or row["path_key"] != fresh["path_key"] or row["name"] != fresh["name"]:
+        if (not fresh or row["path_key"] != fresh["path_key"] or row.get("pair_info") != fresh["pair_info"]
+                or {row["name"], row.get("partner")} != {fresh["name"], fresh["partner"]}):
             raise ValueError("此页已有新结果，请刷新记录")
         pending = db.pending(Path(fresh["path"]))
-        source = _other_page_source(db, fresh, pending) if pending else None
+        source = _other_page_source(db, dict(fresh, name=row["name"]), pending) if pending else None
     if source:
         signature = stamp(source)
         if not pending["backup"] and signature != fresh["current_stamp"]:
