@@ -125,6 +125,12 @@ class BubbleTests(TestCase):
                 self.assertIsNone(self.check(paired(fault=fault)))
         self.reader._glyphs.assert_not_called()
 
+    def test_deskewed_ocr_keeps_original_tilt(self):
+        self.reader._read.return_value = read("呀呀呀呀!!")
+        for slope in (.22, -.22):
+            result = self.check(paired(slope))
+            self.assertAlmostEqual(result["skew"], np.degrees(np.arctan(abs(slope))), delta=.5)
+
     def test_pair_requires_same_repeat_count_and_clear_reverse_margin(self):
         for second in (read("呀呀呀!!"), read("呀呀呀呀!"), read("呀呀呀呀!!", .88),
                        read("呀呀呀呀!!", other=.83), (("呀呀呀呀!!", .99), ("！！", .2))):

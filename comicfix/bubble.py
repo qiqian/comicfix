@@ -7,6 +7,8 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
+from .lettering import SLANTED
+
 
 def _marks(ink, pairs):
     """在候选正向中查找末尾的叹号，沿竖笔中心线预测圆点的位置。"""
@@ -167,8 +169,13 @@ def bubble_direction(reader, page, boxes):
             if result:
                 if found and found[0][0] != turns:
                     return None
-                found.append((turns, *result))
+                # 双叹号在复读前已扶正，权重仍按原图中叹号的实际斜率计算。
+                slope = np.mean([mark[3] for mark in pairs])
+                found.append((turns, *result, abs(float(np.degrees(np.arctan(slope))))))
     if found:
-        return dict(kind="bubble", angle=90*found[0][0], lines=len(found),
-                    chars=sum(v[1] for v in found), score=round(min(v[2] for v in found), 4),
-                    glyph=round(float(np.mean([v[3] for v in found])), 4))
+        evidence = dict(kind="bubble", angle=90*found[0][0], lines=len(found),
+                        chars=sum(v[1] for v in found), score=round(min(v[2] for v in found), 4),
+                        glyph=round(float(np.mean([v[3] for v in found])), 4))
+        if min(v[4] for v in found) >= SLANTED:
+            evidence["skew"] = round(min(v[4] for v in found), 1)
+        return evidence

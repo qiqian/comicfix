@@ -6,7 +6,7 @@ import unicodedata
 import numpy as np
 from PIL import Image, ImageOps
 
-from .lettering import _expand
+from .lettering import _expand, line_skew, skew_rank
 
 
 def _letters(text):
@@ -73,7 +73,7 @@ def _read_column(reader, page, box):
             return None
     elif (min(score, check) < .88 or glyph < .40 or votes.mean(0).argmax() != 0):
         return None
-    return dict(kind="vertical", angle=angle, lines=1, chars=len(letters),
+    return dict(kind="vertical", angle=angle, lines=1, chars=len(letters), skew=line_skew(crop, len(letters)),
                 score=round(min(score, check, strength), 4), glyph=round(glyph, 4))
 
 
@@ -168,4 +168,4 @@ def vertical_direction(reader, page, boxes):
     if len({r["angle"] for r in found}) > 1:
         return dict(kind="conflict", angle=0)
     if found:
-        return max(found, key=lambda r: (r["chars"], r["score"]))
+        return max(found, key=lambda r: (skew_rank(r.get("skew")), r["chars"], r["score"]))

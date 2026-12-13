@@ -2,9 +2,9 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from comicfix.lettering import Line, TextReader, consensus
+from comicfix.lettering import Line, TextReader, consensus, line_skew
 from comicfix.pages import Report, _combine_hints
 from comicfix.vision import Decision, Detector, reconcile
 
@@ -20,6 +20,57 @@ class LetteringTests(TestCase):
         self.assertIsNone(consensus([self.first, Line(180, 8, .96, .52, .91)]))
         original = Decision(0, 180, .497, True)
         self.assertEqual(reconcile(original, None), original)
+
+    def test_straight_body_outvotes_slanted_caption_only(self):
+        body = [Line(0, 4, .95, .40, .90, 2.), Line(0, 5, .94, .38, .91, 4.)]
+        sound = Line(90, 5, .99, .52, .98, 16.)
+        self.assertEqual(consensus(body + [sound])["angle"], 0)
+        self.assertIsNone(consensus(body + [Line(90, 5, .99, .52, .98, 3.)]))
+        self.assertIsNone(consensus([body[0], sound]))
+
+    @staticmethod
+    def dialogue(offset):
+        crop = Image.new("RGB", (52, 114), "white")
+        draw = ImageDraw.Draw(crop)
+        for y, x in ((6, 10), (42, 10+offset)):
+            draw.rectangle((x, y, x+28, y+30), outline="black", width=3)
+            draw.line((x+12, y, x+12, y+30), fill="black", width=2)
+        # 偏向一侧的句号不应扭曲字列方向。
+        draw.ellipse((36, 90, 45, 99), outline="black", width=2)
+        return crop
+
+    def test_skew_measures_ink_not_box_shape_or_reading_axis(self):
+        for angle in (0, 90, 180, 270):
+            for offset in (0, 2, 9, -9):
+                with self.subTest(angle=angle, offset=offset):
+                    crop = self.dialogue(offset).rotate(angle, expand=True)
+                    actual = line_skew(crop, 2)
+                    self.assertAlmostEqual(actual, np.degrees(np.arctan(abs(offset)/36)), delta=.2)
+        self.assertIsNone(line_skew(Image.new("RGB", (52, 114), "white"), 2))
+        self.assertIsNone(line_skew(self.dialogue(0), 1))
+
+    def test_two_upright_characters_override_sideways_art_only_after_reflow(self):
+        detector = Detector.__new__(Detector)
+        detector.visual = Mock(return_value=Decision(270, 270, .91, check=.92,
+                                                       document=(.25, .25, .30, .20)))
+        reader = detector.reader = TextReader.__new__(TextReader)
+        reader.locate = Mock(return_value=[(12, 80, 64, 194)])
+        reader._heading = reader._chapter_end = Mock(return_value=None)
+        reader._glyphs = Mock(return_value=[np.tile([.92, .03, .03, .02], (4, 1))])
+        pair = (("小心。", .99), ("?", .35))
+        for offset, across, expected in ((2, pair, (0, 0, False)),
+                                         (2, (("其他。", .99), ("?", .32)), (0, 0, True)),
+                                         (5, pair, (0, 0, True)),
+                                         (9, pair, (0, 0, True))):
+            with self.subTest(offset=offset, across=across):
+                page = Image.new("RGB", (400, 600), "white")
+                page.paste(self.dialogue(offset), (12, 80))
+                page.info["_comic_regular"] = True
+                reader._read = Mock(side_effect=[pair, pair, across])
+                result = detector(page)
+                self.assertEqual((result.angle, result.guess, result.review), expected)
+                self.assertEqual(reader._read.call_count, 3 if offset == 2 else 2)
+                self.assertNotIn("小心", str(result.lettering))
 
     def test_upright_title_overrides_drawing_and_stale_epub_hint(self):
         for old in (Decision(0, 180, .497, True), Decision(180, 180, .91)):

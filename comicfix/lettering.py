@@ -22,6 +22,53 @@ SOURCES = {
 }
 
 
+# 字形模型给出四个直角方向。另测字列相对横轴或纵轴的偏斜，留出扫描误差。
+STRAIGHT = 5.
+SLANTED = 10.
+
+
+def skew_rank(skew):
+    if skew is None:
+        return 0
+    return 1 if skew <= STRAIGHT else -1 if skew >= SLANTED else 0
+
+
+def line_skew(crop, chars):
+    """按实际字心拟合行方向，返回偏离最近排版轴的角度。无法测量时不算正。"""
+    if not 2 <= chars <= 24:
+        return None
+    ink = np.asarray(crop.convert("L")) < 150
+    if crop.width > crop.height:
+        ink = ink.T
+    size = min(ink.shape[1], ink.shape[0] / chars)
+    if size < 9 or not .02 <= ink.mean() <= .5:
+        return None
+    # 跳过扫描散点和句末小圆点，避免短对白的标点拉歪整列。
+    rows = np.flatnonzero(ink.sum(1) >= max(2, .06*size))
+    spans = np.split(rows, np.flatnonzero(np.diff(rows) > 2) + 1)
+    spans = [s for s in spans if len(s) >= .30*size and ink[s].any(0).sum() >= .38*size]
+    if not spans:
+        return None
+    if len(spans) != chars:
+        # 笔画粘连或一个字被分段时，按已读出的字数划分字格。
+        extent = np.arange(spans[0][0], spans[-1][-1]+1)
+        if len(extent) < .45*size*chars:
+            return None
+        spans = np.array_split(extent, chars)
+    centers = []
+    for span in spans:
+        cols = np.flatnonzero(ink[span].sum(0) >= max(1, .06*len(span)))
+        if len(cols) < .30*size:
+            return None
+        centers.append(((span[0]+span[-1])/2, (cols[0]+cols[-1])/2))
+    y, x = np.array(centers).T
+    y -= y.mean()
+    slope = (x @ y) / (y @ y)
+    if np.std(x - slope*y) > .14*size:
+        return None
+    return round(float(np.degrees(np.arctan(abs(slope)))), 1)
+
+
 @dataclass(frozen=True)
 class Line:
     angle: int
@@ -29,16 +76,22 @@ class Line:
     score: float
     margin: float
     glyph: float
+    skew: float | None = None
 
 
 def consensus(lines):
     """至少两条可读且相互独立的文字行。文字内容不写入数据库或运行报告。"""
+    # 至少两行平直正文相互印证时，斜排的特效字不与正文等票。
+    if sum(skew_rank(line.skew) > 0 for line in lines) >= 2:
+        lines = [line for line in lines if skew_rank(line.skew) >= 0]
     if len(lines) < 2 or len({line.angle for line in lines}) != 1:
         return None
     chars = sum(line.length for line in lines)
     if chars < (6 if lines[0].angle == 0 else 7):
         return None
+    skews = [line.skew for line in lines if line.skew is not None]
     return dict(angle=lines[0].angle, lines=len(lines), chars=chars,
+                skew=float(np.median(skews)) if len(skews) >= 2 else None,
                 score=round(sum(line.score for line in lines) / len(lines), 4),
                 glyph=round(sum(line.glyph for line in lines) / len(lines), 4))
 
@@ -447,18 +500,22 @@ class TextReader:
             text, score = readings[int(reverse)]
             opposite, other = readings[int(not reverse)]
             letters = [ch for ch in text if ch.isalpha()]
-            if (short is not None and angle == 0 and avg[0] >= .82 and
-                    len(set(letters)) >= 2 and score >= .90 and score-other >= .16 and text != opposite):
-                short.append((score, box, "".join(letters), float(avg[0])))
-            if ((len(letters) >= 3 or (angle == 0 and score >= .93 and avg[label] >= .80))
-                    and len(set(letters)) >= 2 and score >= .88
-                    and score - other >= .16 and text != opposite):
-                lines.append(Line(angle, len(letters), score, score - other, float(avg[label])))
+            if len(set(letters)) < 2 or score < .88 or score-other < .16 or text == opposite:
+                continue
+            skew = line_skew(crop, len(letters))
+            if short is not None and angle == 0 and avg[0] >= .82 and score >= .90:
+                short.append((score, box, "".join(letters), float(avg[0]), skew))
+            if len(letters) >= 3 or (angle == 0 and score >= .93 and avg[label] >= .80):
+                lines.append(Line(angle, len(letters), score, score - other, float(avg[label]), skew))
         return lines
 
     def _upright_line(self, page, candidates):
         """单行只支持保留。留白复读后，字形和正文都要稳定，排除单字及正反近似。"""
-        for score, box, letters, glyph in sorted(candidates, reverse=True)[:2]:
+        def priority(candidate):
+            score, _, _, _, skew = candidate
+            return skew_rank(skew), score
+
+        for score, box, letters, glyph, skew in sorted(candidates, key=priority, reverse=True)[:2]:
             crop = _expand(page, box, .12)
             (text, check), (opposite, other) = self._read(crop)
             if (check < .90 or max(score, check) < .94 or check-other < .16 or text == opposite
@@ -466,9 +523,21 @@ class TextReader:
                 continue
             votes = self._glyphs([crop])[0]
             if votes[:, 0].mean() >= .80 and (votes.argmax(1) == 0).sum() >= 3:
-                return dict(kind="short", angle=0, lines=1, chars=len(letters),
-                            score=round(min(score, check), 4),
-                            glyph=round(min(glyph, float(votes[:, 0].mean())), 4))
+                result = dict(kind="short", angle=0, lines=1, chars=len(letters), skew=skew,
+                              score=round(min(score, check), 4),
+                              glyph=round(min(glyph, float(votes[:, 0].mean())), 4))
+                if (len(letters) == 2 and skew is not None and skew <= STRAIGHT
+                        and result["score"] >= .95 and result["glyph"] >= .85):
+                    # 竖排 OCR 会把整列转横，另按字格横排一次，核实字本身正立。
+                    if crop.width >= crop.height:
+                        result["verified"] = True
+                    elif 2 <= len(text.strip()) <= 4:
+                        from .vertical import _row
+                        with page.crop(box) as column, _row(column, len(text.strip())) as row:
+                            (across, strength), (_, reverse) = self._read(row)
+                        result["verified"] = (strength >= .90 and strength-reverse >= .23
+                                              and "".join(ch for ch in across if ch.isalpha()) == letters)
+                return result
         return None
 
     def _folio(self, page, box, angle):
@@ -630,7 +699,9 @@ class TextReader:
                     break
                 reads.append((text, score))
                 if len(reads) >= 2 and max(s for _, s in reads) >= .95:
-                    return dict(kind="snippet", angle=angle, lines=1, chars=len(text),
+                    with page.crop(box) as original:
+                        skew = line_skew(original, sum(ch.isalpha() for ch in text))
+                    return dict(kind="snippet", angle=angle, lines=1, chars=len(text), skew=skew,
                                 score=round(min(s for _, s in reads), 4), glyph=round(glyph, 4))
 
     def _punctuation(self, page, boxes):

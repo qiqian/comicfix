@@ -8,12 +8,13 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from . import HOME
+from .lettering import SLANTED
 
 MODEL = HOME / "models" / "tinylens-tanh.onnx"
 MODEL_SHA256 = "6a468816c78190feb32a73cde7ab23400e4f84bd2af83a32653b9929ab4da207"
 DOC_MODEL = HOME / "models" / "paddle.onnx"
 DOC_SHA256 = "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92"
-MODEL_VERSION = "tinylens-base-c508847/tanh+pplcnet-7330ab7/epub+mangaocr-d658389/review-v10.2"
+MODEL_VERSION = "tinylens-base-c508847/tanh+pplcnet-7330ab7/epub+mangaocr-d658389/review-v10.3"
 
 
 def advice(detail):
@@ -185,9 +186,14 @@ def mixed_layout(visual, checked, regular, swapped):
             ((regular and text["angle"] in (90, 270)) or (swapped and text["angle"] in (0, 180)))):
         # 短对白若同时与整图和同卷版式不一致，丢弃该局部票，再比较整图和方窗。
         return replace(visual, angle=0, review=True, swapped=swapped)
-    # 两字对白不应推翻整图和中心同时强烈支持的方向。页码和章回标题不在此列。
+    # 正常页幅内，字列平直、字形及复读一致的两字对白能排除构图造成的误转。
     if (text.get("kind") == "short" and text.get("chars", 0) == 2 and visual.score >= .90
             and (visual.guess == 0 or (visual.angle and (visual.check or 0) >= .90))):
+        if regular and not swapped and text["angle"] == 0 and text.get("skew") is not None:
+            if text.get("verified"):
+                return checked
+            # 略歪或逐字复读不一致时，保留人工核对，不把构图直接当作转向指令。
+            return replace(checked, angle=0, guess=0, review=True, lettering=dict(text, kind="conflict"))
         return replace(visual, swapped=swapped, lettering=dict(text, kind="incidental"))
     # 可信单页尺寸和整图支持同一轴，但排字与它垂直。若中心也未能排除分歧，留待核对。
     visual_sideways = visual.guess in (90, 270)
@@ -207,6 +213,11 @@ def reconcile(result: Decision, evidence: dict | None) -> Decision:
     angle = evidence["angle"]
     if evidence.get("kind") == "conflict":
         return replace(result, angle=0, guess=0, review=True, lettering=evidence)
+    # 斜排文字可辅助已有判断，不能单独推翻整图方向。冲突时不指定旋转角度。
+    if (evidence.get("skew") or 0) >= SLANTED and angle != (result.angle or result.guess):
+        if not result.review and not result.angle:
+            return result
+        return replace(result, angle=0, guess=0, review=True, lettering=dict(evidence, kind="conflict"))
     if angle == 0 or result.angle == angle:
         return replace(result, angle=angle, guess=angle, review=False, lettering=evidence)
     label = (-angle // 90) % 4
