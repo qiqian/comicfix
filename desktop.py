@@ -92,12 +92,21 @@ def trim_widths(trim, seam=None):
     return str(a), str(b)
 
 
+def offset_label(vertical, offset):
+    if vertical:
+        movement = "下页左移" if offset < 0 else "下页右移"
+    else:
+        movement = "右页上移" if offset < 0 else "右页下移"
+    return f"{movement} {abs(offset)} 像素"
+
+
 def join_summary(row, *, detail=False):
     spec = json.loads(row["join_info"])
     trim = spec.get("trim", [0, 0])
     edge_color = "黑" if spec.get("black_edge") else "白"
     gap_color = "白" if spec.get("gap_color") == "white" else "黑"
     gap = spec.get("gap", 0)
+    offset = spec.get("offset", 0)
     widths = trim_widths(trim, spec.get("seam"))
     positions = ("上", "下") if spec["vertical"] else ("左", "右")
     parts = []
@@ -121,10 +130,14 @@ def join_summary(row, *, detail=False):
             parts.append(f"预览会在已去除的边缘补回{edge_color}色，不能恢复原像素。")
         if gap:
             parts.append(f"接缝新增{gap_color}色间距 {gap} 像素，拆分预览时已移除。")
+        if offset:
+            parts.append(f"拼接时{offset_label(spec['vertical'], offset)}，拆分时按原页位置取图。")
         return "\n".join(parts)
     change = f"    ·    接缝已去{edge_color}边 {sum(trim)} 像素" if any(trim) else ""
     if gap:
         change += f"    ·    接缝新增{gap_color}色间距 {gap} 像素"
+    if offset:
+        change += f"    ·    {offset_label(spec['vertical'], offset)}"
     return "    |    ".join(parts) + f"    →    {w} × {h}" + change
 
 
@@ -339,6 +352,7 @@ class PageComparison:
         self.future = self.submit = self.detect = None
         self.detection = self.detection_poll = None
         self.spacing_choice = self.spacing_views = None
+        self.offset_choice = None
         self.spacing_valid = True
         self.images = [None] * 3
         self.angles = [0] * 3
@@ -429,7 +443,7 @@ class PageComparison:
         self.angles = [0] * 3
         self.messages = [""] * 3
         self.photos.clear()
-        self.spacing_choice = None
+        self.spacing_choice = self.offset_choice = None
         for canvas in (*self.canvases, self.join_canvas):
             canvas.delete("all")
         self.confirm_button.configure(state="disabled")
@@ -502,6 +516,17 @@ class PageComparison:
         self.spacing_plus = ttk.Button(options, text="+", width=2, padding=padding,
                                        command=lambda: self.adjust_spacing(1))
         self.spacing_plus.pack(side="left")
+        self.offset_page = ttk.Label(options)
+        self.offset_page.pack(side="left", padx=(10, 4))
+        self.offset_minus = ttk.Button(options, width=0, padding=(3, 2), command=lambda: self.adjust_offset(-1))
+        self.offset_minus.pack(side="left")
+        self.offset_text = tk.StringVar(master=self.win)
+        self.offset_entry = ttk.Entry(options, textvariable=self.offset_text, width=4, justify="center")
+        self.offset_entry.pack(side="left", padx=2)
+        self.offset_entry.configure(validate="key",
+                                    validatecommand=(self.offset_entry.register(self.edit_offset), "%P"))
+        self.offset_plus = ttk.Button(options, width=0, padding=(3, 2), command=lambda: self.adjust_offset(1))
+        self.offset_plus.pack(side="left")
         self.trim_auto = ttk.Button(options, text="自动", width=0, padding=padding, command=self.reset_spacing)
         self.trim_auto.pack(side="left", padx=(6, 0))
         self.trim_status = ttk.Label(options, width=32, anchor="e", foreground=theme.ACCENT)
@@ -566,7 +591,11 @@ class PageComparison:
         self.spacing_entry.configure(state="normal" if adjustable else "disabled")
         self.spacing_minus.configure(state="normal" if adjustable and self.spacing > self.spacing_min else "disabled")
         self.spacing_plus.configure(state="normal" if adjustable and self.spacing < spread.MAX_GAP else "disabled")
-        auto = self.spacing_choice is None and self.spacing_valid
+        movable = adjustable and self.can_offset
+        self.offset_entry.configure(state="normal" if movable else "disabled")
+        self.offset_minus.configure(state="normal" if movable and self.offset > -spread.MAX_OFFSET else "disabled")
+        self.offset_plus.configure(state="normal" if movable and self.offset < spread.MAX_OFFSET else "disabled")
+        auto = self.spacing_choice is None and self.offset_choice is None and self.spacing_valid
         self.trim_auto.configure(state="normal" if adjustable and not auto else "disabled",
                                  style="Primary.TButton" if auto else "TButton")
         if not self.enabled:
@@ -597,7 +626,7 @@ class PageComparison:
             self.update_controls()
             self.draw_page(index)
 
-    def preview(self, partner, vertical, *, order=None, spread_angle=0, spacing_choice=None):
+    def preview(self, partner, vertical, *, order=None, spread_angle=0, spacing_choice=None, offset_choice=None):
         if (not self.enabled or self.spread or not self.submit or not self.pages or not self.images[partner]
                 or self.reserved(1) or self.reserved(partner)):
             return
@@ -607,7 +636,7 @@ class PageComparison:
         self.spread_angle = spread_angle
         if order:
             self.pair, self.vertical = list(order), vertical
-            self.compose()
+            self.compose(offset_choice=offset_choice)
         else:
             self.pair = [1, partner]
             self.vertical = None
@@ -638,8 +667,9 @@ class PageComparison:
         self.spread_angle = (self.spread_angle + 90) % 360
         self.compose()
 
-    def compose(self):
+    def compose(self, *, offset_choice=None):
         self.cancel_detection()
+        self.offset_choice = offset_choice
         self.spec = None
         self.confirm_button.configure(state="disabled")
         images, sizes, angles, names, labels = [], [], [], [], []
@@ -654,15 +684,20 @@ class PageComparison:
             images.append(image.rotate(-self.spread_angle, expand=True) if self.spread_angle else image)
         self.spec = dict(names=names, angles=angles, vertical=self.vertical, stamp=self.signature)
         self.first_extent = sizes[0][int(self.vertical)]
+        self.cross_lengths = tuple(size[1-int(self.vertical)] for size in sizes)
         for active, button in self.axis_buttons.items():
             button.configure(style="Primary.TButton" if self.vertical == active else "TButton")
         self.swap_button.configure(text="交换上下" if self.vertical else "交换左右")
+        self.offset_page.configure(text="下页" if self.vertical else "右页")
+        self.offset_minus.configure(text="←" if self.vertical else "↑")
+        self.offset_plus.configure(text="→" if self.vertical else "↓")
         first, second = ("上", "下") if self.vertical else ("左", "右")
         self.heading = f"拼接预览    ·    {first}侧 {labels[0]}    |    {second}侧 {labels[1]}"
         # 先用现有缩略图响应换向、换位。后台只读选中两页，按实际旋转方向和原始尺寸计算接缝。
         image, size = neighbors.spread_preview(images, sizes, self.vertical)
         self.show_result(image, size)
         self.spacing_text.set("")
+        self.offset_text.set("")
         self.spacing_hint.configure(text="接受后书中只保留拼接页。")
         self.trim_status.configure(text="正在比较接缝…", foreground=theme.SECONDARY)
         try:
@@ -677,7 +712,7 @@ class PageComparison:
         self.confirm_button.configure(state="disabled")
         self.spacing_valid = size[0] * size[1] <= spread.MAX_PIXELS
         if not self.spacing_valid:
-            self.trim_status.configure(text="拼接图过大，请减小间距", foreground=theme.AMBER)
+            self.trim_status.configure(text="拼接图过大，请减小间距或偏移", foreground=theme.AMBER)
         self.spread = image
         self.preview_title.configure(text=f"{self.heading}    ·    {size[0]} × {size[1]} 像素")
         self.resize()
@@ -695,6 +730,7 @@ class PageComparison:
     def trim_failed(self, error):
         # 保留已显示的未裁预览；原书的版本与相邻关系仍由提交路径核验。
         self.spacing_text.set("0")
+        self.offset_text.set("0")
         self.trim_status.configure(text="检测失败，保留原边（裁 0 像素）" if self.spacing_valid else "拼接图过大",
                                    foreground=theme.AMBER)
         self.preview_title.configure(text=f"无法检查接缝    ·    {error}")
@@ -732,6 +768,11 @@ class PageComparison:
             if any(trim):
                 self.spacing_views[self.spacing_min] = image, size, trim
             hint = ("负值裁边，" if any(trim) else "") + "0 保留原样，正值加缝。"
+        self.can_offset = not image.info.get("seam")
+        self.auto_offset = image.info.get("offset", 0)
+        if not self.can_offset:
+            self.offset_choice = None
+            hint += "斜边分段拼接时不能平移。"
         self.spacing_hint.configure(text=hint + "接受后书中只保留拼接页。")
         self.straight_min = -sum(self.straight_limit)
         self.recommended = self.spacing_min if image.info.get("prefer_trim") else 0
@@ -769,7 +810,7 @@ class PageComparison:
             self.update_controls()
         else:
             self.spacing_choice = value
-            self.apply_spacing(editing=True)
+            self.apply_spacing(editing="spacing")
         return True
 
     def adjust_spacing(self, step):
@@ -781,15 +822,44 @@ class PageComparison:
             self.spacing_choice = value
             self.apply_spacing()
 
+    def edit_offset(self, text):
+        if not self.enabled or not self.spacing_views or not self.can_offset:
+            return False
+        try:
+            value = int(text)
+        except ValueError:
+            value = None
+        if value is None or abs(value) > spread.MAX_OFFSET:
+            self.spacing_valid = False
+            self.confirm_button.configure(state="disabled")
+            self.trim_status.configure(text=f"偏移请输入 {-spread.MAX_OFFSET} 至 {spread.MAX_OFFSET}，0 居中",
+                                       foreground=theme.AMBER)
+            self.update_controls()
+        else:
+            self.offset_choice = value
+            self.apply_spacing(editing="offset")
+        return True
+
+    def adjust_offset(self, step):
+        if self.enabled and self.spacing_views and self.can_offset and abs(self.offset + step) <= spread.MAX_OFFSET:
+            self.offset_choice = self.offset + step
+            self.apply_spacing()
+
     def reset_spacing(self):
         if self.enabled and self.spacing_views:
-            self.spacing_choice = None
+            self.spacing_choice = self.offset_choice = None
             self.apply_spacing()
 
     def spacing_view(self, value):
-        if value in self.spacing_views:
-            return self.spacing_views[value]
-        base, base_size, base_trim = self.spacing_views[0]
+        # 手调位移时先移无缝缩略图，再填整条缝，避免缩放取整截断接缝。
+        moved = self.offset != self.auto_offset
+        key = value if value in self.spacing_views and not (moved and value > 0) else 0
+        base, base_size, base_trim = self.spacing_views[key]
+        if moved:
+            base, base_size = neighbors.offset_preview(base, base_size, self.first_extent-base_trim[0],
+                                                       self.vertical, self.cross_lengths, self.auto_offset, self.offset)
+        if key == value:
+            return base, base_size, base_trim
         args = base, base_size, self.first_extent - base_trim[0], self.vertical
         if value > 0:
             options = {"bands": base.info["seam"]} if any(base_trim) and base.info.get("seam") else {}
@@ -799,18 +869,23 @@ class PageComparison:
         trim = [first, -value - first]
         return (*neighbors.clip_preview(*args, trim), trim)
 
-    def apply_spacing(self, *, editing=False):
+    def apply_spacing(self, *, editing=None):
         self.confirm_button.configure(state="disabled")
         automatic = self.spacing_choice is None
         # 交换、换轴、整图旋转后重算范围，不能将上一个接缝的裁量套到新画面上。
         self.spacing = self.recommended if automatic else max(self.spacing_min, self.spacing_choice)
         if self.spacing_min < self.spacing < self.straight_min:
             self.spacing = self.straight_min
-        if not editing:
+        self.offset = self.auto_offset if self.offset_choice is None else self.offset_choice
+        if editing != "spacing":
             self.spacing_text.set(str(self.spacing))
+        if editing != "offset":
+            self.offset_text.set(str(self.offset))
         image, size, trim = self.spacing_view(self.spacing)
         mode = "自动" if automatic else "手动"
-        self.spec = {k: v for k, v in self.spec.items() if k not in ("trim", "gap", "gap_color")}
+        self.spec = {k: v for k, v in self.spec.items() if k not in ("trim", "gap", "gap_color", "offset")}
+        if self.offset:
+            self.spec["offset"] = self.offset
         if any(trim):
             self.spec["trim"] = trim
         color = "白" if self.gap_color == "white" else "黑"
@@ -826,7 +901,12 @@ class PageComparison:
             status = f"{mode}增距 · 新增{color}边 {self.spacing} 像素"
         else:
             status = f"{mode}保留原边 · 不加缝，裁 0 像素"
-        self.trim_status.configure(text=status, foreground=theme.ACCENT if self.spacing or any(trim) else theme.SECONDARY)
+        if self.offset or self.offset_choice is not None:
+            shift_mode = "自动" if self.offset_choice is None else "手动"
+            movement = offset_label(self.vertical, self.offset) if self.offset else "居中"
+            status += f" · {shift_mode}{movement}"
+        changed = self.spacing or any(trim) or self.offset
+        self.trim_status.configure(text=status, foreground=theme.ACCENT if changed else theme.SECONDARY)
         self.show_result(image, size)
 
     def dismiss(self, event=None):
@@ -837,7 +917,7 @@ class PageComparison:
 
     def back(self):
         self.cancel_detection()
-        self.spacing_choice = None
+        self.spacing_choice = self.offset_choice = None
         self.spread = self.spec = None
         self.spread_angle = 0
         if not self.inline:
@@ -919,6 +999,7 @@ class PageTrial:
     vertical: bool
     spacing_choice: int | None
     spread_angle: int = 0
+    offset_choice: int | None = None
 
 
 class InlinePages(PageComparison):
@@ -1072,7 +1153,7 @@ class InlinePages(PageComparison):
         # 同书其它页写回会更新整本书的版本。仅暂存画面和试转，不复用旧拼接参数。
         return PageTrial(self.review.images[0], self.images[1], self.pages, tuple(self.angles),
                          tuple(self.pair) if self.spread else (), bool(self.spread and self.vertical),
-                         self.spacing_choice, self.spread_angle)
+                         self.spacing_choice, self.spread_angle, self.offset_choice)
 
     def restore_neighbors(self, trial):
         if not trial.pages:
@@ -1088,7 +1169,7 @@ class InlinePages(PageComparison):
             if i in trial.pair and trial.current is self.images[1]:
                 # 只恢复仍相邻且画面未变的组合，按新书版本重新检测接缝。
                 self.preview(i, trial.vertical, order=trial.pair, spread_angle=trial.spread_angle,
-                             spacing_choice=trial.spacing_choice)
+                             spacing_choice=trial.spacing_choice, offset_choice=trial.offset_choice)
 
     def suggested_order(self):
         """按书内完整路径匹配两个位置。平移或邻页变动时不套用旧建议。"""

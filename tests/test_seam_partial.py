@@ -52,6 +52,17 @@ class PartialSpacingTests(TestCase):
     def test_sparse_strokes_under_sloping_paper(self):
         self.check_net_gap(fragments(16, slanted=True), 16)
 
+    def test_hatching_does_not_overrule_sparse_outlines(self):
+        # 四条分散的细线决定形状，十条更粗的速度线暗示了错误间距。
+        y, x = np.ogrid[:1024, :200]
+        for gap, hatch_gap in ((0, 18), (24, 0), (24, 18)):
+            pages = fragments(gap)
+            for i, page in enumerate(pages):
+                pos = x + hatch_gap + 1 if i else x - 199
+                mask = ((y - .5 * pos) % 15 < 6) & (y >= 615) & (y < 765)
+                page.paste(0, mask=Image.fromarray(mask))
+            self.check_net_gap(pages, gap)
+
     def test_printed_dots_do_not_outvote_the_other_half(self):
         self.check_net_gap(fragments(18, screentone=True), 18)
         self.check_net_gap(fragments(14, slanted=True, screentone=True), 14)

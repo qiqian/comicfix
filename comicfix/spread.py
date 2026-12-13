@@ -18,7 +18,7 @@ from PIL import Image
 
 from .pages import MAX_ITEM, PACKAGES, _members, _write_package
 from .rotation import MAX_PIXELS, _open, prepare_image
-from .seam_fit import choose_spacing
+from .seam_fit import MAX_OFFSET, choose_alignment, choose_spacing
 from .seam_rim import black_edges, faded_edges
 from .viewer import _natural, _picture_names, _spine
 
@@ -31,11 +31,17 @@ def _check_gap(gap):
         raise ValueError("拼接间距无效")
 
 
+def _check_offset(offset):
+    if type(offset) is not int or abs(offset) > MAX_OFFSET:
+        raise ValueError("拼接偏移量无效")
+
+
 def validate(spec):
     if (not isinstance(spec, dict) or
-            spec.keys() - {"trim", "gap", "gap_color"} != {"names", "angles", "vertical", "stamp"}):
+            spec.keys() - {"trim", "gap", "gap_color", "offset"} != {"names", "angles", "vertical", "stamp"}):
         raise ValueError("拼接参数不完整")
     _trim_pair(spec.get("trim", [0, 0]))
+    _check_offset(spec.get("offset", 0))
     if "gap" in spec or "gap_color" in spec:
         if not spec.get("gap") or spec.get("gap_color") not in ("black", "white"):
             raise ValueError("拼接间距或填色无效")
@@ -279,7 +285,16 @@ def _join_edges(pages, vertical):
     return black, [], any(black)
 
 
-def layout(sizes, angles, vertical, trim=(0, 0), *, gap=0):
+def cross_layout(first, second, offset=0):
+    """沿接缝方向先居中，再移动第二页。返回包围两页的长度及各自起点。"""
+    _check_offset(offset)
+    length = max(first, second)
+    a, b = (length-first)//2, (length-second)//2 + offset
+    start = min(a, b)
+    return max(a+first, b+second) - start, a - start, b - start
+
+
+def layout(sizes, angles, vertical, trim=(0, 0), *, gap=0, offset=0):
     """返回画布尺寸和两张图的半开裁切框。以旋转后的原始像素计，框内不含间距。"""
     _check_gap(gap)
     (aw, ah), (bw, bh) = [size[::-1] if angle in (90, 270) else size
@@ -289,19 +304,19 @@ def layout(sizes, angles, vertical, trim=(0, 0), *, gap=0):
     if vertical:
         ah -= trim[0]
         bh -= trim[1]
-        w, h = max(aw, bw), ah + gap + bh
-        ax, ay, bx, by = (w-aw)//2, 0, (w-bw)//2, ah + gap
+        w, ax, bx = cross_layout(aw, bw, offset)
+        h, ay, by = ah + gap + bh, 0, ah + gap
     else:
         aw -= trim[0]
         bw -= trim[1]
-        w, h = aw + gap + bw, max(ah, bh)
-        ax, ay, bx, by = 0, (h-ah)//2, aw + gap, (h-bh)//2
+        h, ay, by = cross_layout(ah, bh, offset)
+        w, ax, bx = aw + gap + bw, 0, aw + gap
     return [w, h], [[ax, ay, ax+aw, ay+ah], [bx, by, bx+bw, by+bh]]
 
 
 def check_details(details, first):
     """从操作记录恢复前核对像素边界，拒绝损坏的记录。"""
-    validate({k: details[k] for k in ("names", "angles", "vertical", "stamp", "trim", "gap", "gap_color")
+    validate({k: details[k] for k in ("names", "angles", "vertical", "stamp", "trim", "gap", "gap_color", "offset")
               if k in details})
     sizes = details.get("sizes")
     positions = details.get("positions")
@@ -316,7 +331,9 @@ def check_details(details, first):
     trim = details.get("trim", [0, 0])
     if "black_edge" in details and (details["black_edge"] is not True or not any(trim) or "seam" in details):
         raise ValueError("拼接记录的接缝边色无效")
-    size, boxes = layout(sizes, details["angles"], details["vertical"], trim, gap=details.get("gap", 0))
+    offset = details.get("offset", 0)
+    size, boxes = layout(sizes, details["angles"], details["vertical"], trim,
+                         gap=details.get("gap", 0), offset=offset)
     if any(w*h > MAX_PIXELS for w,h in sizes):
         raise ValueError("拼接记录中的原图尺寸超出限制")
     if size != details.get("output_size") or boxes != details.get("boxes") or size[0]*size[1] > MAX_PIXELS:
@@ -327,7 +344,7 @@ def check_details(details, first):
         length = size[1-axis]
         width = boxes[0][2+axis] + trim[0]
         cap = min(_MAX_SLOPE, trim[1], _limit(width) - trim[0])
-        if (type(bands) is not list or not 1 <= len(bands) <= _MAX_BANDS
+        if (offset or type(bands) is not list or not 1 <= len(bands) <= _MAX_BANDS
                 or not all(trim) or length < 200
                 or any(box[3-axis] - box[1-axis] != length for box in boxes)):
             raise ValueError("拼接记录的接缝尺寸无效")
@@ -346,7 +363,7 @@ def validate_trim(details, trim):
     previous = details.get("trim", [0, 0])
     if _trim_pair(trim) == previous or details.get("seam") or any(a < b for a, b in zip(trim, previous)):
         raise ValueError("接缝处未检测到可安全去除的白边")
-    layout(details["sizes"], details["angles"], details["vertical"], trim)
+    layout(details["sizes"], details["angles"], details["vertical"], trim, offset=details.get("offset", 0))
 
 
 def _seam_box(vertical, split, start, stop, shift):
@@ -393,10 +410,12 @@ def _read_pair(z, spec, stack):
     return images, sizes, formats
 
 
-def _assemble(images, vertical, trim, bands=(), *, gap=0, gap_color="black"):
+def _assemble(images, vertical, trim, bands=(), *, gap=0, gap_color="black", offset=0):
     if gap_color not in ("black", "white") or (bands and not all(trim)):
         raise ValueError("拼接间距或填色无效")
-    size, boxes = layout([im.size for im in images], (0, 0), vertical, trim, gap=gap)
+    if bands and offset:
+        raise ValueError("分段接缝不支持偏移")
+    size, boxes = layout([im.size for im in images], (0, 0), vertical, trim, gap=gap, offset=offset)
     if size[0]*size[1] > MAX_PIXELS:
         raise ValueError("拼接后像素超过单页上限，保留原书")
     joined = Image.new("RGB", tuple(size), "white")
@@ -460,7 +479,7 @@ def _compose(z, first, spec):
         images, sizes, formats = _read_pair(z, spec, stack)
         trim = spec.get("trim", [0, 0])
         bands, black = _checked_edges(images, spec["vertical"], trim)
-        joined, boxes = _assemble(images, spec["vertical"], trim, bands,
+        joined, boxes = _assemble(images, spec["vertical"], trim, bands, offset=spec.get("offset", 0),
                                   gap=spec.get("gap", 0), gap_color=spec.get("gap_color", "black"))
         with joined:
             return _encode(joined, formats[first]), *joined.size, sizes, boxes, bands, black
@@ -483,16 +502,29 @@ def preview_join(path, spec, max_side=2200):
         axis = int(vertical)
         base_trim = any(trim) and not black
         base = trim if base_trim else [0, 0]
-        raw, _ = layout(sizes, [0, 0], vertical, base)
+        offset = spec.get("offset", 0)
+        fallback_gap = 0
+        if not bands and "offset" not in spec:
+            offset, fallback_gap = choose_alignment(images, vertical, trim)
+        raw, _ = layout(sizes, [0, 0], vertical, base, offset=offset)
+        if offset and raw[0]*raw[1] > MAX_PIXELS:
+            if "offset" in spec:
+                raise ValueError("拼接后像素超过单页上限，保留原书")
+            # 自动建议不能让原本可用的拼接越过像素上限。
+            offset, fallback_gap = 0, 0
+            raw, _ = layout(sizes, [0, 0], vertical, base)
         available = MAX_PIXELS // raw[1-axis] - raw[axis]
         suggested, gap = choose_spacing(images, vertical, trim, bands, black=black,
-                                        max_gap=max(0, min(MAX_GAP, available)))
+                                        max_gap=max(0, min(MAX_GAP, available)), offset=offset,
+                                        fallback_gap=fallback_gap)
 
         def thumbnail(cuts, seam=(), **extra):
             # 逐一合成、缩小，窗口只同时保留当前组合的缩略图。
-            with _assemble(images, vertical, cuts, seam, **extra)[0] as joined:
+            with _assemble(images, vertical, cuts, seam, offset=offset, **extra)[0] as joined:
                 size = joined.size
                 joined.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                if offset:
+                    joined.info["offset"] = offset
                 return joined.copy(), size
 
         preview, size = thumbnail(trim, bands)
@@ -505,7 +537,7 @@ def preview_join(path, spec, max_side=2200):
             preview.info.update(gap=gap, gap_color=color, spaced=spaced)
         if any(trim) and not base_trim:
             def alternate(cuts):
-                w, h = layout(sizes, [0, 0], vertical, cuts)[0]
+                w, h = layout(sizes, [0, 0], vertical, cuts, offset=offset)[0]
                 if w*h <= MAX_PIXELS:
                     return thumbnail(cuts)[0]
                 # 只在超大原图时复用预览缩放路径，接受仍受原图像素上限约束。
@@ -538,10 +570,14 @@ def _trimmed(merged, details, requested=None):
     with ExitStack() as stack:
         pages = [stack.enter_context(merged.crop(box)) for box in details["boxes"]]
         trim, bands = _plan(pages, vertical, previous)
+        offset = details.get("offset", 0)
+        if offset and bands:
+            # 错位的两页不再逐行互补，只能裁掉各页独立的直边。
+            trim, bands = straight_limit(trim, bands), []
         validate_trim(details, trim)
         if requested is not None and requested != trim:
             raise ValueError("接缝白边与预览不一致，请重新预览")
-        joined, boxes = _assemble(pages, vertical, [a-b for a, b in zip(trim, previous)], bands)
+        joined, boxes = _assemble(pages, vertical, [a-b for a, b in zip(trim, previous)], bands, offset=offset)
         updated = dict(details, boxes=boxes, output_size=list(joined.size), trim=trim)
         if bands:
             updated["seam"] = bands
@@ -568,6 +604,8 @@ def preview_trim(row, max_side=2200):
         _question_file(row)
         if "seam" in updated:
             joined.info["seam"] = updated["seam"]
+        if updated.get("offset"):
+            joined.info["offset"] = updated["offset"]
         return joined.copy(), size, updated["trim"]
 
 

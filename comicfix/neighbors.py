@@ -101,7 +101,7 @@ def _queued_image(z, member, plan):
         trim, vertical = plan.get("trim", [0, 0]), plan["vertical"]
         bands, _ = spread._checked_edges(images, vertical, trim)
         return spread._assemble(images, vertical, trim, bands, gap=plan.get("gap", 0),
-                                gap_color=plan.get("gap_color", "black"))[0]
+                                gap_color=plan.get("gap_color", "black"), offset=plan.get("offset", 0))[0]
 
 
 def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False, version=None, queue=()):
@@ -214,3 +214,25 @@ def clip_preview(image, size, first_extent, vertical, trim):
             any(type(n) is not int or n < 0 for n in trim)):
         raise ValueError("接缝裁切参数无效")
     return _seam_preview(image, size, first_extent, vertical, trim, 0, "white")
+
+
+def offset_preview(image, size, first_extent, vertical, lengths, source, target):
+    """平移缓存的无缝缩略图。原图尺寸与写回共用布局，缩略图仅按比例平移。"""
+    from .spread import cross_layout
+    axis = int(vertical)
+    cross = 1-axis
+    _, *before = cross_layout(*lengths, source)
+    length, *after = cross_layout(*lengths, target)
+    full, pixels = size[axis], image.size[axis]
+    split = max(1, min(pixels-1, round(first_extent * pixels / full)))
+    scale = image.size[cross] / size[cross]
+    actual, preview = list(size), list(image.size)
+    actual[cross], preview[cross] = length, max(1, round(length * scale))
+    out = Image.new(image.mode, tuple(preview), "white")
+    for i, (start, stop) in enumerate(((0, split), (split, pixels))):
+        box = [0, 0, *image.size]
+        box[axis], box[axis+2] = start, stop
+        shift = round(after[i] * scale) - round(before[i] * scale)
+        with image.crop(box) as page:
+            out.paste(page, (shift, start) if vertical else (start, shift))
+    return out, tuple(actual)

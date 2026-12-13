@@ -1,9 +1,17 @@
 """只在预览两页时，沿接缝两侧的笔画估计合适的留边量。"""
 
+from typing import NamedTuple
+
 import numpy as np
 
 
 AUTO_MAX_GAP = 45
+MAX_OFFSET = 48
+
+# 起点、追踪长度、去网点的平滑尺度、求梯度的跨度（原图像素）。
+_NORMAL = ((3, 15, 1, 4), (4, 20, 1.25, 5), (8, 17, 1.25, 5), (12, 23, 1.5, 6))
+_FINE = ((2, 13, .8, 3), (4, 16, 1, 3), (7, 16, 1.1, 4), (11, 19, 1.25, 4))
+_SOFT = ((5, 12, 1.6, 6), (7, 12, 2, 7), (11, 12, 1.3, 5))
 
 
 def _strip(page, vertical, first, cut, length, depth):
@@ -64,17 +72,29 @@ def _fit_edges(gray, span, threshold, *, smooth=False):
         yield origin, slope, error, np.mean(strengths, axis=0)
 
 
+def _isolation(y, slope):
+    """同极性的边线各算一次。保留单线和双线，成束的平行线分摊权重。"""
+    count = np.empty(len(y), dtype=int)
+    # 在追踪段的中点数邻线，避免外推误差把一组速度线拆开。
+    for start in range(0, len(y), 192):
+        part = slice(start, start+192)
+        near = (abs(y[part, None]-y) < 26) & (abs(slope[part, None]-slope) < .22)
+        count[part] = np.count_nonzero(near, axis=1)
+    return 1 / np.maximum(1, count-1)
+
+
 def _tracks(strip, span=1):
     """追踪贴近页边的笔画，剔除交叉和弯折。"""
     tracks = []
     for fit in _fit_edges(strip.mean(axis=2), span, .20 if span == 1 else .10):
         if fit is None:
-            tracks.append((np.empty(0), np.empty(0)))
+            tracks.append((np.empty(0),) * 3)
             continue
         origin, slope, error, _ = fit
         ok = (error.max(axis=0) < (1.05 if span == 1 else 1.5)) & (abs(slope) < 3)
         order = np.argsort(origin[ok])
-        tracks.append((origin[ok][order], slope[ok][order]))
+        y, s = origin[ok][order], slope[ok][order]
+        tracks.append((y, s, _isolation(y + (len(strip)-1)/2*s, s)))
     return tracks
 
 
@@ -82,26 +102,27 @@ def _alignment(left, right, gaps, span=1):
     """将两侧走向延伸到候选间距的中线，按同极性、近斜率、双向匹配计分。"""
     scores = np.zeros(len(gaps))
     total = 0
-    for (a, u), (b, v) in zip(_tracks(left, span), _tracks(right, span)):
-        total += max(len(a), len(b))
+    for (a, u, w), (b, v, r) in zip(_tracks(left, span), _tracks(right, span)):
+        total += max(w.sum(), r.sum())
         if not len(a) or not len(b):
             continue
         # 接缝两侧分别向内采样，同一条直线的两个斜率应互为相反数。
-        def distance(y, s, other, t):
+        def distance(y, s, weights, other, t, other_weights):
             y, s = y[:, None], s[:, None]
             pos = y - s * (gaps + 1)
             idx = np.searchsorted(other, pos)
             def score(k):
                 k = k.clip(0, len(other)-1)
+                weight = weights[:, None] * other_weights[k]
                 turn = abs(s + t[k])
                 miss = abs(y - other[k] - (s-t[k]) * (gaps+1) * .5)
                 if span > 1:
                     # 近平行于拼接轴的轮廓没有足够的斜度来区分不同间距。
                     direction = np.maximum(0, 1 - (turn/.38)**2) * (abs(s-t[k]) >= .50)
-                    return direction * np.maximum(0, 1 - (miss/4)**2)
-                return np.maximum(0, 1 - (turn/.5)**2) / (1 + (miss / 1.55)**2)
+                    return weight * direction * np.maximum(0, 1 - (miss/4)**2)
+                return weight * np.maximum(0, 1 - (turn/.5)**2) / (1 + (miss / 1.55)**2)
             return np.maximum(score(idx-1), score(idx)).sum(axis=0)
-        scores += np.minimum(distance(a, u, b, v), distance(b, v, a, u))
+        scores += np.minimum(distance(a, u, w, b, v, r), distance(b, v, r, a, u, w))
     return scores / max(1, total), total
 
 
@@ -167,12 +188,12 @@ def _best_distance(a, b, gaps, original, *, trimmed=False):
     return _contour_distance(a, b, gaps, baseline)
 
 
-def _inset_tracks(gray, offset, depth, sigma, span):
+def _inset_tracks(gray, offset, depth, sigma, span, threshold):
     """越过扫描白边，在页内拟合去网点后的轮廓，再延长至纸边。"""
     from scipy.ndimage import gaussian_filter
 
     softened = gaussian_filter(gray, (.75*sigma, sigma))
-    for fit in _fit_edges(softened[offset:offset+depth], span, .17, smooth=True):
+    for fit in _fit_edges(softened[offset:offset+depth], span, threshold, smooth=True):
         if fit is None:
             yield None
             continue
@@ -183,83 +204,254 @@ def _inset_tracks(gray, offset, depth, sigma, span):
         if len(idx) > 192:
             idx = idx[np.argsort(strength[idx])[-192:]]
         edge = origin - (offset + .5) * slope
-        yield edge[idx], slope[idx], strength[idx], rms[idx]
+        isolation = _isolation(origin[idx] + depth/2*slope[idx], slope[idx])
+        yield edge[idx], slope[idx], strength[idx]**1.5 * isolation, rms[idx]
 
 
-def _matches(a, b, limit):
-    """同极性、走向相近的轮廓在缺口中线相遇时所需的总间距。"""
-    for scale in ((3, 15, 1, 4), (4, 20, 1.25, 5), (8, 17, 1.25, 5), (12, 23, 1.5, 6)):
-        for left, right in zip(_inset_tracks(a, *scale), _inset_tracks(b, *scale)):
+def _line_pairs(a, b, scales, threshold, min_weight, *, shallow=False):
+    """把同极性、走向相近的轮廓延伸到纸边。斜率方向从第一页指向第二页。"""
+    for scale in scales:
+        for left, right in zip(_inset_tracks(a, *scale, threshold), _inset_tracks(b, *scale, threshold)):
             if left is None or right is None:
                 continue
             y, u, w, err = left
             z, v, r, dev = right
-            # 两侧的斜率都朝页内量。接近水平的线无法区分不同间距。
+            # 两侧取样方向相反，同一轮廓的两段斜率应互为相反数。
             turn = abs(u[:, None] + v)
-            i, j = np.nonzero((turn <= .55) & (abs(u[:, None] - v) >= .17))
-            distance = 2 * (y[i]-z[j]) / (u[i]-v[j])
-            weight = np.minimum(w[i], r[j])**1.5 / (1 + (turn[i, j]/.3)**2) / (1 + err[i] + dev[j])
-            ok = (weight >= .06) & (distance >= -8) & (distance <= limit+8)
+            slope = (v - u[:, None]) / 2
+            if shallow:
+                valid = (turn < .30) & (abs(slope) < .22) & (abs(y[:, None]-z) <= MAX_OFFSET+16)
+            else:
+                valid = (turn <= .55) & (abs(slope) >= .085)
+            i, j = np.nonzero(valid)
+            weight = np.minimum(w[i], r[j]) / (1 + (turn[i, j]/.3)**2) / (1 + err[i] + dev[j])
+            ok = weight >= min_weight
             if ok.any():
-                yield np.stack((distance[ok], weight[ok], y[i[ok]], z[j[ok]]))
+                yield y[i[ok]], z[j[ok]], slope[i[ok], j[ok]], weight[ok]
 
 
-def _inset_distance(sides, gaps, original, *, trimmed=False):
-    """只让多处独立轮廓共同支持的缺口改变间距，允许仅局部画格跨页。"""
-    from scipy.ndimage import gaussian_filter1d
+def _section_votes(y, z, score, length):
+    """每段只留最强一票，避免同一笔的两条边、多种尺度或一团网点重复计分。"""
+    votes = []
+    for axis in (y, z):
+        bins, ids = np.unique(np.rint((axis-(length-1)/2)/48), return_inverse=True)
+        local = np.zeros((len(bins), *score.shape[1:]))
+        np.maximum.at(local, ids, score)
+        votes.append(local)
+    return votes, np.minimum(*(v.sum(axis=0) for v in votes))
 
-    a, b = [side.mean(axis=2) for side in sides]
-    matches = list(_matches(a, b, min(gaps[-1], 192)))
+
+class _Peak(NamedTuple):
+    distance: int
+    value: float
+    share: float
+    sections: int
+    scores: np.ndarray
+
+
+def _inset_peak(a, b, gaps, scales, threshold=.17, min_weight=.06, *, capped=False):
+    matches = []
+    for y, z, slope, weight in _line_pairs(a, b, scales, threshold, min_weight):
+        distance = (z-y) / slope
+        ok = (distance >= -8) & (distance <= min(gaps[-1], 192)+8)
+        if ok.any():
+            matches.append(np.stack((distance[ok], weight[ok], y[ok], z[ok])))
     if not matches:
         return None
     dist, weight, y, z = np.concatenate(matches, axis=1)
     if len(dist) > 2048:
         return None  # 重复排线产生大量歧义配对，避免分配过大的评分矩阵。
-    # 越远的外推允许越大的误差。每段只保留最强的一票，避免两条边、
-    # 多种取样尺度或一团网点重复计分。两侧都必须有分散的支持。
+    if capped:
+        # 一根特别黑的线即使略有错配，也不应压过几处独立的细轮廓。
+        weight = np.minimum(weight, .25)
+    # 越远的外推允许越大的误差。两侧都必须有分散的支持。
     width = 1.65 + .08 * np.maximum(dist, 0)
     score = weight[:, None] * np.exp(-.5*((gaps-dist[:, None])/width[:, None])**2)
-    votes = []
-    for axis in (y, z):
-        bins, ids = np.unique(np.rint((axis-a.shape[1]/2)/48), return_inverse=True)
-        local = np.zeros((len(bins), len(gaps)))
-        np.maximum.at(local, ids, score)
-        votes.append(local)
-    total = np.minimum(*(v.sum(axis=0) for v in votes))
+    votes, total = _section_votes(y, z, score, a.shape[1])
     peak = int(total.argmax())
     value = total[peak]
-    # 已有明确的白纸边时，需更强的轮廓证据才在刚裁净的画面中重新加缝。
-    if value < (1 if trimmed else .5) or any(np.count_nonzero(v[:, peak] > .05) < 3 for v in votes):
+    sections = min(np.count_nonzero(v[:, peak] > .05) for v in votes)
+    if sections < 2:
         return None
     support = max(v.max(axis=1).sum() for v in votes)
-    if value < (.55 if value >= 1 else .4) * support:
-        return None  # 密集的独立排线可碰巧匹配很多次，但各段支持的间距并不一致。
-    distance = int(gaps[peak])
-    other = total[abs(gaps-distance) > max(6, .24*distance)]
-    if other.size and other.max() > .85*value:
-        return None
-    if value < 1:
-        # 轮廓较弱时检查粗略的明暗分布，排除不相关的两页碰巧对上线。
-        x, y = [gaussian_filter1d(side[6:20].mean(axis=0), 20) for side in (a, b)]
-        x, y = x-x.mean(), y-y.mean()
-        if x @ y <= .1 * np.linalg.norm(x) * np.linalg.norm(y):
+    return _Peak(int(gaps[peak]), value, value/support, sections, total)
+
+
+def _profile_similarity(a, b):
+    """线索稀少时用沿缝的明暗起伏排除错配，底色不参与间距计算。"""
+    from scipy.ndimage import gaussian_filter1d
+
+    x, y = [gaussian_filter1d(side[6:20].mean(axis=0), 20) for side in (a, b)]
+    x, y = x-x.mean(), y-y.mean()
+    return (x @ y) / max(1e-9, np.linalg.norm(x) * np.linalg.norm(y))
+
+
+def _confirm_expansion(a, b, gaps, original, peak):
+    """精确峰值有歧义时，检查几种取样是否仍一致支持拉开。"""
+    distances = []
+    strong = 0
+    for scales in (_NORMAL, _FINE, _SOFT):
+        if scales != _NORMAL:
+            peak = _inset_peak(a, b, gaps, scales, .11, .04, capped=True)
+        if peak is None or peak.value < .20 or peak.share < .30:
             return None
-    if total[np.searchsorted(gaps, original)] >= .95*value:
-        return original
-    return distance
+        if peak.distance <= original + 2 or (peak.sections == 2 and peak.share < .5):
+            return None
+        # 超过限幅的候选会得到同样的预览，真正的反证是更窄的缝也能接好。
+        extra = min(AUTO_MAX_GAP, peak.distance-original)
+        narrower = peak.scores[gaps < original + 2*extra/3]
+        if narrower.max(initial=0) > .85 * peak.value:
+            return None
+        if peak.sections >= 4 and peak.share >= .5:
+            strong += 1
+        distances.append(peak.distance)
+    distances.sort()
+    # 线索稀少时不随外推距离放宽容差，两条近水平线的误差容易被成倍放大。
+    tolerance = max(12, .20*distances[1]) if strong >= 2 else 12
+    if distances[2]-distances[0] > tolerance:
+        return None
+    # 仅有两段时不能靠同一处的许多排线凑票。多段强轮廓可以跨越不同底色。
+    if strong < 2 and _profile_similarity(a, b) < .25:
+        return None
+    return distances[1]
 
 
-def choose_spacing(pages, vertical, trim, bands=(), *, black=False, max_gap):
+def _inset_distance(sides, gaps, original, *, trimmed=False):
+    """只让多处独立轮廓共同支持的缺口改变间距，允许仅局部画格跨页。"""
+    a, b = [side.mean(axis=2) for side in sides]
+    peak = _inset_peak(a, b, gaps, _NORMAL, capped=not trimmed)
+    if peak is None or peak.scores[np.searchsorted(gaps, original)] >= .95*peak.value:
+        return None
+    other = peak.scores[abs(gaps-peak.distance) > max(6, .24*peak.distance)]
+    if (peak.value >= 1 and peak.sections >= 3 and peak.share >= .55
+            and other.max(initial=0) <= .85*peak.value):
+        return peak.distance
+    if trimmed:
+        return None
+    return _confirm_expansion(a, b, gaps, original, peak)
+
+
+def _shallow_fit(a, b, scales):
+    """用近平行于拼接方向的轮廓测错位，同时尝试多种间距，分离斜线引起的高差。"""
+    pairs = list(_line_pairs(a, b, scales, .12, .06, shallow=True))
+    if not pairs:
+        return None
+    y, z, slope, weight = np.concatenate(pairs, axis=1)
+    if not 4 <= len(y) <= 1024:
+        return None
+    offsets = np.arange(-MAX_OFFSET, MAX_OFFSET+1)
+    gaps = np.arange(0, AUTO_MAX_GAP+1, 3)
+    # 第二页沿缝移动 offset 后，轮廓连续的条件为 y + slope * gap = z + offset。
+    expected = (y-z)[:, None] + slope[:, None]*gaps
+    error = expected[:, None, :] - offsets[:, None]
+    score = np.minimum(weight, .25)[:, None, None] * np.exp(-.5*(error/2)**2)
+    votes, total = _section_votes(y, z, score, a.shape[1])
+    i, j = np.unravel_index(total.argmax(), total.shape)
+    best = total[i, j]
+    if (best < .65 or any(np.count_nonzero(v[:, i, j] > .06) < 4 for v in votes)
+            or best < .4 * max(v.max(axis=(1, 2)).sum() for v in votes)
+            or total[abs(offsets-offsets[i]) > 6].max() > .7*best):
+        return None
+    # 平行线只能证明错位。贴合也能接得好时，间距仍交给斜轮廓判断。
+    if total[:, 0].max() >= .85*best:
+        i, j = total[:, 0].argmax(), 0
+    return int(offsets[i]), int(gaps[j])
+
+
+def choose_alignment(pages, vertical, trim):
+    """返回相对于居中的位移及浅斜线共同支持的备选间距。"""
+    axis = int(vertical)
+    lengths = [p.size[1-axis] for p in pages]
+    length = min(lengths)
+    if (length < 192 or length < max(lengths)*.85
+            or any(p.size[axis]-cut < 40 for p, cut in zip(pages, trim))):
+        return 0, 0
+    a, b = [_strip(p, vertical, i == 0, cut, length, 40).mean(axis=2)
+            for i, (p, cut) in enumerate(zip(pages, trim))]
+    fits = []
+    for scales in (_NORMAL, _FINE, _SOFT):
+        fit = _shallow_fit(a, b, scales)
+        if fit is None:
+            return 0, 0
+        fits.append(fit)
+    shifts, gaps = map(sorted, zip(*fits))
+    if shifts[2]-shifts[0] > 3:
+        return 0, 0
+    # 浅斜率的微小误差会被外推放大，要求三次都支持拉开，且至少两次接近。
+    agreed = gaps[0] and min(gaps[2]-gaps[1], gaps[1]-gaps[0]) <= 6
+    return shifts[1], gaps[1] if agreed else 0
+
+
+def _outlines(gray, scale):
+    """外轮廓将两大片区域分开。细线若能勾出形状也保留，排线和轮廓内部的高光较弱。"""
+    from scipy.ndimage import gaussian_filter1d
+
+    start, depth, _, _ = scale
+    x = np.arange(start, start+depth)
+    across = np.arange(-72, 72)
+    for sign, tracks in zip((-1, 1), _inset_tracks(gray, *scale, .12)):
+        if tracks is None:
+            continue
+        for y, slope, strength, error in zip(*tracks):
+            if strength < .12 or error > 1:
+                continue
+            center = np.rint(y + slope*(x+.5)).astype(int)
+            if center.min() < 72 or center.max() >= gray.shape[1]-72:
+                continue
+            patch = gray[x[:, None], center[:, None] + across]
+            contrast = sign*(patch[:, 72:].mean() - patch[:, :72].mean())
+            if contrast < .30:
+                continue
+            # 密集排线最外侧也能形成反差，但横穿它会连续反复变亮变暗。
+            profile = gaussian_filter1d(patch.mean(axis=0), 2)
+            if np.abs(np.diff(profile)).sum() <= 7*contrast:
+                yield sign, y, np.arctan(slope), np.sqrt(strength)*contrast/(1+error)
+
+
+def _outline_distance(sides, suggested):
+    """多处轮廓已确认跨页后，优先核对稳定的大形状，避免一排背景线主导间距。"""
+    a, b = [side.mean(axis=2) for side in sides]
+    estimates = []
+    for scale in (_FINE[0], _NORMAL[0], _FINE[2], _SOFT[0], _SOFT[-1]):
+        left, right = (list(_outlines(side, scale)) for side in (a, b))
+        best = None
+        for sign, y, u, w in left:
+            for polarity, z, v, r in right:
+                # 弧形轮廓的切线可转弯。用两端切线方向的角平分线估计连接两点的弦。
+                angle = (v-u)/2
+                if sign != polarity or u*v >= 0 or abs(u+v) > .80 or abs(angle) < .18:
+                    continue
+                distance = (z-y)/np.tan(angle)
+                weight = min(w, r)
+                if -4 <= distance <= 96 and weight >= .14 and (best is None or weight > best[0]):
+                    best = weight, y, z, distance
+        if best is not None:
+            estimates.append(best[1:])
+    # 不同取样深度都须指向同一处外轮廓。内部细节不一致时沿用多段投票。
+    if len(estimates) >= 3:
+        y, z, distance = np.median(estimates, axis=0)
+        same = sum(abs(p-y) < 24 and abs(q-z) < 24 and abs(d-distance) <= max(5, .2*distance)
+                   for p, q, d in estimates)
+        if same >= 3 and abs(distance-suggested) > 4:
+            return max(0, round(distance))
+    return suggested
+
+
+def choose_spacing(pages, vertical, trim, bands=(), *, black=False, max_gap, offset=0, fallback_gap=0):
     """先去白纸边，再按画线计算新增间距。黑边仍须由画线确认才裁。"""
     keep = ([0, 0] if black else list(trim), 0)
     axis = int(vertical)
     lengths = [p.size[1-axis] for p in pages]
     length = min(lengths)
     depth = min(40, *(p.size[axis]-cut for p, cut in zip(pages, trim)))
-    if length < 48 or length < max(lengths) * .85 or depth < 5:
+    if length-abs(offset) < 48 or length < max(lengths) * .85 or depth < 5:
         return keep
     sides = [_strip(p, vertical, i == 0, cut, length, depth)
              for i, (p, cut) in enumerate(zip(pages, trim))]
+    if offset:
+        sides = [sides[0][:, max(0, offset):length+min(0, offset)],
+                 sides[1][:, max(0, -offset):length-max(0, offset)]]
+        length -= abs(offset)
     # 排除成框的黑直线、上下页眉和整片纯色。空对白区不作为匹配证据。
     border = max(1, length // 40)
     a, b = [s[:, border:-border] for s in sides]
@@ -274,6 +466,10 @@ def choose_spacing(pages, vertical, trim, bands=(), *, black=False, max_gap):
     distance = _best_distance(a, b, gaps, gap, trimmed=trimmed)
     if depth >= 35 and distance is None:
         distance = _inset_distance(sides, gaps, gap, trimmed=trimmed)
+    if distance is None and not black:
+        distance = min(max_gap, fallback_gap)
+    if not black and depth >= 35 and distance:
+        distance = min(max_gap, _outline_distance(sides, distance))
     if distance is None or distance == gap:
         return keep
     if distance > gap:
