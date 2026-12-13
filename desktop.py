@@ -23,7 +23,7 @@ from comicfix.viewer import page_names
 from launcher import Window
 from PIL import Image, ImageTk
 
-MODES = {"待处理": "inbox", "已接受": "accepted", "已拼接": "joined", "已保留": "kept", "全部修改": "all"}
+MODES = {"待处理": "inbox", "已接受": "accepted", "已保留": "kept"}
 TURNS = {0: "原向", 90: "右 90°", 180: "180°", 270: "左 90°"}
 AI_STAGES = {"waiting": "等 AI 复核", "sending": "传输中", "in_flight": "AI 已取图"}
 AI_TIMED = ("sending", "in_flight")
@@ -613,7 +613,7 @@ class PageComparison:
         except Exception as error:
             self.messages[0] = self.messages[2] = f"无法读取前后页\n{error}"
         trial, self.trial = self.trial, None
-        if trial and self.pages:
+        if self.inline and self.pages:
             self.restore_neighbors(trial)
         self.resize()
         if self.inline and self.review.current.get("pair"):
@@ -1155,18 +1155,23 @@ class InlinePages(PageComparison):
                          tuple(self.pair) if self.spread else (), bool(self.spread and self.vertical),
                          self.spacing_choice, self.spread_angle, self.offset_choice)
 
+    def neighbor_default(self, i):
+        if i not in self.suggested_order():
+            return 0
+        return self.review.current.get("single_turns", {}).get(self.pages.names[i], 0)
+
     def restore_neighbors(self, trial):
-        if not trial.pages:
-            return
+        # 三页对照只用各页的独立建议。按拼接建议转图要等用户点预览。
         for k, i in enumerate((0, 2)):
-            if (self.reserved(i) or not self.images[i] or trial.pages.names[i] != self.pages.names[i]
-                    or trial.pages.sizes[i] != self.pages.sizes[i]
-                    or trial.pages.images[k] != self.pages.images[k]):
+            source = self.pages.images[k]
+            if self.reserved(i) or not source:
                 continue
-            self.angles[i] = trial.angles[i]
+            same = (trial and trial.pages and trial.pages.names[i] == self.pages.names[i]
+                    and trial.pages.sizes[i] == self.pages.sizes[i] and trial.pages.images[k] == source)
+            self.angles[i] = trial.angles[i] if same else self.neighbor_default(i)
             if self.angles[i]:
-                self.images[i] = self.images[i].rotate(-self.angles[i], expand=True)
-            if i in trial.pair and trial.current is self.images[1]:
+                self.images[i] = source.rotate(-self.angles[i], expand=True)
+            if same and i in trial.pair and trial.current is self.images[1]:
                 # 只恢复仍相邻且画面未变的组合，按新书版本重新检测接缝。
                 self.preview(i, trial.vertical, order=trial.pair, spread_angle=trial.spread_angle,
                              spacing_choice=trial.spacing_choice, offset_choice=trial.offset_choice)
@@ -1202,7 +1207,7 @@ class InlinePages(PageComparison):
             self.images[i] = source.rotate(-angle, expand=True) if angle else source
             self.angles[i] = angle
         self.review.images = self.review.images[0], self.images[1]
-        self.review.preview_delta = self.angles[1]
+        self.review.preview_delta = (self.angles[1] + self.review.current["total"] - self.review.initial_angle()) % 360
         self.preview(next(i for i in order if i != 1), pair["vertical"], order=order)
 
     def page_title(self, i):
@@ -1746,7 +1751,7 @@ class Review:
     def adjusting(self):
         return self.preview_delta or (self.inbox and (
             self.inline.shifted or self.inline.move_future is not None or self.inline.spread is not None
-            or self.inline.angles[0] or self.inline.angles[2]))
+            or any(self.inline.angles[i] != self.inline.neighbor_default(i) for i in (0, 2))))
 
     def turn(self, angle):
         if (self.busy or self.app.closing or not self.images or self.current["replaced_by"]
@@ -1809,8 +1814,11 @@ class Review:
                 text = "检查两页的顺序、方向和接缝。点「接受拼接」直接提交，按 Esc 返回。"
             elif pair := row.get("pair"):
                 order = self.inline.suggested_order()
-                if self.preview_delta or self.inline.turn_side is not None:
-                    text = "点哪页的「接受转向」就只旋转该页并取消配对，其他页不变。要拼接请先预览。"
+                if self.book_delta() or self.inline.turn_side is not None:
+                    text = "「接受转向」只旋转所选页并取消配对。"
+                    if len(row.get("single_turns", {})) == 2:
+                        text += "另一页仍可单独确认。"
+                    text += "中间的拼接预览会按配对建议调整方向。"
                 elif self.inline.pages and not order:
                     text = "建议的两页已不相邻，请重新扫描本书。"
                 elif order and not pair["vertical"] and (order[0] > order[1]) != self.inline.rtl:
@@ -2059,7 +2067,8 @@ class Review:
                     all(self.current.get(k) == rows[index_in_list].get(k) for k in
                         ("id", "accepted_at", "replaced_by", "name", "path", "angle", "total",
                          "basis", "join_info", "pair")))
-            keep = same and not reload_sides and self.preview_stamp == rows[index_in_list].get("current_stamp")
+            keep = (same and not reload_sides and self.preview_stamp == rows[index_in_list].get("current_stamp")
+                    and self.current.get("single_turns") == rows[index_in_list].get("single_turns"))
             untouched = (neighbor and rows and self.current and self.current["name"] not in join_spec["names"]
                          and self.current["id"] == rows[index_in_list]["id"])
             trial = self.inline.snapshot() if self.inbox and (untouched or same and not keep and self.adjusting()) else None
@@ -2134,8 +2143,7 @@ class Review:
             else:
                 self.captions[1].set("修改后")
                 empty = {"inbox": "目前没有待处理的页面",
-                         "kept": "没有已保留的页面", "joined": "暂无拼接记录",
-                         "accepted": "没有已接受的修改", "all": "暂无修改记录"}
+                         "accepted": "没有已接受的修改", "kept": "没有已保留的页面"}
                 self.headline.set("没有匹配的记录" if query else empty[mode])
                 if mode == "kept":
                     self.details.set("选择保留原图的页面会出现在这里。")
@@ -2143,6 +2151,9 @@ class Review:
                 elif query:
                     self.details.set("点击“清除筛选”清空搜索条件。")
                     self.notice.set("可以按书名、路径或页名查找。")
+                elif mode == "accepted":
+                    self.details.set("已接受的修改和拼接结果会出现在这里。")
+                    self.notice.set("可以按拼接前任一页的页名查找拼接结果。")
                 else:
                     self.details.set("需要你确认方向的页面会出现在这里。")
                     self.notice.set("处理过的页面仍可在“已接受”或“已保留”中查阅。")
@@ -2255,7 +2266,7 @@ class Review:
         if row.get("join_info"):
             self.arrange_originals(row)
         if row.get("absorbed"):
-            self.notice.set("这条记录已被后续拼接替代，请在「已拼接」查看最新结果。")
+            self.notice.set("这条记录已被后续拼接替代，请在「已接受」查看最新拼接结果。")
             return
         if Path(row["path"]).suffix.lower() == ".pdf":
             self.notice.set("PDF 仅保留历史记录，不再读取或修改。")

@@ -17,7 +17,7 @@ _QUESTION_MODES = {"review", "kept", "important", "optional"}
 _INBOX_MODES = {"inbox", "focus"}  # 兼容旧版调用，所有未确认页均进入同一待处理列表。
 _EDITS = """ FROM edits e JOIN history h ON h.id=e.event
     LEFT JOIN questions link ON link.spread_edit=e.id AND link.spread_edit>0 """
-_QUESTIONS = " FROM review_candidates e JOIN files h ON h.path_key=e.path_key "
+_QUESTIONS = " FROM page_candidates e JOIN files h ON h.path_key=e.path_key "
 
 
 def _filter(mode, search):
@@ -47,7 +47,7 @@ def _filter(mode, search):
         clause += " AND (instr(lower(h.path),lower(?)) OR instr(lower(e.name),lower(?))"
         values = (search.strip(), search.strip())
         if mode == "review":
-            clause += " OR instr(lower(e.partner),lower(?))"
+            clause += " OR (NOT e.separate_turns AND instr(lower(e.partner),lower(?)))"
             values += (search.strip(),)
         if mode in ("accepted", "joined", "all"):
             clause += (" OR instr(lower(json_extract(e.join_info,'$.names[0]')),lower(?))"
@@ -117,12 +117,7 @@ _SELECT = f"""
 # 负数 ID 与已发生的修改区分。待复核页还未写回，页码和对照图都取自当前文件。
 _QUESTION_SELECT = f"""
     SELECT {_DIRECTION},e.pair_info,e.partner,-e.id AS id, NULL AS event, e.path_key, e.name, e.guess, e.score, e.model,
-           CASE WHEN e.pair_info IS NOT NULL THEN
-             (SELECT s.suggestion FROM questions s WHERE s.path_key=e.path_key AND s.name=e.name
-              AND s.confirmed_at IS NULL AND s.spread_edit IS NULL AND s.suggestion<>0) END AS anchor_turn,
-           CASE WHEN e.pair_info IS NOT NULL THEN
-             (SELECT s.suggestion FROM questions s WHERE s.path_key=e.path_key AND s.name=e.partner
-              AND s.confirmed_at IS NULL AND s.spread_edit IS NULL AND s.suggestion<>0) END AS partner_turn,
+           -e.source_id AS source_id, e.anchor_turn, e.partner_turn,
            e.guess AS raw_guess, e.priority, e.suggestion, {_review_fields("e")},
            0 AS angle, 0 AS total, e.confirmed_at AS accepted_at, NULL AS replaced_by,
            h.path, 'question' AS action, e.opened_at AS recorded_at, h.path AS backup,
@@ -155,8 +150,15 @@ def _decode(record, mode):
 def _inbox_question(row, term):
     # review 直接查询保留原始判断。列表只显示已核验的建议角度。
     row["guess"] = row["suggestion"]
-    if row["pair"] and term and term not in row["name"].casefold() and term in row["partner"].casefold():
-        return focus_pair(row, row["partner"])
+    if row["pair"]:
+        turns = row["single_turns"]
+        # 搜索具体页时优先该页。仅另一页有独立建议时，默认让它居中。
+        matches = [n for n in (row["name"], row["partner"]) if term and term in n.casefold()]
+        if len(turns) < 2 and len(matches) == 1:
+            row = focus_pair(row, matches[0])
+        elif row["name"] not in turns and row["partner"] in turns:
+            row = focus_pair(row, row["partner"])
+        row["guess"] = turns.get(row["name"], 0)
     return row
 
 
@@ -188,7 +190,7 @@ def inbox(db: Ledger, search="", limit=100, focus=None, anchor=None, *, offset=0
     pending, args = _filter("pending", search)
     review, extra = _filter("review", search)
     # 先只取排序键，不让下方包含历史版本、配对、转向等信息的详细查询遍历所有候选。
-    # review_candidates.name 是按正文顺序选出的配对锚点，搜索伙伴时也不变。
+    # 双转向各按正文位置排序。只有一条的配对仍按原锚点排序，搜索伙伴时也不变。
     query = f"""WITH matches(path_key, name, id) AS (
                     SELECT e.path_key,e.name,e.id {_EDITS} WHERE {pending}
                     UNION ALL
@@ -290,6 +292,7 @@ def preview_row(db, row):
     with db.guard:
         fresh = db.conn.execute(_QUESTION_SELECT + " WHERE e.id=?", (-row["id"],)).fetchone()
         if (not fresh or row["path_key"] != fresh["path_key"] or row.get("pair_info") != fresh["pair_info"]
+                or row.get("source_id", row["id"]) != fresh["source_id"]
                 or {row["name"], row.get("partner")} != {fresh["name"], fresh["partner"]}):
             raise ValueError("此页已有新结果，请刷新记录")
         pending = db.pending(Path(fresh["path"]))
@@ -665,7 +668,7 @@ def dismiss_pair(db, edit_id):
         path = _question_file(row)
         if db.pending(path):
             raise ValueError("这本书正在写回，请稍后再试")
-        pairscan.dismiss(db, -edit_id)
+        pairscan.dismiss(db, -row["source_id"])
 
 
 @serialized

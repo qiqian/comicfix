@@ -454,9 +454,11 @@ class DeferredUI(TestCase):
             self.assertEqual(result.tobytes(), expected)
             self.assertEqual(result.getpixel((20, 5)), (0, 0, 0))
         panel = self.app.review
-        panel.mode.set("已拼接")
+        self.assertEqual(list(desktop.MODES), ["待处理", "已接受", "已保留"])
+        panel.mode.set("已接受")
         panel.load()
         self.wait(lambda: not panel.busy and panel.total == 1 and panel.images)
+        self.assertTrue(panel.current["join_info"])
         self.assertIn("新增黑色间距 28 像素", panel.details.get())
         self.assertTrue(panel.trim_button.instate(["disabled"]))
         self.assertEqual([image.size for image in panel.images[0]], [(20, 30), (20, 30)])

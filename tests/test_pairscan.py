@@ -209,7 +209,10 @@ class BookScanTests(TestCase):
                        pairs=pairscan.Result(sha, True, "default", [match]))
         original, = history.records(self.db, "inbox")
         hit, = history.records(self.db, "inbox", " 2.PNG ")
-        self.assertEqual((hit["id"], hit["pair"], hit["guess"]), (original["id"], match, 0))
+        self.assertEqual((hit["id"], hit["pair"], hit["guess"]), (original["id"], match, 90))
+        self.assertEqual((original["name"], original["guess"]), ("2.png", 90))
+        first, = history.records(self.db, "inbox", "10.png")
+        self.assertEqual((first["name"], first["guess"]), ("10.png", 0))
         self.assertEqual((hit["name"], hit["partner"], hit["single_turns"]), ("2.png", "10.png", {"2.png": 90}))
         self.assertEqual(history.records(self.db, "inbox", ".png"), [original])
         self.assertEqual(history.preview_row(self.db, hit)["name"], "2.png")
@@ -226,6 +229,50 @@ class BookScanTests(TestCase):
         self.assertEqual(history.count(self.db, "inbox"), 0)
         self.assertEqual(digest(self.path), sha)
 
+    def test_two_turns_have_distinct_spine_rows_and_one_pair_action(self):
+        self.book(names=("10", "2"), epub=True)
+        sha = digest(self.path)
+        names = ["10.png", "2.png"]
+        pair = dict(first=names[0], second=names[1], names=names[::-1], angles=[90, 90],
+                    vertical=True, score=.61, reason="旧版试拼")
+        scan = pairscan.Result(sha, True, "default", [pair], order=names)
+        self.db.finish(self.path, stamp(self.path), sha, "checked",
+                       Report(pages=2, review={n: dict(deferred_angle=90) for n in names}), pairs=scan)
+        rows, total = history.inbox(self.db)
+        self.assertEqual((total, scan.combined, history.count(self.db, "inbox")), (2, 1, 2))
+        self.assertEqual([r["name"] for r in rows], names)
+        self.assertNotEqual(rows[0]["id"], rows[1]["id"])
+        self.assertEqual(rows[0]["source_id"], rows[1]["source_id"])
+        self.assertEqual(self.db.details(self.path, stamp(self.path), visible=True)["review"], 2)
+        for i, row in enumerate(rows):
+            self.assertEqual(history.inbox(self.db, names[i]), ([row], 1))
+            self.assertEqual(history.count(self.db, "inbox", names[i]), 1)
+            self.assertEqual(history.inbox(self.db, limit=1, offset=i), ([row], 2))
+            original, turned = history.comparison(history.preview_row(self.db, row))
+            self.assertEqual(turned.tobytes(), original.transpose(Image.Transpose.ROTATE_270).tobytes())
+        jobs.enqueue_pair_turn(self.db, rows[1], 90)
+        left, = history.records(self.db, "inbox")
+        self.assertEqual((left["name"], left["guess"], left["pair"]), (names[0], 90, None))
+        self.assertEqual(tuple(self.db.conn.execute("SELECT name,angle FROM repair_queue").fetchone()),
+                         (names[1], 90))
+        self.assertEqual(digest(self.path), sha)
+
+    def test_two_reduced_sideways_spreads_need_strong_vertical_seam(self):
+        self.book(names=("1", "2"), epub=True)
+        self.engine.detector = lambda im: Decision(90, 90, .99)
+        vertical = dict(hint(score=.62), vertical=True, angles=[90, 90])
+        with patch.object(pairmodel, "match", return_value=vertical), \
+                patch.object(pairscan, "typical_size", return_value=(200, 270)):
+            result = self.scan()
+        self.assertEqual(result.pairs.matches, [])
+        self.assertEqual([r["guess"] for r in history.records(self.db, "inbox")], [90, 90])
+        self.assertFalse(pairscan._spread_size((135, 200), 90, (200, 270)))
+        self.assertFalse(pairscan._spread_size((201, 300), 90, None))
+        history.set_reading_direction(self.db, key(self.path), False)
+        with patch.object(pairmodel, "match", return_value=dict(vertical, score=.96)), \
+                patch.object(pairscan, "typical_size", return_value=(200, 270)):
+            self.assertEqual(len(self.scan().pairs.matches), 1)
+
     def test_pair_turn_preserves_partner_and_rolls_back_if_queue_fails(self):
         self.book(names=("1", "2"))
         sha = digest(self.path)
@@ -234,7 +281,7 @@ class BookScanTests(TestCase):
         self.db.finish(self.path, stamp(self.path), sha, "checked",
                        Report(pages=2, review={"2.png": dict(deferred_angle=180)}),
                        pairs=pairscan.Result(sha, True, "default", [match]))
-        row, = history.records(self.db, "inbox")
+        row, = history.records(self.db, "inbox", "1.png")
         for angle in (0, 45, 360):
             with self.assertRaises(ValueError):
                 jobs.enqueue_pair_turn(self.db, row, angle)
@@ -243,7 +290,7 @@ class BookScanTests(TestCase):
         with patch.object(jobs, "_queue_rotation", side_effect=ValueError("占用")):
             with self.assertRaises(ValueError):
                 jobs.enqueue_pair_turn(self.db, row, 90)
-        self.assertEqual(history.records(self.db, "inbox"), [row])
+        self.assertEqual(history.records(self.db, "inbox", "1.png"), [row])
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM pair_rejections").fetchone()[0], 0)
         jobs.enqueue_pair_turn(self.db, row, 90)
         partner, = history.records(self.db, "inbox")
@@ -296,12 +343,12 @@ class BookScanTests(TestCase):
         self.engine.detector = lambda im: Decision(90, 90, .99)
         with patch.object(pairmodel, "match", side_effect=[hint(), hint(False)]):
             self.scan()
-            first, = history.records(self.db, "inbox")
+            first, = history.records(self.db, "inbox", "2.png")
             history.dismiss_pair(self.db, first["id"])
             self.assertEqual(self.scan().action, "skipped")
             history.set_reading_direction(self.db, key(self.path), False)
             self.scan()
-        second, = history.records(self.db, "inbox")
+        second, = history.records(self.db, "inbox", "1.png")
         self.assertEqual(second["pair"]["names"], ["1.png", "2.png"])
         history.dismiss_pair(self.db, second["id"])
         row = history.records(self.db, "inbox")[0]

@@ -43,7 +43,7 @@ def enqueue_pair_turn(db, preview, angle):
             raise ValueError("本书正在写回，请稍后再试")
         pair = conn.execute("""SELECT id FROM questions WHERE id=? AND path_key=?
             AND pair_anchor=? AND partner=? AND confirmed_at IS NULL""",
-            (-preview["id"], pk, first, second)).fetchone()
+            (-preview.get("source_id", preview["id"]), pk, first, second)).fetchone()
         if pair:
             # 选中页即将改变方向，旧角度的候补接缝不能再占用它。另一页仍可参与递补。
             conn.execute("DELETE FROM pair_alternatives WHERE path_key=? AND ? IN (first,second)", (pk, name))

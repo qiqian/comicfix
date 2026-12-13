@@ -67,6 +67,26 @@ def install(conn):
         FROM questions q WHERE q.confirmed_at IS NOT NULL OR q.pair_info IS NOT NULL OR (
           NOT EXISTS(SELECT 1 FROM questions p WHERE p.path_key=q.path_key AND p.pair_anchor=q.name)
           AND NOT EXISTS(SELECT 1 FROM questions p WHERE p.path_key=q.path_key AND p.partner=q.name))""")
+    # AI 仍领一组图。桌面按有独立转向建议的页展开，复用第二页的真实 ID，
+    # 两行共用原配对的状态及操作 ID。只为试拼提出的角度不能生成单页待办。
+    conn.execute("""CREATE TEMP VIEW page_candidates AS
+        SELECT t.id, c.id AS source_id, t.path_key,
+               CASE WHEN t.id=c.id THEN c.name ELSE c.partner END AS name,
+               CASE WHEN t.id=c.id THEN c.partner ELSE c.name END AS partner,
+               CASE WHEN t.id=c.id THEN a.suggestion ELSE b.suggestion END AS anchor_turn,
+               CASE WHEN t.id=c.id THEN b.suggestion ELSE a.suggestion END AS partner_turn,
+               a.id IS NOT NULL AND b.id IS NOT NULL AS separate_turns,
+               c.pair_info,c.guess,c.score,c.model,c.priority,c.suggestion,c.opened_at,
+               t.confirmed_at,c.spread_edit,c.precheck,c.review_reason,c.review_until,c.review_sending
+        FROM questions t
+        LEFT JOIN questions p ON t.suggestion<>0 AND t.confirmed_at IS NULL AND t.spread_edit IS NULL
+           AND p.path_key=t.path_key AND p.partner=t.name
+        JOIN review_candidates c ON c.id=coalesce(p.id,t.id)
+        LEFT JOIN questions a ON c.pair_info IS NOT NULL AND a.path_key=c.path_key AND a.name=c.name
+           AND a.confirmed_at IS NULL AND a.spread_edit IS NULL AND a.suggestion<>0
+        LEFT JOIN questions b ON c.pair_info IS NOT NULL AND b.path_key=c.path_key AND b.name=c.partner
+           AND b.confirmed_at IS NULL AND b.spread_edit IS NULL AND b.suggestion<>0
+        WHERE p.id IS NULL OR (a.id IS NOT NULL AND b.id IS NOT NULL)""")
 
 
 def needed(db, path, sha):
@@ -132,9 +152,11 @@ def publish(db, pk, result, *, preserve=False):
     result.published = _activate(db, pk, result.matches)
     if result.order is not None:
         inbox_order.publish(conn, pk, result.order)
-    result.combined = conn.execute('''SELECT count(*) FROM questions q WHERE q.path_key=?
-        AND q.pair_info IS NULL AND q.confirmed_at IS NULL AND EXISTS(
-            SELECT 1 FROM questions p WHERE p.path_key=q.path_key AND q.name IN (p.pair_anchor,p.partner))
+    # 合并计数只扣掉被配对替代的单页。双转向时，第二页仍独立显示。
+    result.combined = conn.execute('''SELECT count(*) FROM page_candidates p
+        JOIN questions q ON q.path_key=p.path_key AND q.name IN (p.name,p.partner)
+        WHERE p.path_key=? AND p.pair_info IS NOT NULL AND p.id=p.source_id
+          AND q.confirmed_at IS NULL AND (NOT p.separate_turns OR q.name=p.name)
         ''', (pk,)).fetchone()[0]
     return result.published
 
@@ -352,6 +374,15 @@ def _unsupported_shared_turn(a, b, match, angles, evidence):
     return not (first in singles and other.get("guess") == first and other.get("score", 0) >= .70)
 
 
+def _spread_size(size, angle, reference):
+    """有些书把完整双页缩小后侧放。按转正后的比例判断，排除只有半页高的横条。"""
+    if not reference:
+        return False
+    w, h = size[::-1] if angle % 180 else size
+    single_w, single_h = reference
+    return w > h >= .70 * single_h and abs((w / h) / (2 * single_w / single_h) - 1) < .10
+
+
 def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None):
     """扫描所有有效相邻边，不要求任一页先被方向检测器选中。"""
     from .ledger import key
@@ -436,6 +467,11 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                         match = _upright(z, a, b, match, evidence, detect)
                         if not match or _unsupported_shared_turn(a, b, match, angles, evidence):
                             continue
+                    # 两张完整横图叠起来仍像一张竖页。单页方向一致不能作为纵拼依据。
+                    if (match["vertical"] and match["score"] < STRONG_SEAM
+                            and all(_spread_size(feature(n).shape, angle, reference_size())
+                                    for n, angle in zip((a, b), match["angles"], strict=True))):
+                        continue
                     names, turns = [a, b], list(match["angles"])
                     if match["reverse"]:
                         names.reverse()

@@ -208,7 +208,7 @@ class BackfillTests(TestCase):
                 item, = [r for r in history.records(db, "inbox") if r["pair"]]
                 history.dismiss_pair(db, item["id"])
                 alt, = history.records(db, "inbox")
-                self.assertEqual(alt["partner"], "3.png")
+                self.assertEqual((alt["name"], alt["partner"], alt["guess"]), ("3.png", "2.png", 90))
                 with db.conn:
                     db.conn.execute("UPDATE pair_scans SET version='old'")
             self.scan()

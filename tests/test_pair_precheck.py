@@ -102,6 +102,16 @@ class PairPrecheckTest(unittest.TestCase):
         self.assertEqual(self.submit(item, pair_clear=True)["stale"], 1)
         self.assertFalse(self.db.conn.execute("SELECT 1 FROM repair_queue").fetchone())
 
+    def test_two_independent_turns_still_claim_one_pair(self):
+        self.publish(vertical=True, angles=(90, 90),
+                     review={name: {"deferred_angle": 90} for name in ("a.png", "b.png")})
+        status = self.call("status")
+        self.assertEqual((status["pending"], status["inbox"]), (1, 2))
+        item, = self.call("next")["items"]
+        self.assertEqual(item["angles"], [90, 90])
+        self.assertEqual(self.submit(item, pair_clear=True)["inbox"], 2)
+        self.assertFalse(self.call("next")["items"])
+
     def test_submitted_join_evidence_always_wins_over_keep(self):
         self.publish()
         item, = self.call("next")["items"]

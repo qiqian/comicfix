@@ -560,12 +560,15 @@ class Ledger:
         if visible:
             # 对外导出按待办计数。内部写回仍需保留被配对临时覆盖的单页详情。
             shown = {}
-            for q in self.conn.execute("""SELECT name,pair_info FROM review_candidates e
+            for q in self.conn.execute("""SELECT name,pair_info,anchor_turn,partner_turn,partner FROM page_candidates e
                     WHERE path_key=? AND confirmed_at IS NULL AND COALESCE(spread_edit,0)=0
                     AND NOT EXISTS(SELECT 1 FROM repair_queue j WHERE j.path_key=e.path_key
                         AND (e.name IN (j.name,j.partner) OR e.partner IN (j.name,j.partner)))""", (key(path),)):
                 if q["pair_info"]:
-                    shown[q["name"]] = {"pair": json.loads(q["pair_info"])}
+                    name = q["partner"] if q["partner_turn"] and not q["anchor_turn"] else q["name"]
+                    shown[name] = {"pair": json.loads(q["pair_info"])}
+                    if q["anchor_turn"] or q["partner_turn"]:
+                        shown[name].update(active[name])
                 elif q["name"] in active:
                     shown[q["name"]] = active[q["name"]]
             active = shown

@@ -193,6 +193,7 @@ class ReviewQualityTests(TestCase):
                     "c": dict(guess=180, score=.51)}))
                 db.conn.executescript("""
                     UPDATE questions SET confirmed_at='2026-01-01' WHERE name='c';
+                    DROP VIEW temp.page_candidates;
                     DROP INDEX question_priority;
                     ALTER TABLE questions DROP COLUMN priority;
                     ALTER TABLE questions DROP COLUMN suggestion;

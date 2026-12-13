@@ -234,6 +234,9 @@ def check(root, app_class):
                     assert ("建议纵拼" if vertical else "建议横拼") in panel.headline.get()
                     assert "两页构图连续" in panel.notice.get() and "建议" in window.labels[2]
                     assert "建议" not in window.labels[0]
+                    assert window.angles == [0, 180, 0] and not panel.preview_delta
+                    assert window.accept.winfo_manager() and window.accept.instate(["!disabled"])
+                    rotate(2)
                     assert window.accept.instate(["disabled"]) and not window.accept.winfo_manager()
                     assert window.dismiss_button.winfo_manager() and window.suggested_button.winfo_manager()
                     rotate(2)
@@ -286,7 +289,7 @@ def check(root, app_class):
                             assert archive.namelist() == ["0.png", "1.png"]
                             assert archive.read("0.png") == originals[0]
                             assert Image.open(BytesIO(archive.read("1.png"))).tobytes() == preview
-                        panel.mode.set("已拼接")
+                        panel.mode.set("已接受")
                         panel.reset_filter()
                         wait(lambda: not panel.busy and panel.images and panel.total == 1)
                         details = json.loads(panel.current["join_info"])
@@ -303,7 +306,7 @@ def check(root, app_class):
                     app.close()
                     wait(lambda: app.closed)
             with closing(Ledger(pair_state / "records.sqlite3")) as db:
-                assert history.records(db, "joined" if vertical else "inbox")[0]["reading_rtl"] == int(vertical)
+                assert history.records(db, "accepted" if vertical else "inbox")[0]["reading_rtl"] == int(vertical)
 
         # 配对仅是建议。中图试转后可以只确认转向，左右试转不提交。
         turn_state = base / "配对只转中图"
@@ -337,11 +340,11 @@ def check(root, app_class):
                 app.close()
                 wait(lambda: app.closed)
 
-        # 已经入库的弱配对。按文件名定位第二页，或直接在侧栏只接受该页的转向。
+        # 只有第二页有单页建议时默认在中间预览。搜索第一页时仍可从侧栏直接确认第二页。
         for search_partner in (False, True):
             single_state = base / f"单页建议{search_partner}"
             book = review / f"单页建议{search_partner}.cbz"
-            names = ["0.png", "1.png", "moe-008081.png"]
+            names = ["0.png", "1-anchor.png", "moe-008081.png"]
             with ZipFile(book, "w") as archive:
                 for n, name in enumerate(names):
                     archive.writestr(name, originals[n % 2])
@@ -357,21 +360,24 @@ def check(root, app_class):
                 panel, window = app.review, app.review.inline
                 try:
                     wait(lambda: not panel.busy and window.pages)
-                    assert panel.total == 1 and "单页建议右 90°" in window.labels[2]
-                    assert not window.side_accept[2].winfo_manager()
+                    assert panel.total == 1 and panel.current["name"] == names[2]
+                    assert "单页建议右 90°" in window.labels[1] and "接受转向" in panel.notice.get()
+                    assert window.suggested_order() == (1, 0) and window.angles == [0, 90, 0]
+                    assert window.images[1].size == (20, 14) and not window.side_accept[0].winfo_manager()
+                    panel.search.set("8081" if search_partner else "anchor")
+                    panel.load()
+                    target = names[2] if search_partner else names[1]
+                    wait(lambda: not panel.busy and window.pages and window.pages.names[1] == target)
                     if search_partner:
-                        panel.search.set("8081")
-                        panel.load()
-                        wait(lambda: not panel.busy and window.pages and window.pages.names[1] == names[2])
                         values = panel.table.item(panel.table.selection()[0], "values")
                         assert values[1] == names[2] and values[3] == "右 90°"
-                        assert window.suggested_order() == (1, 0) and window.angles == [0, 0, 0]
-                        rotate()
+                        assert window.angles == [0, 90, 0]
                         button = window.accept
                     else:
+                        assert window.angles == [0, 0, 90] and "单页建议右 90°" in window.labels[2]
+                        assert window.images[2].size == (20, 14)
                         window.rotate_buttons[0].invoke()
                         assert not window.side_accept[0].winfo_manager()
-                        window.rotate_buttons[2].invoke()
                         button = window.side_accept[2]
                     assert button.winfo_manager() and button.instate(["!disabled"])
                     with app.workspace.use() as db:
@@ -390,6 +396,58 @@ def check(root, app_class):
                 finally:
                     app.close()
                     wait(lambda: app.closed)
+
+        # 同一配对中两条独立转向建议。试拼按配对绝对角度处理，退出、刷新和逐条确认均不重复旋转。
+        dual_state = base / "双页建议"
+        book = review / "双页建议.cbz"
+        with ZipFile(book, "w") as archive:
+            for n in range(3):
+                archive.writestr(f"{n}.png", originals[n % 2])
+        sha = digest(book)
+        pair = dict(first="1.png", second="2.png", names=["2.png", "1.png"],
+                    angles=[0, 180], vertical=True, score=.95, reason="试拼")
+        turns = {"1.png": 90, "2.png": 270}
+        with closing(Ledger(dual_state / "records.sqlite3")) as db:
+            db.finish(book, stamp(book), sha, "checked",
+                      Report(pages=3, review={name: dict(deferred_angle=a) for name, a in turns.items()}),
+                      pairs=pairscan.Result(sha, True, "default", [pair]))
+        with patch("comicfix.history.repair_batch", repair_batch):
+            app = open_test(dual_state)
+            panel, window = app.review, app.review.inline
+            try:
+                wait(lambda: not panel.busy and window.pages)
+                assert panel.total == 2 and [r["name"] for r in panel.rows] == list(turns)
+                assert window.angles == [0, 90, 270] and not panel.adjusting()
+                assert window.accept.winfo_manager() and window.side_accept[2].winfo_manager()
+                window.suggested_button.invoke()
+                wait(lambda: window.confirm_button.instate(["!disabled"]))
+                assert window.spec["angles"] == [0, 180]
+                window.discard_button.invoke()
+                assert window.angles == [0, 180, 0] and panel.book_delta() == 180
+                panel.start_comparison(window, trial=window.snapshot())
+                wait(lambda: window.pages)
+                assert window.angles == [0, 180, 0] and window.images[2].size == (14, 20)
+                panel.table.selection_set(str(panel.rows[1]["id"]))
+                wait(lambda: not panel.busy and window.pages and window.pages.names[1] == "2.png")
+                assert window.angles == [90, 270, 0] and not panel.preview_delta
+                assert digest(book) == sha
+                window.accept.invoke()
+                wait(lambda: not panel.busy and window.pages and panel.total == 1)
+                assert panel.current["name"] == "1.png" and not panel.current.get("pair")
+                assert window.angles[1] == 90
+                window.accept.invoke()
+                wait(lambda: not panel.busy and panel.total == 0 and "后台写回完成" in app.job_text.get())
+                with ZipFile(book) as archive:
+                    assert archive.read("0.png") == originals[0]
+                    for name, angle in turns.items():
+                        expected = Image.open(BytesIO(originals[int(name[0]) % 2])).rotate(-angle, expand=True)
+                        assert Image.open(BytesIO(archive.read(name))).tobytes() == expected.tobytes()
+                with app.workspace.use() as db:
+                    assert not history.count(db, "joined")
+                    assert {r["name"]: r["total"] for r in history.records(db, "accepted")} == turns
+            finally:
+                app.close()
+                wait(lambda: app.closed)
 
         # 左右按钮始终选择屏幕上的对应一侧。EPUB 正文顺序故意与文件名排序不同。
         browse_state = base / "翻页测试"
@@ -640,7 +698,7 @@ def check(root, app_class):
         panel = app.review
         try:
             wait(lambda: not panel.busy and panel.images and panel.total == 1)
-            panel.mode.set("已拼接")
+            panel.mode.set("已接受")
             panel.reset_filter()
             wait(lambda: not panel.busy and panel.images and panel.current.get("join_info"))
             assert panel.current["accepted_at"] and panel.total == 1
@@ -830,7 +888,7 @@ def check(root, app_class):
                         assert "trim" not in window.spec and window.spread.size == (200, 90)
                     window.confirm_button.invoke()
                     wait(lambda: not panel.busy and panel.total == 0 and "后台写回完成" in app.job_text.get())
-                    panel.mode.set("已拼接")
+                    panel.mode.set("已接受")
                     panel.search.set("0.png")
                     panel.load()
                     wait(lambda: not panel.busy and panel.images and panel.total == 1)
@@ -855,7 +913,7 @@ def check(root, app_class):
                                 continue
                             trimming.confirm_button.invoke()
                             wait(lambda: not panel.busy and panel.images and panel.images[1].size == (190, 90))
-                    assert panel.mode.get() == "已拼接" and panel.search.get() == "0.png" and panel.total == 1
+                    assert panel.mode.get() == "已接受" and panel.search.get() == "0.png" and panel.total == 1
                     assert panel.images[1].tobytes() == expected
                     details = json.loads(panel.current["join_info"])
                     assert details["trim"] == [4, 6] and details.get("gap", 0) == (gap or 0)
