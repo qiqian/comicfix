@@ -1,0 +1,36 @@
+# Track only program sources, tests and distributable documentation.
+/*
+!/.gitignore
+!/comicfix/
+!/tests/
+!/Launcher.cs
+!/comic_review_mcp.py
+!/correct.py
+!/desktop.py
+!/launcher.py
+!/setup_local.py
+!/tests_ui.py
+!/漫画校正.bat
+!/MCP复核漫画.md
+!/使用说明.md
+!/启动器编译.md
+/comicfix/*
+!/comicfix/*.py
+/tests/*
+!/tests/*.py
+
+# Local history, model evaluation and private runtime data
+*.sqlite*
+*.db*
+*.jsonl
+*.csv
+*.lock
+*.log
+*.lnk
+*.npz
+*.onnx
+__pycache__/
+运行报告/
+进度备份/
+原件备份/
+模型评测.md

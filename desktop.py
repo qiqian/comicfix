@@ -1,0 +1,2069 @@
+"""漫画校正桌面程序。本机扫描和按需复核共用待处理列表，用户接受后才写回旋转。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import ctypes
+from dataclasses import dataclass
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+import sys
+from threading import Event
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from comicfix import HOME, LIBRARY, PROJECT
+from comicfix import history, jobs, neighbors, precheck, spread, theme
+from comicfix.ledger import Workspace, stamp
+from comicfix.pages import PACKAGES
+from comicfix.review_bridge import Bridge
+from comicfix.viewer import page_names
+from launcher import Window
+from PIL import Image, ImageTk
+
+MODES = {"待处理": "inbox", "已接受": "accepted", "已拼接": "joined", "已保留": "kept", "全部修改": "all"}
+TURNS = {0: "原向", 90: "右 90°", 180: "180°", 270: "左 90°"}
+AI_STAGES = {"waiting": "等 AI 复核", "sending": "传输中", "in_flight": "AI 已取图"}
+AI_TIMED = ("sending", "in_flight")
+CHUNK = 1024
+
+
+@lru_cache(maxsize=12)
+def numbers(path, signature):
+    # 拼接改变同一路径下的页数，缓存键必须包括书的版本。
+    return {name: i for i, name in enumerate(page_names(path), 1)}
+
+
+def pictures(workspace, row):
+    def pair(source):
+        if source.get("join_info"):
+            earlier, later, result = history.join_comparison(source)
+            return (later, earlier), result
+        return history.comparison(source, original=True)
+
+    with workspace.use() as db:
+        source = history.preview_row(db, row)
+        try:
+            before, after = pair(source)
+        except (OSError, ValueError):
+            # 这一页读取期间，后台可能刚完成同书另一页的替换。
+            updated = history.preview_row(db, row)
+            if updated == source:
+                raise
+            source = updated
+            before, after = pair(source)
+    number = "" if Path(source["path"]).suffix.lower() == ".epub" else page_number(source)
+    return before, after, number, source
+
+
+def clockwise_label(angle):
+    return f"右 {angle}°" if angle else "原向 0°"
+
+
+def spread_label(row):
+    if row["accepted_at"] or row["replaced_by"]:
+        return ""
+    reason = row.get("review_reason") or ""
+    if reason.startswith("检查拼接 · 可能横拼"):
+        return "检查横拼"
+    if reason.startswith("检查拼接 · 可能竖拼"):
+        return "检查竖拼"
+    if reason.startswith("检查拼接 · 横拼竖拼"):
+        return "检查横竖拼"
+    if reason.startswith("检查拼接") or row.get("layout_only"):
+        return "检查拼接"
+    return ""
+
+
+def trim_widths(trim, seam=None):
+    """两侧裁量之和恒定。斜边的实际裁量随位置变化。"""
+    shift = max((band[2] for band in seam or ()), default=0)
+    a, b = trim
+    if shift:
+        return f"{a}–{a + shift}", f"{b - shift}–{b}"
+    return str(a), str(b)
+
+
+def join_summary(row, *, detail=False):
+    spec = json.loads(row["join_info"])
+    trim = spec.get("trim", [0, 0])
+    widths = trim_widths(trim, spec.get("seam"))
+    positions = ("上", "下") if spec["vertical"] else ("左", "右")
+    parts = []
+    for i, (where, name) in enumerate(zip(positions, spec["names"])):
+        title = name if detail else Path(name).name
+        item = f"{where} · 第 {spec['positions'][i]} 页 {title}  {clockwise_label(spec['angles'][i])}"
+        if detail:
+            w, h = spec["sizes"][i]
+            item += f"  ({w} × {h})"
+            if trim[i] or spec.get("seam"):
+                edge = (("下", "上") if spec["vertical"] else ("右", "左"))[i]
+                item += f"  ·  旋转后去除{edge}边 {widths[i]} 像素"
+        parts.append(item)
+    w, h = spec["output_size"]
+    if detail:
+        parts.extend(("", f"拼接结果    {spec['retained']}  ({w} × {h})", "",
+                      "两个原页预览由合并图拆分并反向旋转，仅在窗口内显示。"))
+        if spec.get("seam"):
+            parts.append(f"沿斜边分段拼接，两页合计去除 {sum(trim)} 像素。")
+        if any(trim):
+            parts.append("预览会在已去除的边缘补回白色，不能恢复原像素。")
+        return "\n".join(parts)
+    removed = f"    ·    接缝已去白边 {sum(trim)} 像素" if any(trim) else ""
+    return "    |    ".join(parts) + f"    →    {w} × {h}" + removed
+
+
+def page_number(row):
+    try:
+        sequence = numbers(Path(row["path"]), row["current_stamp"])
+        return f"第 {sequence[row['name']]} / {len(sequence)} 张"
+    except Exception:
+        return ""
+
+
+def job_counts(db):
+    return (*jobs.status(db), jobs.failed_joins(db))
+
+
+def history_task(workspace, mode, search, limit, action=None,
+                 edit_id=None, angle=None, focus=None, wake=None, *, join_spec=None, neighbor=None):
+    # 保存操作只需短暂持有数据库锁。耗时的整本复制和校验交给写回线程。
+    with workspace.use() as db, db.guard:
+        if action in ("join", "trim"):
+            if action == "join" and neighbor:
+                path, center = neighbor
+                jobs.enqueue_neighbor_join(db, path, center, join_spec)
+            else:
+                enqueue = jobs.enqueue_trim if action == "trim" else jobs.enqueue_join
+                enqueue(db, edit_id, join_spec)
+            wake()
+        elif action in ("repair", "confirm"):
+            jobs.enqueue(db, edit_id, angle, accept_after=action == "confirm")
+            wake()
+        elif action == "accept":
+            history.accept(db, edit_id)
+        elif action == "undo":
+            history.accept(db, edit_id, False)
+        pending = history.count(db, "inbox")
+        full = pending if mode == "inbox" else history.count(db, mode)
+        total = history.count(db, mode, search) if search.strip() else full
+        if focus is not None and total > limit:
+            # 新条目插到当前页前方时，延长连续列表，保证正在看的页面仍在列表内。
+            limit = max(limit, history.position(db, focus, mode, search) + 1)
+        rows = history.records(db, mode, search, limit, 0)
+        return rows, total, pending, full, job_counts(db), precheck.waiting(db)
+
+
+class Zoom:
+    def __init__(self, root, image, label):
+        self.original = image
+        win = tk.Toplevel(root)
+        theme.window(win)
+        win.title(label + "    ·    滚轮缩放    拖动平移    Esc 关闭")
+        win.geometry(f"{int(root.winfo_screenwidth() * .82)}x{int(root.winfo_screenheight() * .82)}")
+        self.canvas = tk.Canvas(win, bg=theme.CANVAS, highlightthickness=0, cursor="fleur")
+        self.canvas.pack(fill="both", expand=True)
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.canvas.bind("<ButtonPress-1>", lambda e: self.canvas.scan_mark(e.x, e.y))
+        self.canvas.bind("<B1-Motion>", lambda e: self.canvas.scan_dragto(e.x, e.y, gain=1))
+        self.canvas.bind("<MouseWheel>", self.wheel)
+        win.update_idletasks()
+        self.scale = min(self.canvas.winfo_width()/image.width, self.canvas.winfo_height()/image.height)
+        self.draw(.5, .5)
+        win.focus_set()
+
+    def draw(self, x, y):
+        c = self.canvas
+        w, h = (max(1, round(v*self.scale)) for v in self.original.size)
+        self.photo = ImageTk.PhotoImage(self.original.resize((w, h), Image.Resampling.BILINEAR))
+        c.delete("all")
+        cw, ch = c.winfo_width(), c.winfo_height()
+        w, h = max(cw, w), max(ch, h)
+        c.create_image(w/2, h/2, image=self.photo)
+        c.configure(scrollregion=(0, 0, w, h))
+        c.xview_moveto(x - cw/2/w)
+        c.yview_moveto(y - ch/2/h)
+
+    def wheel(self, event):
+        self.scale = min(3, max(.1, self.scale * (1.25 if event.delta > 0 else .8)))
+        self.draw(sum(self.canvas.xview())/2, sum(self.canvas.yview())/2)
+
+
+def fit_picture(canvas, image):
+    w, h = canvas.winfo_width(), canvas.winfo_height()
+    ratio = min(max(1, w-14)/image.width, max(1, h-14)/image.height)
+    size = tuple(max(1, round(x*ratio)) for x in image.size)
+    photo = ImageTk.PhotoImage(image.resize(size, Image.Resampling.LANCZOS), master=canvas)
+    canvas.create_image(w/2, h/2, image=photo)
+    return photo
+
+
+def book_preview(workspace, path, read, *args):
+    # 仅读现书，不借用登记库或占用待处理列表的工作线程。
+    lock = workspace.book(path)
+    if not lock.acquire(timeout=.3):
+        raise ValueError("本书正在处理，请稍后重试")
+    try:
+        return read(*args)
+    finally:
+        lock.release()
+
+
+def load_neighbors(path, name, signature):
+    if stamp(path) != signature:
+        raise ValueError("书已变更，请刷新后重新打开前后页")
+    options = {"version": signature} if path.suffix.lower() == ".epub" else {}
+    pages = neighbors.read_neighbors(path, name, details=True, **options)
+    if stamp(path) != signature:
+        raise ValueError("书已变更，请刷新后重新打开前后页")
+    return pages
+
+
+def trim_result(trim, vertical, seam=None):
+    first, second = ("上", "下") if vertical else ("左", "右")
+    a, b = trim_widths(trim, seam)
+    return f"接缝去白边   ·   {first}页 {a} 像素，{second}页 {b} 像素"
+
+
+def _popup_workarea(parent):
+    """取得父窗口所在屏幕的工作区，坐标可为负，排除任意一侧的任务栏。"""
+    if os.name == "nt":
+        from ctypes import wintypes as wt
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [("size", wt.DWORD), ("monitor", wt.RECT),
+                        ("work", wt.RECT), ("flags", wt.DWORD)]
+
+        try:
+            user = ctypes.windll.user32
+            user.MonitorFromWindow.restype = wt.HMONITOR
+            hwnd = wt.HWND(int(parent.wm_frame(), 0))
+            monitor = user.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            info = MonitorInfo(ctypes.sizeof(MonitorInfo))
+            if monitor and user.GetMonitorInfoW(wt.HMONITOR(monitor), ctypes.byref(info)):
+                r = info.work
+                return r.left, r.top, r.right, r.bottom
+        except (AttributeError, OSError, ValueError, tk.TclError):
+            pass
+    return 0, 0, parent.winfo_screenwidth(), parent.winfo_screenheight()
+
+
+def _fit_popup(win, *, opening=False, trim=False):
+    """初次相对父窗口居中，切换预览只纠正超出工作区的部分。"""
+    if not opening and (not win.winfo_ismapped() or win.state() != "normal"):
+        return
+    left, top, right, bottom = _popup_workarea(win.master)
+    ref = win.master if opening else win
+    scale = max(1, win.winfo_fpixels("1i") / 96)
+    gap = round(8 * scale)
+    # Tk 的坐标指向窗口外框，宽高却是客户区。按实际边框和标题栏留出空间。
+    border = ref.winfo_rootx() - ref.winfo_x()
+    title = ref.winfo_rooty() - ref.winfo_y()
+    if border <= 0 or title <= 0:
+        border, title = gap, round(35 * scale)
+    x0, y0 = left + gap, top + gap
+    max_w = max(1, right - left - 2 * gap - 2 * border)
+    max_h = max(1, bottom - top - 2 * gap - title - border)
+    min_w = min(max_w, 750 if trim else 850)
+    min_h = min(max_h, 430 if trim else 455)
+    win.minsize(min_w, min_h)
+    x, y = ref.winfo_x(), ref.winfo_y()
+    w, h = ref.winfo_width(), ref.winfo_height()
+    if opening:
+        width = max(min_w, int(max_w * (.83 if trim else .92)))
+        height = max(min_h, int(max_h * (.82 if trim else .84)))
+        x += (w - width) // 2
+        y += (h - height) // 2
+    else:
+        width, height = min(max_w, max(min_w, w)), min(max_h, max(min_h, h))
+    x = max(x0, min(x, x0 + max_w - width))
+    y = max(y0, min(y, y0 + max_h - height))
+    # 保留显式的 + 号，令 Tk 将负坐标理解为虚拟桌面绝对位置。
+    win.geometry(f"{width}x{height}+{x}+{y}")
+
+
+class PageComparison:
+    """待处理和历史弹窗共用。下标始终是上、当、下，阅读方向只改变布局。"""
+    PAGES = ("上一页", "当前页", "下一页")
+
+    def __init__(self, win, *, order_host=None):
+        self.win = win
+        self.inline = order_host is not None
+        self.enabled = False
+        self.future = self.submit = self.detect = None
+        self.detection = self.detection_poll = None
+        self.images = [None] * 3
+        self.angles = [0] * 3
+        self.messages = [""] * 3
+        self.canvases, self.photos, self.headers, self.turns = [], {}, [], []
+        self.rotate_buttons = []
+        self.labels = list(self.PAGES)
+        self.join_buttons = {}
+        self.rtl = True
+        self.pages = self.spread = self.spec = None
+        self.redraw = self.poll_id = None
+
+        self.panes = panes = ttk.Frame(win)
+        panes.pack(fill="both", expand=True)
+        self.stacked = False
+        panes.bind("<Configure>", self.layout_joins)
+        panes.rowconfigure(1, weight=1)
+        padding = (3, 2) if self.inline else (8, 6)
+        for i in range(3):
+            panes.columnconfigure(i, weight=1, uniform="pages")
+            header = ttk.Label(panes, width=1, anchor="center", padding=3 if self.inline else 6,
+                               foreground=theme.ACCENT if i == 1 else theme.TEXT,
+                               background=theme.TINT if i == 1 else theme.PANEL)
+            self.headers.append(header)
+            canvas = tk.Canvas(panes, bg=theme.CANVAS, width=1, height=1, highlightthickness=0)
+            canvas.bind("<Configure>", self.resize)
+            canvas.bind("<Button-1>", lambda e, n=i: self.zoom(n))
+            self.canvases.append(canvas)
+            actions = ttk.Frame(panes)
+            self.turns.append(actions)
+            actions.columnconfigure((0, 1), weight=1, uniform="turns")
+            rotate = ttk.Button(actions, text="右转90°", width=0, padding=padding, command=lambda k=i: self.turn(k))
+            rotate.grid(row=0, column=0, columnspan=2, sticky="ew", padx=1)
+            self.rotate_buttons.append(rotate)
+            if i != 1:
+                for col, label in enumerate(("横向拼接", "纵向拼接")):
+                    vertical = bool(col)
+                    button = ttk.Button(actions, text=label, width=0, padding=padding,
+                                        command=lambda k=i, v=vertical: self.preview(k, v))
+                    self.join_buttons[i, vertical] = button
+                    button.grid(row=1, column=col, sticky="ew", padx=1, pady=(4, 0))
+        if not self.inline:
+            order_host = ttk.Frame(panes, padding=(6, 6))
+            order_host.grid(row=3, column=0, columnspan=3, sticky="ew")
+            ttk.Button(order_host, text="关闭", width=0, command=self.close).pack(side="right")
+            ttk.Label(order_host, text="阅读顺序").pack(side="left", padx=(0, 6))
+        self.order_buttons = {}
+        for rtl, label in ((True, "从右往左"), (False, "从左往右")):
+            btn = ttk.Button(order_host, text=label, width=0, padding=padding,
+                             command=lambda r=rtl: self.arrange(r))
+            btn.pack(side="left", padx=(0, 3))
+            self.order_buttons[rtl] = btn
+        self.make_preview()
+
+    def show(self, current, angle, signature, future, submit, detect, *, trial=None):
+        self.clear()
+        self.trial = trial if future else None
+        self.signature = signature
+        self.submit, self.detect = submit, detect
+        self.enabled = True
+        self.images[1], self.angles[1] = current, angle
+        self.future = future
+        if future is None:
+            self.messages[0] = self.messages[2] = "散图没有相邻页"
+        else:
+            self.messages = ["正在读取上一页…", "", "正在读取下一页…"]
+            self.poll()
+        self.resize()
+
+    def clear(self):
+        """换页时取消旧图和接缝的回调，正在执行的磁盘读取即使完成也不再显示。"""
+        self.enabled = False
+        self.cancel_detection()
+        if self.future:
+            self.future.cancel()
+        self.future = self.submit = self.detect = None
+        for callback in (self.redraw, self.poll_id):
+            if callback:
+                self.win.after_cancel(callback)
+        self.redraw = self.poll_id = None
+        if self.spread is not None:
+            self.preview_pane.pack_forget()
+            self.panes.pack(fill="both", expand=True)
+        self.spread = self.spec = self.pages = self.trial = None
+        self.images = [None] * 3
+        self.angles = [0] * 3
+        self.messages = [""] * 3
+        self.photos.clear()
+        self.auto_trim.set(True)
+        for canvas in (*self.canvases, self.join_canvas):
+            canvas.delete("all")
+        self.confirm_button.configure(state="disabled")
+        self.update_controls()
+
+    def layout_joins(self, event=None):
+        # 三栏等宽。窄屏或大字号时上下排，避免横拼和纵拼按钮的文字被截断。
+        required = self.join_buttons[0, False].winfo_reqwidth()
+        if self.inline:
+            required = max(required, self.toggle_button.winfo_reqwidth(), self.rotate_buttons[1].winfo_reqwidth())
+        width = event.width if event else self.panes.winfo_width()
+        stacked = width // 3 < 2 * (required + 2) + 3
+        if self.stacked != stacked:
+            self.stacked = stacked
+            for (_, vertical), button in self.join_buttons.items():
+                button.grid_configure(row=2 if stacked and vertical else 1,
+                                      column=0 if stacked else int(vertical),
+                                      columnspan=2 if stacked else 1)
+            if self.inline:
+                self.rotate_buttons[1].grid_configure(columnspan=2 if stacked else 1)
+                self.toggle_button.grid_configure(row=int(stacked), column=0 if stacked else 1,
+                                                  columnspan=2 if stacked else 1, pady=(4 if stacked else 0, 0))
+                self.accept.grid_configure(row=2 if stacked else 1)
+
+    def arrange(self, rtl):
+        self.rtl = rtl
+        for active, button in self.order_buttons.items():
+            button.configure(style="Primary.TButton" if rtl == active else "TButton")
+        for i in range(3):
+            column = 2 - i if rtl else i
+            pad = (3 if column else 0, 0)
+            self.headers[i].grid(row=0, column=column, sticky="ew", padx=pad)
+            self.canvases[i].grid(row=1, column=column, sticky="nsew", padx=pad)
+            self.turns[i].grid(row=2, column=column, sticky="new", padx=pad, pady=(4, 0))
+        self.resize()
+
+    def make_preview(self):
+        self.preview_pane = frame = ttk.Frame(self.win)
+        self.preview_title = ttk.Label(frame, width=1, anchor="center", padding=3 if self.inline else 7,
+                                       foreground=theme.ACCENT, background=theme.TINT)
+        self.join_canvas = tk.Canvas(frame, bg=theme.CANVAS, width=1, height=1,
+                                     highlightthickness=0, cursor="hand2")
+        self.join_canvas.bind("<Configure>", self.resize)
+        self.join_canvas.bind("<Button-1>", lambda e: Zoom(self.win, self.spread, "拼接预览"))
+        padding = (3, 2) if self.inline else (8, 6)
+        actions = ttk.Frame(frame, padding=(4, 2) if self.inline else (6, 5))
+        actions.columnconfigure(3, weight=1)
+        actions.bind("<Configure>", self.layout_preview)
+        self.axis_buttons = {}
+        for vertical, text in ((False, "横向拼接"), (True, "纵向拼接")):
+            btn = ttk.Button(actions, text=text, width=0, padding=padding, command=lambda v=vertical: self.set_axis(v))
+            btn.grid(row=0, column=int(vertical), padx=(0, 4))
+            self.axis_buttons[vertical] = btn
+        self.swap_button = ttk.Button(actions, width=0, padding=padding, command=self.swap)
+        self.swap_button.grid(row=0, column=2, padx=(0, 4))
+        self.options = options = ttk.Frame(actions)
+        options.grid(row=0, column=3, sticky="ew")
+        self.auto_trim = tk.BooleanVar(master=self.win, value=True)
+        self.trim_check = ttk.Checkbutton(options, text="去除接缝白边", variable=self.auto_trim,
+                                          command=self.compose)
+        self.trim_check.pack(side="left", padx=6)
+        self.trim_status = ttk.Label(options, width=24, anchor="e", foreground=theme.ACCENT)
+        self.trim_status.pack(side="left", fill="x", expand=True, padx=4)
+        footer = ttk.Frame(frame, padding=(4, 2) if self.inline else (6, 3, 6, 7))
+        self.confirm_button = ttk.Button(footer, text="接受拼接", width=0, style="Primary.TButton",
+                                         padding=padding, command=self.confirm)
+        self.confirm_button.pack(side="right")
+        self.discard_button = ttk.Button(footer, text="放弃", width=0, padding=padding, command=self.back)
+        self.discard_button.pack(side="left")
+        ttk.Label(footer, width=1, anchor="center", foreground=theme.AMBER,
+                  text="放弃可返回三页对照。接受后书中只保留拼接页。").pack(
+                      side="left", fill="x", expand=True, padx=4)
+        # pack 先为操作区留位置，再让图像使用剩余高度。
+        footer.pack(side="bottom", fill="x")
+        actions.pack(side="bottom", fill="x")
+        self.preview_title.pack(fill="x")
+        self.join_canvas.pack(fill="both", expand=True)
+
+    def layout_preview(self, event):
+        buttons = (*self.axis_buttons.values(), self.swap_button)
+        width = sum(b.winfo_reqwidth() + 4 for b in buttons) + self.options.winfo_reqwidth() + 12
+        if event.width < width:
+            self.options.grid_configure(row=1, column=0, columnspan=4)
+        else:
+            self.options.grid_configure(row=0, column=3, columnspan=1)
+
+    def resize(self, event=None):
+        if self.redraw:
+            self.win.after_cancel(self.redraw)
+        self.update_controls()
+        self.redraw = self.win.after(60, self.draw)
+
+    def page_title(self, i):
+        return self.PAGES[i] + "  ·  " + clockwise_label(self.angles[i])
+
+    def update_controls(self):
+        available = self.enabled and self.spread is None
+        for i, title in enumerate(self.PAGES):
+            if self.images[i]:
+                title = self.page_title(i)
+                if self.pages:
+                    title += "  ·  " + Path(self.pages.names[i]).name
+            self.labels[i] = title
+            self.headers[i].configure(text=title)
+            self.rotate_buttons[i].configure(state="normal" if available and self.images[i] else "disabled")
+        for (i, _), button in self.join_buttons.items():
+            button.configure(state="normal" if available and self.images[i] and self.submit else "disabled")
+        for button in self.order_buttons.values():
+            button.configure(state="normal" if available else "disabled")
+        for button in (*self.axis_buttons.values(), self.swap_button, self.trim_check, self.discard_button):
+            button.configure(state="normal" if self.enabled and self.spread else "disabled")
+        if not self.enabled:
+            self.confirm_button.configure(state="disabled")
+
+    def poll(self):
+        if not self.future.done():
+            self.poll_id = self.win.after(70, self.poll)
+            return
+        self.poll_id = None
+        try:
+            self.pages = self.future.result()
+            self.images[0], self.images[2] = self.pages.images
+            self.messages[0], self.messages[2] = "已是第一页", "已是最后一页"
+        except Exception as error:
+            self.messages[0] = self.messages[2] = f"无法读取前后页\n{error}"
+        trial, self.trial = self.trial, None
+        if trial and self.pages:
+            self.restore_neighbors(trial)
+        self.resize()
+
+    def turn(self, index):
+        if self.enabled and self.images[index] and not self.spread:
+            self.images[index] = self.images[index].transpose(Image.Transpose.ROTATE_270)
+            self.angles[index] = (self.angles[index] + 90) % 360
+            self.update_controls()
+            self.draw_page(index)
+
+    def preview(self, partner, vertical, *, order=None):
+        if not self.enabled or self.spread or not self.submit or not self.pages or not self.images[partner]:
+            return
+        self.panes.pack_forget()
+        self.preview_pane.pack(fill="both", expand=True)
+        if order:
+            self.pair, self.vertical = list(order), vertical
+            self.compose()
+        else:
+            self.pair = [1, partner]
+            self.vertical = None
+            self.set_axis(vertical)
+        if self.inline:
+            self.review.preview_labels()
+
+    def set_axis(self, vertical):
+        if self.vertical == vertical:
+            return
+        if not self.inline:
+            _fit_popup(self.win)
+        self.vertical = vertical
+        self.pair.sort(reverse=self.rtl and not vertical)
+        self.compose()
+
+    def swap(self):
+        self.pair.reverse()
+        self.compose()
+
+    def compose(self):
+        self.cancel_detection()
+        self.spec = None
+        self.confirm_button.configure(state="disabled")
+        images, sizes, angles, names, labels = [], [], [], [], []
+        for i in self.pair:
+            angle = self.angles[i]
+            angles.append(angle)
+            names.append(self.pages.names[i])
+            labels.append(f"{self.PAGES[i]} {clockwise_label(angle)}")
+            size = self.pages.sizes[i]
+            sizes.append(size[::-1] if angle % 180 else size)
+            images.append(self.images[i])
+        self.spec = dict(names=names, angles=angles, vertical=self.vertical, stamp=self.signature)
+        for active, button in self.axis_buttons.items():
+            button.configure(style="Primary.TButton" if self.vertical == active else "TButton")
+        self.swap_button.configure(text="交换上下" if self.vertical else "交换左右")
+        first, second = ("上", "下") if self.vertical else ("左", "右")
+        self.heading = f"拼接预览    ·    {first}侧 {labels[0]}    |    {second}侧 {labels[1]}"
+        # 先用现有缩略图响应换向、换位。后台只读选中两页，按实际旋转方向和原始尺寸计算接缝。
+        image, size = neighbors.spread_preview(images, sizes, self.vertical)
+        self.show_result(image, size)
+        if self.auto_trim.get():
+            self.trim_status.configure(text="正在检查接缝…", foreground=theme.SECONDARY)
+            self.detection = self.detect(self.spec)
+            self.detection_poll = self.win.after(40, self.check_detection)
+        else:
+            self.trim_status.configure(text="保留原有白边", foreground=theme.SECONDARY)
+
+    def show_result(self, image, size):
+        self.spread = image
+        self.preview_title.configure(text=f"{self.heading}    ·    {size[0]} × {size[1]} 像素")
+        self.resize()
+
+    def cancel_detection(self):
+        if self.detection_poll:
+            self.win.after_cancel(self.detection_poll)
+            self.detection_poll = None
+        if self.detection:
+            self.detection.cancel()
+            self.detection = None
+
+    def check_detection(self):
+        if not self.detection.done():
+            self.detection_poll = self.win.after(50, self.check_detection)
+            return
+        # 改变轴向、调换页面、取消勾选和退出时均撤销旧的轮询，避免用另一条缝的参数提交。
+        future, self.detection = self.detection, None
+        self.detection_poll = None
+        try:
+            image, size, trim = future.result()
+        except Exception as error:
+            self.spec = None
+            self.trim_status.configure(text="检测失败，可取消勾选保留白边", foreground=theme.AMBER)
+            self.preview_title.configure(text=f"无法检查接缝    ·    {error}")
+            return
+        if any(trim):
+            self.spec = dict(self.spec, trim=trim)
+            self.trim_status.configure(text=trim_result(trim, self.vertical, image.info.get("seam")),
+                                       foreground=theme.ACCENT)
+        else:
+            self.trim_status.configure(text="未检测到可安全去除的白边", foreground=theme.SECONDARY)
+        self.show_result(image, size)
+
+    def dismiss(self, event=None):
+        if self.spread is not None:
+            self.back()
+        else:
+            self.close()
+
+    def back(self):
+        self.cancel_detection()
+        self.spread = self.spec = None
+        if not self.inline:
+            _fit_popup(self.win)
+        self.confirm_button.configure(state="disabled")
+        self.preview_pane.pack_forget()
+        self.panes.pack(fill="both", expand=True)
+        self.resize()
+        if self.inline:
+            self.review.preview_labels()
+
+    def confirm(self):
+        if self.enabled and self.spec and not self.detection and self.confirm_button.instate(["!disabled"]):
+            self.submit(self, self.spec)
+
+    def draw(self):
+        self.redraw = None
+        self.photos.clear()
+        if self.spread:
+            self.join_canvas.delete("all")
+            self.photos["join"] = fit_picture(self.join_canvas, self.spread)
+            if self.enabled and self.spec and not self.detection:
+                self.confirm_button.configure(state="normal")
+            return
+        for i in range(3):
+            self.draw_page(i)
+
+    def draw_page(self, index):
+        # 试转时立即重绘这一页，避免连点时标题和图像短暂显示不同的方向。
+        canvas, image = self.canvases[index], self.images[index]
+        canvas.delete("all")
+        canvas.configure(cursor="hand2" if image else "")
+        if image:
+            self.photos[index] = fit_picture(canvas, image)
+        else:
+            w, h = canvas.winfo_width(), canvas.winfo_height()
+            canvas.create_text(w/2, h/2, text=self.messages[index], width=max(1, w-36),
+                               justify="center", fill=theme.SECONDARY)
+
+    def zoom(self, index):
+        if self.images[index]:
+            Zoom(self.win, self.images[index], self.labels[index])
+
+
+class NeighborWindow(PageComparison):
+    """从历史双栏打开的独立对照窗口。"""
+
+    def __init__(self, root, path, name, current, angle, signature, future, submit, detect):
+        win = tk.Toplevel(root)
+        theme.window(win)
+        win.title(f"前后页对照    ·    {path.name}    /    {name}")
+        _fit_popup(win, opening=True)
+        win.protocol("WM_DELETE_WINDOW", self.dismiss)
+        win.bind("<Escape>", self.dismiss)
+        super().__init__(win)
+        self.arrange(True)
+        footer = self.order_buttons[True].master
+        hint = ("拼接会先显示预览，点「接受拼接」才写回。" if submit else
+                "当前页已经拼接，不能再与第三页合并。")
+        ttk.Label(footer, text=hint, width=1, style="Subtle.TLabel").pack(
+            side="left", padx=8, fill="x", expand=True)
+        self.show(current, angle, signature, future, submit, detect)
+
+    def close(self):
+        if self.win.winfo_exists():
+            self.clear()
+            self.win.destroy()
+
+
+@dataclass(frozen=True)
+class PageTrial:
+    original: Image.Image
+    current: Image.Image
+    pages: neighbors.NeighborPages | None
+    angles: tuple
+    pair: tuple
+    vertical: bool
+    auto_trim: bool
+
+
+class InlinePages(PageComparison):
+    """待办选择锚定不变，箭头按屏幕左右移动三页对照。"""
+
+    def __init__(self, review, host, order_host):
+        self.review = review
+        self.move_future = self.move_poll = None
+        self.trial_angles = {}
+        super().__init__(host, order_host=order_host)
+        self.arrows = {}
+        for side, label in ((-1, "←"), (1, "→")):
+            arrow = ttk.Button(self.panes, text=label, width=3, padding=(5, 2),
+                               command=lambda direction=side: self.move(direction))
+            arrow.grid(row=0, column=1 + side, sticky="w" if side < 0 else "e")
+            self.arrows[side] = arrow
+        middle = self.turns[1]
+        self.rotate_buttons[1].grid_configure(columnspan=1)
+        self.toggle_button = ttk.Button(middle, text="建议朝向", width=0, padding=(3, 2),
+                                        command=self.toggle)
+        self.toggle_button.grid(row=0, column=1, sticky="ew", padx=1)
+        self.accept = ttk.Button(middle, text="接受", width=0, padding=(3, 2),
+                                 style="Primary.TButton", command=self.accept_page)
+        self.accept.grid(row=1, column=0, columnspan=2, sticky="ew", padx=1, pady=(4, 0))
+        self.arrange(True)
+        self.clear()
+
+    def clear(self):
+        if self.move_poll:
+            self.win.after_cancel(self.move_poll)
+        if self.move_future:
+            self.move_future.cancel()
+        self.move_future = self.move_poll = None
+        self.trial_angles.clear()
+        super().clear()
+
+    @property
+    def shifted(self):
+        return bool(self.pages and self.pages.names[1] != self.review.current["name"])
+
+    def side_index(self, direction):
+        # direction 是按钮的物理位置。阅读顺序只决定该位置现在是哪一页。
+        return 1 - direction if self.rtl else 1 + direction
+
+    def arrange(self, rtl):
+        super().arrange(rtl)
+        for direction, button in self.arrows.items():
+            width = button.winfo_reqwidth() + 3
+            pad = (width, 0) if direction < 0 else (3, width)
+            self.headers[self.side_index(direction)].grid_configure(padx=pad)
+
+    def move(self, direction):
+        """平移只读取现书。新邻页就绪前保留已经显示的三页，换记录时丢弃迟到结果。"""
+        review = self.review
+        if (not self.enabled or review.busy or review.app.closing or not self.pages
+                or self.spread or self.move_future):
+            return
+        if direction:
+            index = self.side_index(direction)
+            target, middle = self.pages.names[index], self.images[index]
+        else:
+            target, middle = review.current["name"], review.images[1]
+        if not target or not middle:
+            return
+        for name, angle in zip(self.pages.names, self.angles):
+            if name:
+                self.trial_angles[name] = angle
+        path = Path(review.current["path"])
+        future = review.neighbor_pool.submit(book_preview, review.app.workspace, path,
+                                             load_neighbors, path, target, self.signature)
+        self.move_future = future
+        self.update_controls()
+        review.notice.set(f"正在读取 {Path(target).name} 的前后页…")
+
+        def finish():
+            if future is not self.move_future:
+                return
+            if not future.done():
+                self.move_poll = self.win.after(40, finish)
+                return
+            self.move_future = self.move_poll = None
+            try:
+                pages = future.result()
+                if pages.names[1] != target:
+                    raise ValueError("页名不符，请重新选择记录")
+            except Exception as exc:
+                review.notice.set(f"无法切换，仍显示原来的三页。{exc}")
+                self.update_controls()
+                return
+            self.pages = pages
+            self.images = [pages.images[0], middle, pages.images[1]]
+            self.angles = [self.trial_angles.get(name, 0) for name in pages.names]
+            for i, name in enumerate(pages.names):
+                if name == review.current["name"]:
+                    self.images[i] = review.images[1]
+                    self.angles[i] = review.book_delta()
+                elif i != 1 and self.angles[i]:
+                    self.images[i] = self.images[i].rotate(-self.angles[i], expand=True)
+            # 新中图直接沿用刚才那一侧已经试转的画面，不重复旋转。
+            if self.redraw:
+                self.win.after_cancel(self.redraw)
+            self.update_controls()
+            self.draw()
+            review.describe(review.current)
+            review.preview_labels()
+
+        self.move_poll = self.win.after(20, finish)
+
+    def snapshot(self):
+        if self.shifted:
+            # 整书版本改变时回到列表锚点，绝不能把浏览中的另一页当成原待办。
+            return PageTrial(self.review.images[0], self.review.images[1], None,
+                             (0, self.review.book_delta(), 0), (), False, True)
+        # 同书其它页写回会更新整本书的版本。仅暂存画面和试转，不复用旧拼接参数。
+        return PageTrial(self.review.images[0], self.images[1], self.pages, tuple(self.angles),
+                         tuple(self.pair) if self.spread else (), bool(self.spread and self.vertical),
+                         self.auto_trim.get())
+
+    def restore_neighbors(self, trial):
+        if not trial.pages:
+            return
+        self.auto_trim.set(trial.auto_trim)
+        for k, i in enumerate((0, 2)):
+            if (not self.images[i] or trial.pages.names[i] != self.pages.names[i]
+                    or trial.pages.sizes[i] != self.pages.sizes[i]
+                    or trial.pages.images[k] != self.pages.images[k]):
+                continue
+            self.angles[i] = trial.angles[i]
+            if self.angles[i]:
+                self.images[i] = self.images[i].rotate(-self.angles[i], expand=True)
+            if i in trial.pair and trial.current is self.images[1]:
+                # 只恢复仍相邻且画面未变的组合，按新书版本重新检测白边。
+                self.preview(i, trial.vertical, order=trial.pair)
+
+    def page_title(self, i):
+        if self.shifted:
+            if self.pages.names[i] == self.review.current["name"]:
+                return "待办页  ·  " + clockwise_label(self.angles[i])
+            return super().page_title(i)
+        if i != 1:
+            return super().page_title(i)
+        angle = self.review.display_angle()
+        source = ("原图" if not angle else "试转" if self.review.preview_delta else
+                  "建议" if self.review.current["action"] == "question" else "已写回")
+        return f"当前页  ·  {source} {clockwise_label(angle)}"
+
+    def update_controls(self):
+        super().update_controls()
+        available = self.enabled and self.spread is None and not self.move_future
+        for direction, button in self.arrows.items():
+            image = self.images[self.side_index(direction)]
+            button.configure(state="normal" if available and self.pages and image else "disabled")
+        if self.move_future:
+            for button in (*self.rotate_buttons, *self.join_buttons.values(), *self.order_buttons.values()):
+                button.configure(state="disabled")
+        active = available and self.images[1] and not self.shifted
+        self.accept.configure(state="normal" if active else "disabled")
+        angle = self.review.display_angle() if active else 0
+        target = self.review.initial_angle() if active else 0
+        label = ("返回待办" if self.shifted else "原图" if angle else "已写回朝向" if target and
+                 self.review.current["action"] != "question" else "建议朝向")
+        changed = self.toggle_button["text"] != label
+        can_toggle = available and (self.shifted or angle or target)
+        self.toggle_button.configure(text=label, state="normal" if can_toggle else "disabled")
+        if changed:
+            self.layout_joins()
+
+    def turn(self, index):
+        if index == 1 and not self.shifted:
+            self.review.turn(90)
+        else:
+            super().turn(index)
+            if self.shifted and self.pages.names[index] == self.review.current["name"]:
+                # 原待办在侧栏时也可试转，返回时保持同一画面。
+                review = self.review
+                review.preview_delta = (self.angles[index] + review.current["total"] - review.initial_angle()) % 360
+                review.images = review.images[0], self.images[index]
+
+    def toggle(self):
+        if self.shifted:
+            self.move(0)
+            return
+        angle = self.review.display_angle()
+        target = 0 if angle else self.review.initial_angle()
+        self.review.turn((target - angle) % 360)
+
+    def accept_page(self):
+        if self.enabled and self.images[1] and self.spread is None and not self.shifted and not self.move_future:
+            # 角度相对现书。0° 时只登记接受，未写回的原图会归到「已保留」。
+            delta = self.angles[1]
+            if delta:
+                self.review.modify("confirm", delta)
+            else:
+                self.review.modify("accept")
+
+
+class TrimWindow:
+    """已拼接页的去白边预览。只在明确接受并且显示新图时提交原记录。"""
+
+    def __init__(self, root, row, before, future, submit):
+        self.future = future
+        self.submit = submit
+        self.signature = row["current_stamp"]
+        self.details = json.loads(row["join_info"])
+        self.before, self.after = before, None
+        self.after_size = self.trim = self.photo = None
+        self.poll_id = self.redraw = None
+        self.preview = False
+        self.win = win = tk.Toplevel(root)
+        theme.window(win)
+        win.title(f"接缝去白边    ·    {Path(row['path']).name}    /    {row['name']}")
+        _fit_popup(win, opening=True, trim=True)
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Escape>", self.close)
+        self.heading = ttk.Label(win, padding=7, anchor="center", width=1,
+                                 foreground=theme.ACCENT, background=theme.TINT)
+        self.canvas = tk.Canvas(win, bg=theme.CANVAS, width=1, height=1,
+                                highlightthickness=0, cursor="hand2")
+        self.canvas.bind("<Configure>", self.resize)
+        self.canvas.bind("<Button-1>", self.zoom)
+        self.status = ttk.Label(win, text="正在检查接缝…", width=1, anchor="center", padding=6)
+        footer = ttk.Frame(win, padding=(6, 3, 6, 7))
+        self.confirm_button = ttk.Button(footer, text="接受去白边", width=0, command=self.confirm,
+                                         style="Primary.TButton", state="disabled")
+        self.confirm_button.pack(side="right")
+        self.discard_button = ttk.Button(footer, text="放弃", width=0, command=self.close)
+        self.discard_button.pack(side="left")
+        self.compare_button = ttk.Button(footer, text="查看原图", width=0, command=self.toggle, state="disabled")
+        self.compare_button.pack(side="left", padx=4)
+        ttk.Label(footer, text="仅更新拼接页，页数不变。点击图片可放大。", width=1,
+                  anchor="center", style="Subtle.TLabel").pack(side="left", fill="x", expand=True)
+        footer.pack(side="bottom", fill="x")
+        self.status.pack(side="bottom", fill="x")
+        self.heading.pack(fill="x")
+        self.canvas.pack(fill="both", expand=True)
+        self.resize()
+        self.poll()
+
+    def poll(self):
+        if not self.future.done():
+            self.poll_id = self.win.after(50, self.poll)
+            return
+        self.poll_id = None
+        try:
+            self.after, self.after_size, self.trim = self.future.result()
+        except Exception as error:
+            self.status.configure(text=f"{error}    ·    未写回", foreground=theme.AMBER)
+            self.discard_button.configure(text="关闭")
+            return
+        delta = [new-old for new, old in zip(self.trim, self.details.get("trim", [0, 0]))]
+        self.status.configure(text=trim_result(delta, self.details["vertical"], self.after.info.get("seam")),
+                              foreground=theme.ACCENT)
+        self.compare_button.configure(state="normal")
+        self.toggle()
+
+    def toggle(self):
+        _fit_popup(self.win, trim=True)
+        self.preview = not self.preview
+        self.compare_button.configure(text="看去除前" if self.preview else "看去除后")
+        self.confirm_button.configure(state="disabled")
+        self.draw()
+
+    def resize(self, event=None):
+        if self.redraw:
+            self.win.after_cancel(self.redraw)
+        self.redraw = self.win.after(60, self.draw)
+
+    def draw(self):
+        if self.redraw:
+            self.win.after_cancel(self.redraw)
+            self.redraw = None
+        label = "去白边预览（未写回）" if self.preview else "原拼接页"
+        w, h = self.after_size if self.preview else self.details["output_size"]
+        self.heading.configure(text=f"{label}    ·    {w} × {h} 像素")
+        self.canvas.delete("all")
+        self.photo = fit_picture(self.canvas, self.after if self.preview else self.before)
+        if self.preview:
+            self.confirm_button.configure(state="normal")
+
+    def zoom(self, event):
+        Zoom(self.win, self.after if self.preview else self.before, self.heading["text"])
+
+    def confirm(self):
+        if self.preview and self.confirm_button.instate(["!disabled"]):
+            self.submit(self, dict(stamp=self.signature, trim=self.trim))
+
+    def close(self, event=None):
+        if self.future is None:
+            return
+        self.future.cancel()
+        self.future = self.before = self.after = self.photo = None
+        for callback in (self.redraw, self.poll_id):
+            if callback:
+                self.win.after_cancel(callback)
+        self.win.destroy()
+
+
+class Review:
+    def __init__(self, app, host):
+        self.app = app
+        self.root = app.root
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.index_pool = ThreadPoolExecutor(max_workers=1)
+        self.neighbor_pool = ThreadPoolExecutor(max_workers=1)
+        self.neighbor_window = None
+        self.trim_window = None
+        self.preview_stamp = None
+        self.index_future = None
+        self.future = None
+        self.total = 0
+        self.limit = CHUNK
+        self.more_pending = False
+        self.rows = []
+        self.current = None
+        self.images = None
+        self.preview_delta = 0
+        self.page_label = ""
+        self.photos = []
+        self.redraw = None
+        self.mode = tk.StringVar(value="待处理")
+        self.search = tk.StringVar()
+        self.query = ""
+        self.headline = tk.StringVar(value="选择左侧记录，查看页面对照")
+        self.details = tk.StringVar()
+        self.info = tk.StringVar()
+        self.busy = False
+        self.live_pending = False
+        self.live_running = False
+        self.deferred_list = False
+        self.next_expiry = 0
+        self.clock_second = 0
+        self.generation = 0
+        self.requested = None
+        host.configure(padding=(14, 12))
+        bar = ttk.Frame(host)
+        bar.pack(fill="x", pady=(0, 10))
+        modes = ttk.Combobox(bar, state="readonly", textvariable=self.mode, values=list(MODES), width=10)
+        modes.pack(side="left")
+        modes.bind("<<ComboboxSelected>>", lambda e: self.reset_filter())
+        ttk.Label(bar, text="书名 / 页名").pack(side="left", padx=(6, 5))
+        entry = ttk.Entry(bar, textvariable=self.search, width=18)
+        entry.pack(side="left")
+        entry.bind("<Return>", lambda e: self.load())
+        entry.bind("<Escape>", lambda e: None if self.inline.spread else self.reset_filter())
+        self.root.bind("<Escape>", self.escape, add="+")
+        ttk.Button(bar, text="查找", width=6, command=self.load).pack(side="left", padx=4)
+        ttk.Button(bar, text="清除筛选", width=8, command=self.reset_filter).pack(side="left")
+        self.first = ttk.Button(bar, text="回到首条", width=9, command=self.load)
+        self.first.pack(side="right")
+        ttk.Label(bar, textvariable=self.info, anchor="e").pack(side="right", padx=8)
+
+        container = ttk.Panedwindow(host, orient="horizontal")
+        container.pack(fill="both", expand=True)
+        left = ttk.Frame(container, width=340)
+        right = ttk.Frame(container, padding=(12, 0, 0, 0))
+        container.add(left, weight=0)
+        container.add(right, weight=1)
+        columns = ("file", "page", "status", "turn")
+        self.table = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse", height=10)
+        for col, title, size in zip(columns, ("漫画文件", "页码 / 图片", "状态", "方向"), (148, 99, 88, 68)):
+            self.table.column(col, width=round(size * app.scale), minwidth=45)
+            self.table.heading(col, text=title, anchor="w")
+        scroll = ttk.Scrollbar(left, orient="vertical", command=self.table.yview)
+        self.table.configure(yscrollcommand=lambda a, b: self.scrolled(scroll, a, b))
+        scroll.pack(side="right", fill="y")
+        self.table.pack(side="left", fill="both", expand=True)
+        self.table.bind("<<TreeviewSelect>>", self.select)
+        self.table.tag_configure("done", foreground=theme.SECONDARY)
+        self.table.tag_configure("repaired", foreground=theme.ACCENT)
+        self.table.tag_configure("old", foreground=theme.MUTED)
+        self.table.tag_configure("question", foreground=theme.AMBER)
+
+        summary = ttk.Frame(right)
+        summary.pack(fill="x")
+        self.order_bar = ttk.Frame(summary)
+        titles = ttk.Frame(summary)
+        titles.pack(side="left", fill="x", expand=True)
+        ttk.Label(titles, textvariable=self.headline, font=("Microsoft YaHei UI", 11, "bold"),
+                  width=1).pack(fill="x")
+        ttk.Label(titles, textvariable=self.details, width=1, style="Subtle.TLabel").pack(fill="x", pady=(4, 8))
+        self.notice = tk.StringVar(value="点击任意预览图可放大对照")
+        ttk.Label(right, textvariable=self.notice, width=1, style="Subtle.TLabel").pack(
+            side="bottom", fill="x", pady=7)
+        self.inline = InlinePages(self, ttk.Frame(right), self.order_bar)
+        self.split = split = ttk.Frame(right)
+        self.canvases = []
+        self.before_canvases, self.before_headers = [], []
+        self.captions = [tk.StringVar(value=v) for v in ("原图", "修改后")]
+        actions = []
+        for i, label in enumerate(self.captions):
+            pane = ttk.Frame(split)
+            pane.grid(row=0, column=i, sticky="nsew", padx=(0 if not i else 3, 0))
+            split.columnconfigure(i, weight=1, uniform="preview")
+            ttk.Label(pane, textvariable=label, anchor="center", background=theme.TINT if i else theme.PANEL,
+                      foreground=theme.ACCENT if i else theme.TEXT, padding=6).pack(fill="x")
+            controls = ttk.Frame(pane)
+            controls.pack(side="bottom", fill="x", pady=(8, 0))
+            actions.append(controls)
+            canvas = tk.Canvas(pane, bg=theme.CANVAS, width=1, height=1, highlightthickness=0,
+                               cursor="hand2")
+            canvas.pack(fill="both", expand=True)
+            canvas.bind("<Configure>", self.resize)
+            canvas.bind("<Button-1>", lambda e, n=i: self.zoom(n))
+            self.canvases.append(canvas)
+            if i == 0:
+                self.before_pane = pair = ttk.Frame(pane)
+                pair.rowconfigure(1, weight=1)
+                for k in range(2):
+                    pair.columnconfigure(k, weight=1, uniform="before")
+                    header = ttk.Label(pair, width=1, anchor="center", padding=3, style="Subtle.TLabel")
+                    header.grid(row=0, column=k, sticky="ew")
+                    item = tk.Canvas(pair, bg=theme.CANVAS, width=1, height=1, highlightthickness=0,
+                                     cursor="hand2")
+                    item.grid(row=1, column=k, sticky="nsew", padx=(2 if k else 0, 0))
+                    item.bind("<Configure>", self.resize)
+                    item.bind("<Button-1>", lambda e, n=k: self.zoom_origin(n))
+                    self.before_canvases.append(item)
+                    self.before_headers.append(header)
+        split.rowconfigure(0, weight=1)
+
+        self.original = ttk.Button(actions[0], text="保留原图", width=12,
+                                   command=self.keep_original)
+        self.original.pack(side="left")
+        self.neighbor_button = ttk.Button(actions[0], text="看前后页", command=self.show_neighbors)
+        self.neighbor_button.pack(side="left", padx=6)
+        self.fixes = []
+        for i, (label, angle) in enumerate((("左转90°", 270), ("右转90°", 90), ("转180°", 180))):
+            btn = ttk.Button(actions[1], text=label, width=1, padding=(1, 6),
+                             command=lambda a=angle: self.turn(a))
+            btn.grid(row=0, column=i, sticky="ew", padx=(0, 3))
+            actions[1].columnconfigure(i, weight=3, uniform="turn")
+            self.fixes.append(btn)
+        actions[1].columnconfigure(3, weight=4, uniform="turn")
+        self.accept = ttk.Button(actions[1], text="接受修改", width=1, padding=(1, 6),
+                                 style="Primary.TButton", command=self.accept_right)
+        self.accept.grid(row=0, column=3, sticky="ew")
+        self.trim_button = ttk.Button(actions[1], text="尝试去白边", command=self.show_trim)
+        self.trim_button.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        self.layout(True)
+        self.buttons(False)
+        # 分隔条可以自由拖动，但应给右侧三栏各留一个完整按钮的宽度。
+        minimum = 4 * self.inline.join_buttons[0, False].winfo_reqwidth() + 24
+        def protect_buttons(event):
+            if event.width < minimum:
+                container.sashpos(0, max(80, container.sashpos(0) + event.width - minimum))
+        right.bind("<Configure>", protect_buttons)
+
+    def layout(self, inbox):
+        self.inbox = inbox
+        if inbox:
+            self.split.pack_forget()
+            self.order_bar.pack(side="right")
+            self.inline.win.pack(fill="both", expand=True)
+        else:
+            self.inline.win.pack_forget()
+            self.order_bar.pack_forget()
+            self.split.pack(fill="both", expand=True)
+
+    def escape(self, event):
+        if (self.inline.spread and not self.busy and not self.app.closing and
+                self.app.tabs.select() == str(self.app.history_tab)):
+            self.inline.back()
+            return "break"
+
+    def reset_filter(self):
+        self.search.set("")
+        self.load()
+
+    def reset(self):
+        self.mode.set("待处理")
+        self.reset_filter()
+
+    def open_edits(self):
+        self.app.tabs.select(self.app.history_tab)
+        self.reset()
+
+    def scrolled(self, scroll, first, last):
+        scroll.set(first, last)
+        if float(last) >= .92 and len(self.rows) < self.total and not self.more_pending:
+            self.more_pending = True
+            self.root.after_idle(self.load_more)
+
+    def load_more(self):
+        self.more_pending = False
+        if (not self.app.closing and len(self.rows) < self.total
+                and self.table.yview()[1] >= .92 and self.limit <= len(self.rows)):
+            self.limit = len(self.rows) + max(CHUNK, len(self.rows) // 4)
+            self.refresh_live()
+
+    def comparison_labels(self, question, guess=0):
+        self.captions[0].set("原图")
+        self.captions[1].set(("修改后 · 建议效果（未写回）" if guess else "修改后 · 原向（未写回）")
+                             if question else "修改后（已写回）")
+
+    def keep_original(self):
+        row = self.current
+        if row.get("join_info"):
+            messagebox.showinfo("拼接详情", join_summary(row, detail=True), parent=self.root)
+            return
+        if row["total"]:
+            self.modify("repair", 0)
+        else:
+            self.modify("undo" if row["accepted_at"] else "accept")
+
+    def initial_angle(self):
+        row = self.current
+        return row["guess"] if row["action"] == "question" else row["total"]
+
+    def display_angle(self):
+        # 单页标题相对首次原图；拼接参数、后台写回只作用于现书。
+        return (self.initial_angle() + self.preview_delta) % 360
+
+    def book_delta(self):
+        return (self.display_angle() - self.current["total"]) % 360
+
+    def adjusting(self):
+        return self.preview_delta or (self.inbox and (
+            self.inline.shifted or self.inline.move_future is not None or self.inline.spread is not None
+            or self.inline.angles[0] or self.inline.angles[2]))
+
+    def turn(self, angle):
+        if (self.busy or self.app.closing or not self.images or self.current["replaced_by"]
+                or self.inline.spread is not None or self.inline.shifted or self.inline.move_future):
+            return
+        # 仅转动内存预览。数据库中的建议和已写回角度保持不变。
+        left, right = self.images
+        self.images = left, right.rotate(-angle, expand=True)
+        self.preview_delta = (self.preview_delta + angle) % 360
+        self.preview_labels()
+        self.draw()
+        self.buttons(True)
+
+    def preview_labels(self):
+        row = self.current
+        question = row["action"] == "question"
+        initial = self.initial_angle()
+        if self.preview_delta:
+            total = self.display_angle()
+            self.captions[1].set(f"旋转预览 · 相对原图{TURNS[total]}（未提交）")
+            text = "仅预览，可继续旋转。点「接受修改」确认右图，切换页面会放弃预览。"
+        else:
+            self.comparison_labels(question, initial)
+            text = "旋转只预览，点「接受修改」确认右图。点击图片可放大。"
+            if not initial:
+                text = "原图正确可点「保留原图」。旋转只预览，点「接受修改」才写回。"
+            if row.get("review_reason"):
+                text = "AI 复核 · " + row["review_reason"]
+            elif row.get("layout_only") and row.get("review_stage") not in AI_TIMED:
+                text = "仅回查拼接，保留已确认的方向。可点「看前后页」核对横拼和竖拼。"
+            elif row.get("review_stage") == "waiting":
+                text = "在聊天中说「复核漫画」，或直接处理。点「接受修改」才会写回旋转。"
+            elif row.get("review_stage") == "sending":
+                text = "等待 AI 确认收到缩略图，超时后可重新领取。你可以直接处理。"
+            elif row.get("review_stage") == "in_flight":
+                text = "AI 已确认收到缩略图，正在复核。你仍可直接操作，确认后以你的选择为准。"
+            if row.get("join_info"):
+                self.captions[0].set("拼接前 · 从结果还原（从右往左）")
+                self.captions[1].set("拼接结果（已写回）")
+                text = "点击原页可分别放大。两张预览均由拼接结果按记录拆分还原。"
+                if row.get("trim_pending"):
+                    text = "该页已有后台操作，写回后将刷新预览。"
+                elif any(json.loads(row["join_info"]).get("trim", [])):
+                    text = "接缝已去白边。左侧预览在裁切处补回白色，点击可放大。"
+        if self.inbox:
+            if self.inline.shifted:
+                center = Path(self.inline.pages.names[1]).name
+                pending = Path(row["name"]).name
+                text = ("只提交预览中的两页，按 Esc 返回。" if self.inline.spread else
+                        "可与任一侧拼接。单页确认请先点「返回待办」。")
+                self.notice.set(f"中图 {center}  ·  待办 {pending}  ·  {text}")
+                return
+            if self.inline.spread is not None:
+                text = "检查两页的顺序、方向和接缝。点「接受拼接」直接提交，按 Esc 返回。"
+            elif self.preview_delta:
+                text = "试转未提交。点「接受」只确认中间页的当前朝向。"
+            elif not row.get("review_reason") and row.get("review_stage") not in AI_TIMED:
+                if row.get("layout_only"):
+                    text = "仅回查拼接，默认沿用现书方向。"
+                elif Path(row["path"]).suffix.lower() in PACKAGES:
+                    text = "点「接受」只确认中间页。拼接请点相邻页下方的按钮，预览后再确认。"
+                else:
+                    text = "散图只处理当前页。试转后点「接受」确认当前朝向。"
+        self.notice.set(f"{self.page_label}    {text}".strip())
+
+    def accept_right(self):
+        row = self.current
+        if row["action"] == "question":
+            angle = (row["guess"] + self.preview_delta) % 360
+            if angle:
+                self.modify("confirm", angle)
+            elif self.preview_delta and not row["accepted_at"]:
+                self.modify("accept")
+        elif self.preview_delta:
+            # 已写回的页以当前方向为基准，队列负责合并之前的累计角度。
+            self.modify("confirm", self.preview_delta)
+        elif row["total"]:
+            self.modify("undo" if row["accepted_at"] else "accept")
+
+    def buttons(self, enabled):
+        row = self.current
+        active = bool(enabled and not self.app.closing and row and not row["replaced_by"] and self.images)
+        enable_inline = active and self.inbox
+        if self.inline.enabled != enable_inline:
+            self.inline.enabled = enable_inline
+            self.inline.resize()
+        active = active and not self.inbox
+        turned = bool(row and row["total"])
+        undo = bool(row and row["accepted_at"])
+        joined = row and row.get("join_info")
+        self.original.configure(text="拼接详情" if joined else "恢复原图" if turned else
+                                "退回待处理" if undo else "保留原图",
+                                state="normal" if active or joined and not self.app.closing else "disabled")
+        can_compare = active and Path(row["path"]).suffix.lower() in PACKAGES
+        self.neighbor_button.configure(state="normal" if can_compare else "disabled")
+        if joined:
+            # 整张转向过的拼接记录仍可去白边，按原拼接轴裁切后恢复现书角度。
+            can_trim = (enabled and not self.app.closing and self.images and not self.preview_delta
+                        and not row.get("trim_pending") and not row["absorbed"] and not row["other_book"]
+                        and row["current_total"] in TURNS)
+            self.trim_button.grid()
+            self.trim_button.configure(state="normal" if can_trim else "disabled")
+        else:
+            self.trim_button.grid_remove()
+        can_accept = bool(active and (turned or row.get("guess") or self.preview_delta))
+        if can_accept and undo and row["action"] == "question" and not (row["guess"] + self.preview_delta) % 360:
+            can_accept = False
+        self.accept.configure(text="退回待处理" if undo and turned and not self.preview_delta else "接受修改",
+                              state="normal" if can_accept else "disabled")
+        for btn in self.fixes:
+            btn.configure(state="normal" if active else "disabled")
+
+    def task(self, function, callback, saving=False, *, page=None):
+        self.busy = True
+        self.generation += 1
+        self.buttons(False)
+        future = self.pool.submit(function)
+        self.future = future
+
+        def finish():
+            if self.future is not future:
+                return
+            if not future.done():
+                self.root.after(45, finish)
+                return
+            self.busy = False
+            if page is not None and self.table.selection() != (str(page),):
+                # 包括读图失败的情况。用户已经换页，旧结果和错误提示都不能覆盖新选择。
+                self.select()
+                self.after_task()
+                return
+            try:
+                result = future.result()
+            except Exception as exc:
+                self.notice.set(f"操作失败，{exc}")
+                if not self.app.closing:
+                    messagebox.showerror("漫画校正", str(exc), parent=self.root)
+                elif saving:
+                    messagebox.showerror("漫画校正", f"关闭前未能确认最后一次操作已保存，请重开后核对。\n{exc}",
+                                         parent=self.root)
+                self.buttons(True)
+                self.after_task()
+                return
+            callback(result)
+            self.after_task()
+        self.root.after(30, finish)
+
+    def after_task(self):
+        if self.busy or self.app.closing:
+            return
+        if self.requested is not None:
+            self.requested = None
+            self.load()
+        elif self.live_pending:
+            self.root.after_idle(self.refresh_live)
+
+    def refresh_live(self):
+        self.live_pending = True
+        if (self.busy or self.live_running or self.app.closing or
+                self.app.tabs.select() != str(self.app.history_tab)):
+            return
+        self.live_pending = False
+        self.load(live=True)
+
+    def update_expiry(self):
+        # 倒计时只用已有记录。最早一条过期时再异步更新，避免轮询网络盘。
+        if not self.next_expiry:
+            return
+        now = int(time.time())
+        if now >= self.next_expiry:
+            self.next_expiry = 0
+            self.refresh_live()
+        elif now != self.clock_second:
+            self.clock_second = now
+            if not self.deferred_list and self.current and self.current.get("review_stage") in AI_TIMED:
+                self.describe(self.current)
+
+    def load(self, action=None, angle=None, live=False, *, join=None, neighbor=None):
+        if self.app.closing:
+            return
+        if self.busy:
+            if not action:
+                self.requested = True
+            return
+        index = self.table.index(self.table.selection()[0]) if self.table.selection() else 0
+        edit = self.current["id"] if self.current else None
+        if not live and not action:
+            self.limit = CHUNK
+            self.query = self.search.get().strip()
+        query = self.query
+        mode = MODES[self.mode.get()]
+        inbox = mode == "inbox"
+        focus = edit if live or action == "trim" else None
+        # 去白边直接更新已有拼接记录，保留正在查看的列表及筛选。
+        writing = action in ("repair", "confirm", "join")
+        removes = (((action == "accept" or writing) and inbox) or
+                   (action == "undo" and mode in ("accepted", "kept")))
+        if removes and index+1 < len(self.rows):
+            focus = self.rows[index+1]["id"]
+        join_spec = None
+        if join:
+            # 对照期间主列表可能已刷新或换页，仅提交打开窗口时的记录和书版本。
+            target, join_spec = join
+            if target != edit or (neighbor and self.current["name"] not in join_spec["names"]):
+                # 浏览到其它两页拼接，原待办没有参与时仍保留该选择。
+                focus = edit
+            edit = target
+        if writing and not inbox:
+            mode, query, index = "inbox", "", 0
+        limit = self.limit
+        if not live:
+            self.notice.set("正在保存操作…" if action else "正在读取修改记录…")
+
+        def display(result):
+            rows, total, pending, full, queue_status, waiting = result
+            self.app.show_pending(pending, waiting)
+            self.app.show_jobs(queue_status)
+            if writing and not inbox and not self.requested:
+                self.mode.set("待处理")
+                self.query = ""
+                self.search.set("")
+            summary = f"待处理 {pending}" if mode == "inbox" else f"全部 {full}"
+            if query:
+                summary += f"  ·  筛选后 {total}"
+            if total > len(rows):
+                summary += f"  ·  已加载 {len(rows)}"
+            self.info.set(summary)
+            self.first.configure(state="normal" if total else "disabled")
+            self.next_expiry = min((row["review_until"] for row in rows
+                                    if row.get("review_stage") in AI_TIMED), default=0)
+            if live and rows and rows == self.rows and total == self.total:
+                return
+            if (live and self.inbox and self.current and self.adjusting()
+                    and self.current.get("review_stage") in AI_STAGES
+                    and not any(row["id"] == self.current["id"] for row in rows)):
+                # AI 在试转或拼接时保留了当前页。保留这次操作，换页或提交时再同步列表。
+                self.deferred_list = True
+                self.info.set(summary + "  ·  当前页仍可手动确认")
+                self.headline.set("AI 已保留当前页，你仍可按预览提交本次操作")
+                return
+            self.deferred_list = False
+            old = {r["id"]: r for r in self.rows}
+            top = round(self.table.yview()[0] * len(self.rows))
+            anchor = self.rows[top]["id"] if top < len(self.rows) else None
+            self.rows, self.total = rows, total
+            self.limit = max(self.limit, len(rows))
+            fallback = min(index, len(rows)-1) if action or live else 0
+            positions = {r["id"]: i for i, r in enumerate(rows)}
+            index_in_list = positions.get(focus, fallback)
+            same = (live and rows and self.current and self.images and
+                    all(self.current.get(k) == rows[index_in_list].get(k) for k in
+                        ("id", "accepted_at", "replaced_by", "name", "path", "angle", "total",
+                         "basis", "join_info")))
+            keep = same and self.preview_stamp == rows[index_in_list].get("current_stamp")
+            untouched = (neighbor and rows and self.current and self.current["name"] not in join_spec["names"]
+                         and self.current["id"] == rows[index_in_list]["id"])
+            trial = self.inline.snapshot() if self.inbox and (untouched or same and not keep and self.adjusting()) else None
+            if not keep:
+                self.current = self.images = None
+                self.preview_delta = 0
+                self.inline.clear()
+                self.layout(mode == "inbox")
+                self.draw()
+                self.buttons(False)
+            # 项目 ID 来自 SQLite，新增和移除页面不会让其余行改变身份。
+            removed = old.keys() - positions.keys()
+            if removed:
+                self.table.delete(*map(str, removed))
+            for row in rows:
+                key = row["id"]
+                if old.get(key) == row:
+                    continue
+                question = row["action"] == "question"
+                tag = ("old" if row["replaced_by"] else "done" if row["accepted_at"] else
+                       "question" if question else
+                       "repaired" if row["action"] == "manual" else "auto")
+                rotation = (("纵向拼接" if json.loads(row["join_info"])["vertical"] else "横向拼接")
+                            if row.get("join_info") else
+                            "已恢复" if row["action"] == "manual" and not row["total"] else
+                            TURNS[row["guess"] if question else row["total"]])
+                state = ("已合入" if row.get("absorbed") else "已替代" if row["replaced_by"] else
+                         ("已保留" if question else "已接受") if row["accepted_at"] else
+                         AI_STAGES.get(row.get("review_stage")) or spread_label(row) or
+                         ("待处理" if question else "已写回"))
+                values = (Path(row["path"]).name, Path(row["name"]).name, state, rotation)
+                if key in old:
+                    self.table.item(str(key), values=values, tags=(tag,))
+                else:
+                    self.table.insert("", "end", iid=str(key), values=values, tags=(tag,))
+            if rows:
+                self.table.set_children("", *map(str, positions))
+                selected = str(rows[index_in_list]["id"])
+                if keep:
+                    old_guess = self.current.get("guess")
+                    self.current = rows[index_in_list]
+                    if self.current["action"] == "question" and self.current["guess"] != old_guess:
+                        # 试转任一页或检查接缝期间保留中图，避免预览和实际提交出现偏差。
+                        guess = self.current["guess"]
+                        if self.adjusting():
+                            self.preview_delta = (old_guess + self.preview_delta - guess) % 360
+                        else:
+                            left = self.images[0]
+                            self.images = left, left.rotate(-guess, expand=True)
+                        self.draw()
+                    self.describe(self.current)
+                    self.preview_labels()
+                    self.buttons(True)
+                self.table.selection_set(selected)
+                self.table.focus(selected)
+                if live and anchor in positions:
+                    self.table.yview_moveto(positions[anchor] / len(rows))
+                else:
+                    if not action:
+                        self.table.yview_moveto(0)
+                    self.table.see(selected)
+                if not keep:
+                    self.select(trial=trial)
+            else:
+                self.captions[1].set("修改后")
+                empty = {"inbox": "目前没有待处理的页面",
+                         "kept": "没有已保留的页面", "joined": "暂无拼接记录",
+                         "accepted": "没有已接受的修改", "all": "暂无修改记录"}
+                self.headline.set("没有匹配的记录" if query else empty[mode])
+                if mode == "kept":
+                    self.details.set("选择保留原图的页面会出现在这里。")
+                    self.notice.set("可以把已保留的页面退回待处理。")
+                elif query:
+                    self.details.set("点击“清除筛选”清空搜索条件。")
+                    self.notice.set("可以按书名、路径或页名查找。")
+                else:
+                    self.details.set("需要你确认方向的页面会出现在这里。")
+                    self.notice.set("处理过的页面仍可在“已接受”或“已保留”中查阅。")
+
+        def fetch():
+            return history_task(self.app.workspace, mode, query, limit, action, edit, angle,
+                                focus, self.app.worker.wake, join_spec=join_spec, neighbor=neighbor)
+        if not live:
+            self.task(fetch, display, saving=bool(action))
+            return
+        # 自动刷新不锁定任何按钮。用户先切换页面或执行操作时丢弃旧快照。
+        generation = self.generation
+        self.live_running = True
+        future = self.pool.submit(fetch)
+        def finish():
+            if not future.done():
+                self.root.after(55, finish)
+                return
+            self.live_running = False
+            if self.app.closing:
+                return
+            if generation == self.generation:
+                try:
+                    display(future.result())
+                except Exception as exc:
+                    self.notice.set(f"更新列表失败，{exc}")
+            else:
+                self.live_pending = True
+            self.after_task()
+        self.root.after(30, finish)
+
+    def modify(self, action, angle=None):
+        if (self.busy or not self.current or not self.images
+                or self.table.selection() != (str(self.current["id"]),)):
+            return
+        self.load(action, angle)
+
+    def describe(self, row):
+        if self.inbox and self.inline.shifted:
+            center = self.inline.pages.names[1]
+            self.headline.set(f"查看相邻页   ·   {Path(center).name}   ·   原待办 {Path(row['name']).name}")
+            self.details.set(f"{row['path']}    /    {center}")
+            return
+        question = row["action"] == "question"
+        if question:
+            status = "已保留" if row["accepted_at"] else "未写回"
+            guess = row["guess"]
+            title = {0: "原向" if row["accepted_at"] else "待处理 · 暂无旋转建议",
+                     90: "建议右转 90°", 180: "建议旋转 180°",
+                     270: "建议左转 90°（顺时针 270°）"}[guess]
+        else:
+            status = ("已被后续拼接替代" if row.get("absorbed") else
+                      "已被修复" if row["replaced_by"] else "已接受" if row["accepted_at"] else "已写回")
+            source = "手动修复" if row["action"] == "manual" else "自动校正"
+            change = ("两页已拼接" if row.get("join_info") else
+                      "已恢复原图" if not row["total"] else f"相对原图顺时针 {row['total']}°")
+            title = f"{source}   ·   {change}"
+            if row.get("join_info"):
+                method = "纵向拼接" if json.loads(row["join_info"])["vertical"] else "横向拼接"
+                title = f"{method}   ·   {Path(row['path']).name}"
+        if label := spread_label(row):
+            title = label if question and not row["guess"] else f"{label} · {title}"
+        stage = row.get("review_stage")
+        if stage in AI_STAGES:
+            status = AI_STAGES[stage]
+            if stage in AI_TIMED:
+                left = max(0, row["review_until"] - int(time.time()))
+                status += f" · 剩余 {left // 60}:{left % 60:02d}"
+            status += " · 可手动处理"
+        self.headline.set(f"{title}   ·   {status}   ·   {row['time']}")
+        self.details.set(join_summary(row) if row.get("join_info") else f"{row['path']}    /    {row['name']}")
+
+    def select(self, event=None, *, trial=None):
+        if self.app.closing or not self.table.selection():
+            return
+        if self.busy:
+            return
+        idx = self.table.index(self.table.selection()[0])
+        if idx >= len(self.rows):
+            return
+        row = self.rows[idx]
+        if self.current and self.current["id"] == row["id"] and self.images:
+            return
+        if self.deferred_list:
+            self.live_pending = True
+        self.inline.clear()
+        self.layout(self.mode.get() == "待处理" and not row.get("join_info"))
+        self.current = row
+        self.images = None
+        self.preview_delta = 0
+        self.page_label = ""
+        self.buttons(False)
+        self.draw()
+        self.describe(row)
+        self.comparison_labels(row["action"] == "question", row.get("guess"))
+        if row.get("join_info"):
+            self.captions[0].set("拼接前 · 从结果还原（从右往左）")
+            self.captions[1].set("拼接结果（已写回）")
+            meta = json.loads(row["join_info"])
+            names = sorted(zip(meta["positions"], meta["names"]), reverse=True)
+            for header, (position, name) in zip(self.before_headers, names):
+                header.configure(text=f"第 {position} 页  ·  {Path(name).name}")
+        if row.get("absorbed"):
+            self.notice.set("这条记录已被后续拼接替代，请在「已拼接」查看最新结果。")
+            return
+        if Path(row["path"]).suffix.lower() == ".pdf":
+            self.notice.set("PDF 仅保留历史记录，不再读取或修改。")
+            return
+        self.notice.set("正在读取当前页…" if self.inbox else "正在读取原图与修改效果…")
+
+        def show(result):
+            if self.app.closing:
+                return
+            a, b, number, source = result
+            if source.get("join_info"):
+                self.current = source
+                self.describe(source)
+            self.images = (a, b)
+            self.preview_stamp = source["current_stamp"]
+            self.page_label = number
+            if self.inbox:
+                if trial and a == trial.original:
+                    self.images = a, trial.current
+                    self.preview_delta = (trial.angles[1] + row["total"] - self.initial_angle()) % 360
+                    self.start_comparison(self.inline, trial=trial)
+                else:
+                    self.start_comparison(self.inline)
+            self.preview_labels()
+            self.draw()
+            self.buttons(True)
+            if not number and not self.app.closing and Path(row["path"]).suffix.lower() == ".epub":
+                # 扫描 EPUB 书脊可能需要几百次网络读取，先显示图片和操作按钮。
+                if self.index_future:
+                    self.index_future.cancel()
+                future = self.index_pool.submit(page_number, source)
+                self.index_future = future
+                def fill():
+                    if self.app.closing or future is not self.index_future or not self.current or self.busy:
+                        return
+                    if self.current["id"] != row["id"]:
+                        return
+                    if not future.done():
+                        self.root.after(100, fill)
+                    elif not future.cancelled():
+                        self.page_label = future.result()
+                        self.preview_labels()
+                self.root.after(100, fill)
+        self.task(lambda: pictures(self.app.workspace, row), show, page=row["id"])
+
+    def resize(self, event):
+        if self.redraw:
+            self.root.after_cancel(self.redraw)
+        self.redraw = self.root.after(100, self.draw)
+
+    def draw(self):
+        if self.redraw:
+            self.root.after_cancel(self.redraw)
+            self.redraw = None
+        self.photos = []
+        if self.inbox and self.images:
+            if self.inline.shifted:
+                return
+            self.inline.images[1] = self.images[1]
+            self.inline.angles[1] = self.book_delta()
+            self.inline.update_controls()
+            if self.inline.spread is None:
+                self.inline.draw_page(1)
+            return
+        pair = bool(self.images and self.current and self.current.get("join_info"))
+        if pair and not self.before_pane.winfo_manager():
+            self.canvases[0].pack_forget()
+            self.before_pane.pack(fill="both", expand=True)
+        elif not pair and self.before_pane.winfo_manager():
+            self.before_pane.pack_forget()
+            self.canvases[0].pack(fill="both", expand=True)
+        for i, canvas in enumerate(self.before_canvases):
+            canvas.delete("all")
+            if pair:
+                self.photos.append(fit_picture(canvas, self.images[0][i]))
+        for i, canvas in enumerate(self.canvases):
+            canvas.delete("all")
+            if self.images and (i or not pair):
+                self.photos.append(fit_picture(canvas, self.images[i]))
+
+    def zoom_origin(self, index):
+        if self.images and self.current.get("join_info"):
+            Zoom(self.root, self.images[0][index], self.before_headers[index]["text"])
+
+    def zoom(self, i):
+        if self.images and (i or not self.current.get("join_info")):
+            Zoom(self.root, self.images[i], self.captions[i].get())
+
+    def show_neighbors(self):
+        if self.busy or self.app.closing or not self.images or self.neighbor_button.instate(["disabled"]):
+            return
+        if self.neighbor_window:
+            self.neighbor_window.close()
+        self.start_comparison()
+
+    def start_comparison(self, inline=None, *, trial=None):
+        row = self.current
+        path, name = Path(row["path"]), row["name"]
+        # 中图已经可操作。邻页异步读取，独立书锁和线程不占用列表或单页提交。
+        future = None
+        if path.suffix.lower() in PACKAGES:
+            future = self.neighbor_pool.submit(book_preview, self.app.workspace, path,
+                                               load_neighbors, path, name, self.preview_stamp)
+
+        def detect(spec):
+            return self.neighbor_pool.submit(book_preview, self.app.workspace, path,
+                                             spread.preview_join, path, spec)
+
+        def submit(window, spec):
+            if self.app.closing:
+                return
+            if inline:
+                if (self.busy or not self.current or self.current["id"] != row["id"]
+                        or self.table.selection() != (str(row["id"]),)
+                        or self.preview_stamp != spec["stamp"]):
+                    return
+            elif window is not self.neighbor_window:
+                return
+            elif self.busy:
+                messagebox.showinfo("漫画校正", "正在保存其他操作，请稍后再点「接受拼接」。", parent=window.win)
+                return
+            neighbor = (path, window.pages.names[1]) if inline and window.shifted else None
+            self.load("join", join=(row["id"], spec), neighbor=neighbor)
+            if not inline:
+                window.close()
+
+        args = (self.images[1], self.book_delta(), self.preview_stamp, future,
+                None if row.get("join_info") else submit, detect)
+        if inline:
+            inline.show(*args, trial=trial)
+        else:
+            self.neighbor_window = NeighborWindow(self.root, path, name, *args)
+
+    def show_trim(self):
+        if (self.busy or self.app.closing or not self.images or not self.current.get("join_info")
+                or self.trim_button.instate(["disabled"])):
+            return
+        if self.trim_window:
+            self.trim_window.close()
+        row = self.current
+        path = Path(row["path"])
+        future = self.neighbor_pool.submit(book_preview, self.app.workspace, path, spread.preview_trim, row)
+
+        def submit(window, spec):
+            if self.app.closing or window is not self.trim_window:
+                return
+            if self.busy:
+                messagebox.showinfo("漫画校正", "正在保存其他操作，请稍后再点「接受去白边」。", parent=window.win)
+                return
+            self.load("trim", join=(row["id"], spec))
+            window.close()
+
+        self.trim_window = TrimWindow(self.root, row, self.images[1], future, submit)
+
+
+class App:
+    def __init__(self, root, state=PROJECT, home=HOME, library=LIBRARY, *, precheck=False):
+        self.root, self.state, self.home, self.library = root, state, home, library
+        self.workspace = Workspace(state, precheck=precheck)
+        self.resources = ExitStack()
+        self.job_changed = Event()
+        self.worker = jobs.RepairWorker(self.workspace, home, library, self.job_changed.set)
+        self.bridge = (Bridge(self.workspace, home, library, self.job_changed.set)
+                       if precheck and os.name == "nt" else None)
+        self.bridge_warning = ""
+        self.waiting_count = 0
+        self.transfer_future = None
+        self.job_future = None
+        self.had_jobs = False
+        self.detector_factory = None
+        self.closing = self.closed = False
+        self.scale = max(1, min(root.winfo_fpixels("1i")/96, root.winfo_screenwidth()/1350, 2))
+        theme.apply(root, self.scale)
+        self.tabs = ttk.Notebook(root)
+        self.run_tab, self.history_tab = ttk.Frame(self.tabs), ttk.Frame(self.tabs)
+        self.tabs.add(self.run_tab, text="  扫描校正  " if precheck else "  自动校正  ")
+        self.tabs.add(self.history_tab, text="  修改记录  ")
+        self.run = Window(root, self.run_tab, self)
+        ttk.Label(root, textvariable=self.run.live, anchor="w", width=1, padding=(14, 7),
+                  background=theme.WELL, foreground=theme.SECONDARY).pack(side="bottom", fill="x")
+        strip = ttk.Frame(root, padding=(14, 3))
+        strip.pack(side="bottom", fill="x")
+        self.job_text = tk.StringVar(value="正在读取后台写回队列…")
+        self.retry_button = ttk.Button(strip, text="重试失败", state="disabled", command=self.retry_jobs)
+        self.retry_button.pack(side="right")
+        self.cancel_joins = ttk.Button(strip, text="撤回失败拼接", command=self.cancel_failed_joins)
+        self.transfer_button = ttk.Button(strip, text="转给我处理", state="disabled", command=self.transfer)
+        self.transfer_button.pack(side="right", padx=(0, 8))
+        self.job_label = ttk.Label(strip, textvariable=self.job_text, width=1, anchor="w")
+        self.job_label.pack(side="left", fill="x", expand=True)
+        self.tabs.pack(fill="both", expand=True)
+        self.review = Review(self, self.history_tab)
+        self.tabs.bind("<<NotebookTabChanged>>", self.tab_changed)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        w = min(round(1320 * self.scale), sw-40)
+        h = min(round(850 * self.scale), sh-105)
+        # 高 DPI 小屏上仍为三行操作按钮和图像留出高度。
+        min_h = max(round(560 * self.scale), 430 + round(130 * root.winfo_fpixels("1i") / 96))
+        root.minsize(min(round(1000 * self.scale), w), min(min_h, h))
+        root.geometry(f"{w}x{h}+{(sw-w)//2}+{max(0, (sh-h-55)//2)}")
+
+        self.restore_targets()
+        self.job_poll = root.after(120, self.poll_jobs)
+
+    def restore_targets(self):
+        def read():
+            # 窗口存续期间共用同一连接，避免在网络盘上为每次点击重新打开数据库。
+            db = self.resources.enter_context(self.workspace.use())
+            with db.guard:
+                reopened = precheck.reopen_spreads_once(db) if self.workspace.precheck else 0
+                return db.resume(), history.count(db, "inbox"), job_counts(db), precheck.waiting(db), reopened
+        self.restore = self.review.pool.submit(read)
+        def display():
+            if self.closing:
+                return
+            if not self.restore.done():
+                self.root.after(60, display)
+                return
+            try:
+                targets, pending, status, waiting, reopened = self.restore.result()
+            except Exception as exc:
+                self.run.live.set(f"无法读取上次进度，{exc}")
+                self.show_job_error(exc)
+                return
+            self.show_jobs(status)
+            self.worker.start()
+            if self.bridge:
+                self.bridge.start()
+            if not self.run.busy:
+                self.show_pending(pending, waiting)
+                if targets and not self.run.touched:
+                    self.run.add(targets)
+                    if self.run.targets:
+                        self.run.status.set("已载入上次未完成的任务，点击“开始校正”继续")
+                if reopened:
+                    self.run.live.set(f"本次启动已将 {reopened} 页退回待处理，仅回查拼接。可在聊天中说「复核漫画」。")
+            else:
+                self.job_changed.set()
+        self.root.after(50, display)
+
+    def show_job_error(self, error):
+        self.job_label.configure(foreground=theme.ERROR)
+        self.job_text.set(f"无法处理后台队列，{error}")
+        self.retry_button.configure(state="normal")
+
+    def show_jobs(self, status):
+        queued, failed, error, cancellable = status
+        if cancellable:
+            self.cancel_joins.configure(state="normal", text=f"撤回失败拼接 ({cancellable})")
+            self.cancel_joins.pack(side="right", padx=(0, 8), before=self.retry_button)
+        else:
+            self.cancel_joins.pack_forget()
+        if self.worker.last_error:
+            self.show_job_error(self.worker.last_error)
+            return
+        self.retry_button.configure(state="normal" if failed else "disabled")
+        self.job_label.configure(foreground=theme.ERROR if failed else theme.ACCENT)
+        if queued or failed:
+            self.had_jobs = True
+            text = f"后台写回  ·  剩余 {queued} 页"
+            if failed:
+                text += f"  ·  失败 {failed} 页，操作已保留  ·  {error}"
+            else:
+                text += "  ·  操作已保存，关闭后下次打开会继续"
+        elif self.had_jobs:
+            text = "后台写回完成  ·  可在“修改记录”查看结果"
+        else:
+            text = "旋转只预览。点「接受」确认中间页，点「接受拼接」合并预览中的两页。"
+        self.job_text.set(text)
+
+    def retry_jobs(self):
+        if self.closing or self.job_future:
+            return
+        self.retry_button.configure(state="disabled")
+        if not self.worker.is_alive():
+            self.restore_targets()
+            return
+        self.read_jobs(retry=True)
+
+    def cancel_failed_joins(self):
+        if self.closing or self.job_future:
+            return
+        self.cancel_joins.configure(state="disabled")
+        self.read_jobs(cancel=True)
+
+    def read_jobs(self, retry=False, cancel=False):
+        def read():
+            with self.workspace.use() as db, db.guard:
+                if cancel:
+                    jobs.cancel_failed_joins(db)
+                elif retry:
+                    jobs.retry(db)
+                    self.worker.last_error = ""
+                    self.worker.wake()
+                return history.count(db, "inbox"), job_counts(db), precheck.waiting(db)
+        self.job_future = self.review.pool.submit(read)
+
+    def transfer(self):
+        if self.closing or self.transfer_future or not self.waiting_count:
+            return
+        self.transfer_button.configure(state="disabled")
+        def move():
+            with self.workspace.use() as db:
+                return precheck.release(db)
+        self.transfer_future = self.review.pool.submit(move)
+
+    def poll_jobs(self):
+        if self.closing:
+            return
+        self.review.update_expiry()
+        if self.bridge and self.bridge.last_error and not self.bridge_warning:
+            self.bridge_warning = "  ·  AI 连接失败，可手动处理"
+            self.job_changed.set()
+        if self.transfer_future and self.transfer_future.done():
+            future, self.transfer_future = self.transfer_future, None
+            try:
+                future.result()
+            except Exception as exc:
+                messagebox.showerror("漫画校正", f"转入待处理失败，{exc}", parent=self.root)
+            self.job_changed.set()
+        if self.job_future and self.job_future.done():
+            future, self.job_future = self.job_future, None
+            try:
+                pending, status, waiting = future.result()
+            except Exception as exc:
+                self.show_job_error(exc)
+            else:
+                self.show_jobs(status)
+                self.show_pending(pending, waiting)
+                self.review.refresh_live()
+        if not self.job_future and self.job_changed.is_set():
+            self.job_changed.clear()
+            self.read_jobs()
+        self.job_poll = self.root.after(120, self.poll_jobs)
+
+    def show_pending(self, pending, waiting=None):
+        if waiting is not None:
+            self.waiting_count = waiting
+        allow = self.waiting_count and not self.closing and not self.transfer_future
+        self.transfer_button.configure(state="normal" if allow else "disabled")
+        counts = f"待处理 {pending}  ·  其中等 AI 复核 {self.waiting_count}"
+        self.tabs.tab(self.history_tab, text=f"  修改记录  ·  {counts}{self.bridge_warning}  ")
+        self.run.update_counts(pending, self.waiting_count)
+
+    def tab_changed(self, event):
+        if self.tabs.select() == str(self.history_tab):
+            if self.review.search.get() or self.review.query:
+                self.review.reset_filter()
+            else:
+                self.review.refresh_live()
+
+    def committed(self, pending):
+        if not self.workspace.precheck:
+            self.show_pending(pending)
+        # 合并快速连续的扫描提交，刷新两项计数及当前列表。
+        self.job_changed.set()
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        self.review.inline.clear()
+        if self.review.neighbor_window:
+            self.review.neighbor_window.close()
+        if self.review.trim_window:
+            self.review.trim_window.close()
+        self.review.neighbor_pool.shutdown(wait=False, cancel_futures=True)
+        if self.bridge:
+            self.bridge.stop()
+        self.worker.stop()
+        self.root.after_cancel(self.job_poll)
+        self.retry_button.configure(state="disabled")
+        self.cancel_joins.configure(state="disabled")
+        self.transfer_button.configure(state="disabled")
+        self.job_text.set("正在保存进度并完成当前写回，其余操作下次打开时继续")
+        if self.run.busy:
+            self.run.request_stop()
+        self.run.start_button.configure(state="disabled")
+        self.review.buttons(False)
+        self.wait_for_close()
+
+    def wait_for_close(self):
+        if (self.run.busy or self.review.busy or self.review.live_running or not self.restore.done()
+                or (self.bridge and self.bridge.is_alive())
+                or (self.transfer_future and not self.transfer_future.done())
+                or self.worker.is_alive() or (self.job_future and not self.job_future.done())):
+            self.root.title("正在保存进度，完成后自动关闭")
+            self.root.after(100, self.wait_for_close)
+        else:
+            self.root.after_cancel(self.run.poll_id)
+            if self.review.redraw:
+                self.root.after_cancel(self.review.redraw)
+            self.review.index_pool.shutdown(wait=False, cancel_futures=True)
+            self.review.pool.shutdown(wait=False)
+            self.resources.close()
+            self.closed = True
+            self.root.destroy()
+
+
+def main():
+    if os.name == "nt":
+        ctypes.windll.user32.SetProcessDPIAware()
+    root = tk.Tk()
+    if sys.argv[1:] == ["--self-test"]:
+        root.withdraw()
+        from tests_ui import check
+        check(root, App)
+        if sys.stdout is not None:
+            print("桌面程序自测通过")
+        return
+    app = App(root, precheck=True)
+    if sys.argv[1:]:
+        app.run.add(sys.argv[1:])
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

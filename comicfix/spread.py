@@ -1,0 +1,539 @@
+"""手动拼接。按正文核对两张原图，再用整页像素构建一张新图。"""
+
+from contextlib import ExitStack
+from io import BytesIO
+from itertools import groupby
+import json
+from pathlib import Path
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+import numpy as np
+from PIL import Image
+
+from .pages import MAX_ITEM, PACKAGES, _members, _write_package
+from .rotation import MAX_PIXELS, _open, prepare_image
+from .viewer import _natural, _picture_names, _spine
+
+
+def validate(spec):
+    if not isinstance(spec, dict) or spec.keys() - {"trim"} != {"names", "angles", "vertical", "stamp"}:
+        raise ValueError("拼接参数不完整")
+    _trim_pair(spec.get("trim", [0, 0]))
+    names, angles = spec["names"], spec["angles"]
+    if (type(names) is not list or len(names) != 2 or names[0] == names[1]
+            or any(type(n) is not str or not n or "\0" in n for n in names)
+            or type(angles) is not list or len(angles) != 2
+            or any(type(a) is not int or a not in (0, 90, 180, 270) for a in angles)
+            or type(spec["vertical"]) is not bool or type(spec["stamp"]) is not str or not spec["stamp"]):
+        raise ValueError("拼接页名、方向或预览版本无效")
+
+
+def _order(z, epub):
+    pictures = list(_picture_names(z, _members(z, epub)))
+    if epub:
+        # 与「看前后页」共用同一阅读顺序，写回时不能回退到文件名推断。
+        return [name for name, _ in groupby(_spine(z, set(pictures), strict=True))]
+    return sorted(pictures, key=_natural)
+
+
+def _trim_pair(trim):
+    if type(trim) is not list or len(trim) != 2 or any(type(n) is not int or n < 0 for n in trim):
+        raise ValueError("接缝去白边参数无效")
+    return trim
+
+
+def _limit(length):
+    # 只限制疑似刻意留白的比例，不按固定像素截断大图。兼容小图的旧裁切记录。
+    return min(max(8, length // 4), length - 1)
+
+
+def _ink_start(ink):
+    """从缝向内找第一笔。孤立尘点可以跳过，但贴着画面的笔尖也要保留。"""
+    dense = np.flatnonzero(ink.mean(axis=1) >= .02)
+    if not dense.size or dense[0] == 0:
+        return 0
+    cut = int(dense[0])
+    if not ink[:cut].any():
+        return cut
+
+    from scipy import ndimage
+    # 只检查稀疏区域，避免把相邻尘点粘到整幅画面。按八邻域追踪细线和斜线。
+    labels, count = ndimage.label(ink[:cut], structure=np.ones((3, 3)))
+    span = min(5, 1 + ink.shape[1] // 200)
+    boundary = cut
+    for y, x in ndimage.find_objects(labels, max_label=count):
+        width = max(y.stop-y.start, x.stop-x.start)
+        if width >= span or (y.stop == boundary and width >= 2):
+            cut = min(cut, y.start)
+    return cut
+
+
+def _scan_rims(light, rgb):
+    """扫描仪有时在最外一行留下浅灰线。仅豁免从角点开始、紧邻白纸的单像素段。"""
+    if light.shape[1] < 200:
+        return {}
+    rims = {}
+    for edge, neighbor in ((0, 1), (-1, -2)):
+        gray = light[:, edge]
+        if not 200 <= gray[0] < 239:
+            continue
+        strip = ((gray >= 200) & (np.ptp(rgb[:, edge], axis=1) <= 8)
+                 & (light[:, neighbor] >= 239))
+        length = int(np.logical_and.accumulate(strip).sum())
+        if length >= 5 and (gray[:length] < 239).mean() >= .8:
+            rims[edge] = length
+    return rims
+
+
+def _paper_width(light, rgb, jpeg, rims):
+    """纸面亮度、色差分开估计，避免把浅色彩印当成低对比度的灰纸。"""
+    paper = np.median(light[0])
+    if paper < 224 or np.ptp(np.median(rgb[0], axis=0)) > 8:
+        return 0
+    red, green, blue = rgb.transpose(2, 0, 1)
+    tint = np.maximum(np.maximum(red, green), blue) - np.minimum(np.minimum(red, green), blue)
+    # 边缘亮度下分位数和色差的中位绝对偏差对零散尘点不敏感。
+    contrast = min(28, max(16, 3 * (paper - np.percentile(light[0], 10))))
+    base = np.median(tint[0])
+    saturation = min(34, max(20 if jpeg else 10, base + 6 * np.median(np.abs(tint[0] - base))))
+    ink = (light < paper - contrast) | (tint > saturation)
+    for edge, length in rims.items():
+        ink[:length, edge] = False
+    cut = _ink_start(ink)
+    if not cut:
+        return 0
+    clean = cut
+    if jpeg:
+        # JPEG 色度抽样可能把深色画面的颜色带进相邻亮纸像素。只放过位置吻合的窄色晕。
+        for edge in range(cut, min(cut+3, len(ink))):
+            dark = (light[edge] < paper - 48) & (tint[edge] > 48)
+            halo = (light[cut:edge] >= paper - 24) & (tint[cut:edge] <= 64) & dark
+            if dark.mean() >= .02 and np.all(~ink[cut:edge] | halo):
+                cut, clean = edge, max(0, edge-2)
+                break
+    # 连续偏离纸色通常是渐变画面，只有个别行偏离则可能是 JPEG 振铃。
+    shifted = ((np.abs(light[:clean].mean(axis=1) - paper) > contrast / 2) |
+               (tint[:clean].mean(axis=1) > base + .7 * (saturation - base)))
+    if np.any(shifted[:-1] & shifted[1:]):
+        return 0
+    return cut
+
+
+_MAX_BANDS = 16
+_MAX_SLOPE = 16
+
+
+def _margin(page, vertical, first, limit):
+    """测量直边，再逐行测量剩下的窄条白纸。没有发现可靠画面边界时不直切。"""
+    if limit <= 0:
+        return 0, None
+    w, h = page.size
+    end = min(limit + 5, h if vertical else w)
+    if vertical:
+        box = (0, h-end, w, h) if first else (0, 0, w, end)
+    else:
+        box = (w-end, 0, w, h) if first else (0, 0, end, h)
+    with page.crop(box) as edge:
+        light = np.asarray(edge.convert("L"))
+        rgb = np.asarray(edge)
+    if not vertical:
+        light, rgb = light.T, rgb.swapaxes(0, 1)
+    if first:
+        light, rgb = light[::-1], rgb[::-1]
+    jpeg = page.format == "JPEG" or "jfif" in page.info
+    rims = _scan_rims(light, rgb)
+    cut = _paper_width(light, rgb, jpeg, rims)
+    if cut >= limit:
+        return (cut if cut == limit else 0), None
+    # 斜边额外让出的部分比普通纸边更严格，不能包含画线、彩色或尘点。
+    band = rgb[cut:min(limit, cut + _MAX_SLOPE)]
+    blank = (band.min(axis=2) >= (239 if jpeg else 255)) & (np.ptp(band, axis=2) <= 8)
+    for edge, length in rims.items():
+        blank[:max(0, length - cut), edge] = True
+    return cut, np.logical_and.accumulate(blank, axis=0).sum(axis=0)
+
+
+def _sloped_seam(left, right):
+    """两侧同长且斜边互补时，选择每一行都能安全缩短的宽度，绝不拉伸或挤压画面。"""
+    if left is None or right is None or len(left) != len(right) or len(left) < 200:
+        return 0, []
+    # 单侧直切量已经抵达第一笔。两侧都没有明确的笔画时不猜测斜度。
+    if left.min() or right.min():
+        return 0, []
+    extra = int((left + right).min())
+    if not extra:
+        return 0, []
+    # 两边笔画应向相反的端点伸出。覆盖范围用整条带估算，斜度只看靠外半带，
+    # 否则连续斜坡两边都会覆盖几乎整幅图，反而会被判作方向相同。
+    tips = [np.flatnonzero(width * 2 < extra) for width in (left, right)]
+    if (min(np.count_nonzero(width < extra) for width in (left, right)) < len(left) * .02
+            or min(map(len, tips)) < 5
+            or abs(np.median(tips[0]) - np.median(tips[1])) < len(left) / 3):
+        return 0, []
+    # 把额外裁量计入右页。遇到右页有笔画的行，改由左页让出同等白纸。
+    # 每段都满足 q <= left 且 extra-q <= right，记录仅保存切线折点。
+    bands = []
+    start = q = 0
+    while start < len(left):
+        q = int(min(left[start], max(q, extra - right[start])))
+        breaks = np.flatnonzero((left[start:] < q) | (right[start:] < extra - q))
+        stop = start + int(breaks[0]) if breaks.size else len(left)
+        if q:
+            bands.append([start, stop, q])
+            if len(bands) > _MAX_BANDS:
+                return 0, []
+        start = stop
+    return extra, bands
+
+
+def _plan(pages, vertical, previous=(0, 0)):
+    result, runs = [], []
+    for i, (page, old) in enumerate(zip(pages, previous)):
+        limit = _limit(page.size[int(vertical)] + old) - old
+        amount, remaining = _margin(page, vertical, i == 0, limit)
+        result.append(old + amount)
+        runs.append(remaining)
+    extra, bands = _sloped_seam(*runs) if all(result) else (0, [])
+    result[1] += extra
+    return result, bands
+
+
+def _detect(pages, vertical, previous=(0, 0)):
+    return _plan(pages, vertical, previous)[0]
+
+
+def layout(sizes, angles, vertical, trim=(0, 0)):
+    """返回画布尺寸和两张图的半开裁切框，单位为旋转后的原始像素。"""
+    (aw, ah), (bw, bh) = [size[::-1] if angle in (90, 270) else size
+                           for size, angle in zip(sizes, angles)]
+    if (trim[0] > _limit(ah if vertical else aw) or trim[1] > _limit(bh if vertical else bw)):
+        raise ValueError("接缝去白边宽度超出范围")
+    if vertical:
+        ah -= trim[0]
+        bh -= trim[1]
+        w, h = max(aw, bw), ah + bh
+        ax, ay, bx, by = (w-aw)//2, 0, (w-bw)//2, ah
+    else:
+        aw -= trim[0]
+        bw -= trim[1]
+        w, h = aw + bw, max(ah, bh)
+        ax, ay, bx, by = 0, (h-ah)//2, aw, (h-bh)//2
+    return [w, h], [[ax, ay, ax+aw, ay+ah], [bx, by, bx+bw, by+bh]]
+
+
+def check_details(details, first):
+    """从操作记录恢复前核对像素边界，拒绝损坏的记录。"""
+    validate({k: details.get(k) for k in ("names", "angles", "vertical", "stamp")})
+    sizes = details.get("sizes")
+    positions = details.get("positions")
+    if (not isinstance(sizes, list) or len(sizes) != 2
+            or any(not isinstance(size, list) or len(size) != 2 or
+                   any(type(n) is not int or n <= 0 for n in size) for size in sizes)
+            or not isinstance(positions, list) or len(positions) != 2
+            or any(type(n) is not int or n < 1 for n in positions)
+            or abs(positions[0]-positions[1]) != 1
+            or details["names"][positions.index(min(positions))] != first or details.get("retained") != first):
+        raise ValueError("拼接记录的来源或尺寸无效")
+    trim = _trim_pair(details.get("trim", [0, 0]))
+    size, boxes = layout(sizes, details["angles"], details["vertical"], trim)
+    if any(w*h > MAX_PIXELS for w,h in sizes):
+        raise ValueError("拼接记录中的原图尺寸超出限制")
+    if size != details.get("output_size") or boxes != details.get("boxes") or size[0]*size[1] > MAX_PIXELS:
+        raise ValueError("拼接记录的页面位置无效")
+    if "seam" in details:
+        bands = details["seam"]
+        axis = int(details["vertical"])
+        length = size[1-axis]
+        width = boxes[0][2+axis] + trim[0]
+        cap = min(_MAX_SLOPE, trim[1], _limit(width) - trim[0])
+        if (type(bands) is not list or not 1 <= len(bands) <= _MAX_BANDS
+                or not all(trim) or length < 200
+                or any(box[3-axis] - box[1-axis] != length for box in boxes)):
+            raise ValueError("拼接记录的接缝尺寸无效")
+        end = 0
+        for band in bands:
+            if (type(band) is not list or len(band) != 3 or any(type(n) is not int for n in band)
+                    or not end <= band[0] < band[1] <= length or not 1 <= band[2] <= cap):
+                raise ValueError("拼接记录的接缝位置无效")
+            end = band[1]
+
+
+def validate_trim(details, trim):
+    check_details(details, details["retained"])
+    previous = details.get("trim", [0, 0])
+    if _trim_pair(trim) == previous or details.get("seam") or any(a < b for a, b in zip(trim, previous)):
+        raise ValueError("接缝处未检测到可安全去除的白边")
+    layout(details["sizes"], details["angles"], details["vertical"], trim)
+
+
+def _seam_box(vertical, split, start, stop, shift):
+    return ((start, split-shift, stop, split) if vertical
+            else (split-shift, start, split, stop))
+
+
+def restore_part(merged, details, index):
+    """裁出有效图像，补回记录的白边再逆转，恢复两张原图各自的尺寸。"""
+    amount = details.get("trim", (0, 0))[index]
+    dx, dy = (0, amount) if details["vertical"] else (amount, 0)
+    with ExitStack() as stack:
+        page = stack.enter_context(merged.crop(details["boxes"][index]))
+        if amount:
+            padded = stack.enter_context(Image.new("RGB", (page.width+dx, page.height+dy), "white"))
+            padded.paste(page, (dx, dy) if index else (0, 0))
+            page = padded
+        vertical = details["vertical"]
+        split = details["boxes"][1][int(vertical)]
+        for band in details.get("seam", ()):
+            # 基准缝左侧的这段属于右页。还原左页时补白，右页时取回原来的有效像素。
+            source = _seam_box(vertical, split, *band)
+            if index:
+                with merged.crop(source) as strip:
+                    page.paste(strip, _seam_box(vertical, amount, *band))
+            else:
+                page.paste("white", source)
+        return page.rotate(details["angles"][index], expand=True)
+
+
+def _read_pair(z, spec, stack):
+    images = []
+    formats = {}
+    sizes = []
+    for name, angle in zip(spec["names"], spec["angles"]):
+        data = z.read(name)
+        with Image.open(BytesIO(data)) as header:
+            formats[name] = header.format
+            if header.mode == "I;16":
+                raise ValueError("暂不支持拼接 16 位图片，以免降低位深")
+        with prepare_image(data) as image:
+            sizes.append(list(image.size))
+            images.append(stack.enter_context(image.rotate(-angle, expand=True)))
+    return images, sizes, formats
+
+
+def _assemble(images, vertical, trim, bands=()):
+    size, boxes = layout([im.size for im in images], (0, 0), vertical, trim)
+    if size[0]*size[1] > MAX_PIXELS:
+        raise ValueError("拼接后像素超过单页上限，保留原书")
+    joined = Image.new("RGB", tuple(size), "white")
+    for i, (page, box, amount) in enumerate(zip(images, boxes, trim)):
+        if not amount:
+            joined.paste(page, tuple(box))
+            continue
+        bounds = [0, 0, page.width, page.height]
+        if i == 0:
+            bounds[2 + int(vertical)] -= amount
+        else:
+            bounds[int(vertical)] += amount
+        with page.crop(bounds) as visible:
+            joined.paste(visible, tuple(box))
+    split = boxes[1][int(vertical)]
+    for band in bands:
+        with images[1].crop(_seam_box(vertical, trim[1], *band)) as strip:
+            joined.paste(strip, _seam_box(vertical, split, *band))
+    return joined, boxes
+
+
+def _encode(joined, fmt):
+    with BytesIO() as output:
+        options = {"JPEG": dict(quality=98, subsampling=0), "WEBP": dict(lossless=True, exact=True)}
+        joined.save(output, format=fmt, **options.get(fmt, {}))
+        result = output.getvalue()
+    if len(result) > MAX_ITEM:
+        raise ValueError("拼接后的图片过大，保留原书")
+    with _open(result) as check:
+        if check.format != fmt or check.size != joined.size or check.getexif().get(274, 1) != 1:
+            raise ValueError("拼接后的格式、尺寸或方向校验失败")
+    return result
+
+
+def _compose(z, first, spec):
+    with ExitStack() as stack:
+        images, sizes, formats = _read_pair(z, spec, stack)
+        trim = spec.get("trim", [0, 0])
+        detected, bands = _plan(images, spec["vertical"]) if any(trim) else (trim, [])
+        if trim != detected:
+            raise ValueError("接缝白边与预览不一致，请重新预览")
+        joined, boxes = _assemble(images, spec["vertical"], trim, bands)
+        with joined:
+            return _encode(joined, formats[first]), *joined.size, sizes, boxes, bands
+
+
+def preview_join(path, spec, max_side=2200):
+    """按写回时相同的像素坐标试拼，裁掉内侧白边后才缩小窗口预览。"""
+    from .ledger import stamp
+
+    validate(spec)
+    path = Path(path)
+    if path.suffix.lower() not in PACKAGES or stamp(path) != spec["stamp"]:
+        raise ValueError("原书已变化，请重新打开前后页")
+    with ZipFile(path) as z, ExitStack() as stack:
+        _members(z, path.suffix.lower() == ".epub")
+        images, _, _ = _read_pair(z, spec, stack)
+        trim, bands = _plan(images, spec["vertical"])
+        joined, _ = _assemble(images, spec["vertical"], trim, bands)
+        stack.callback(joined.close)
+        size = joined.size
+        joined.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        if stamp(path) != spec["stamp"]:
+            raise ValueError("预览期间原书已变化，请重新打开前后页")
+        if bands:
+            joined.info["seam"] = bands
+        return joined.copy(), size, trim
+
+
+def _trimmed(merged, details, requested=None):
+    """用历史裁切框排除原有居中补白，沿原接缝检测，不重排两页。"""
+    if list(merged.size) != details["output_size"]:
+        raise ValueError("当前图片尺寸与拼接记录不一致")
+    if details.get("seam"):
+        # 已按轮廓处理过的接缝两侧不再是独立矩形，不能再次按直线拆分裁切。
+        raise ValueError("接缝处未检测到可安全去除的白边")
+    vertical = details["vertical"]
+    previous = details.get("trim", [0, 0])
+    with ExitStack() as stack:
+        pages = [stack.enter_context(merged.crop(box)) for box in details["boxes"]]
+        trim, bands = _plan(pages, vertical, previous)
+        validate_trim(details, trim)
+        if requested is not None and requested != trim:
+            raise ValueError("接缝白边与预览不一致，请重新预览")
+        joined, boxes = _assemble(pages, vertical, [a-b for a, b in zip(trim, previous)], bands)
+        updated = dict(details, boxes=boxes, output_size=list(joined.size), trim=trim)
+        if bands:
+            updated["seam"] = bands
+        return joined, updated
+
+
+def preview_trim(row, max_side=2200):
+    from .history import _question_file
+    from .viewer import read_page
+
+    if (not row["join_info"] or row["other_book"] or row["absorbed"]
+            or row["current_total"] not in (0, 90, 180, 270)):
+        raise ValueError("原书版本或拼接记录已变化，无法去白边")
+    details = json.loads(row["join_info"])
+    check_details(details, row["name"])
+    with ExitStack() as stack:
+        merged = stack.enter_context(read_page(_question_file(row), row["name"], max_side=MAX_PIXELS))
+        if row["current_total"]:
+            merged = stack.enter_context(merged.rotate(row["current_total"], expand=True))
+        joined, updated = _trimmed(merged, details)
+        stack.callback(joined.close)
+        size = joined.size
+        joined.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        _question_file(row)
+        if "seam" in updated:
+            joined.info["seam"] = updated["seam"]
+        return joined.copy(), size, updated["trim"]
+
+
+def _comic_info(z, index, count, w, h, size, *, remove=True):
+    """ComicInfo 页索引从 0 开始。仅改写已有的页数、索引和拼接页尺寸。"""
+    edits = {}
+    for name in z.namelist():
+        if name.casefold() != "comicinfo.xml":
+            continue
+        if z.getinfo(name).file_size > 4*1024**2:
+            raise ValueError("ComicInfo.xml 过大，保留原书")
+        raw = z.read(name)
+        if b"<!DOCTYPE" in raw.upper():
+            raise ValueError("暂不支持带文档类型声明的 ComicInfo.xml")
+        root = ET.fromstring(raw, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+        if root.tag.split("}")[-1] != "ComicInfo":
+            raise ValueError("ComicInfo.xml 格式有误")
+        total = root.find("./{*}PageCount")
+        if remove and total is not None:
+            total.text = str(count-1)
+        pages = root.find("./{*}Pages")
+        if pages is not None:
+            for page in pages.findall("./{*}Page"):
+                n = int(page.get("Image", "-1"))
+                if not 0 <= n < count:
+                    raise ValueError("ComicInfo.xml 页索引无效")
+                if remove and n == index + 1:
+                    pages.remove(page)
+                elif remove and n > index + 1:
+                    page.set("Image", str(n-1))
+                elif n == index:
+                    for attr, value in (("ImageWidth", w), ("ImageHeight", h), ("ImageSize", size),
+                                        ("DoublePage", "true" if w > h else "false")):
+                        if attr in page.attrib:
+                            page.set(attr, str(value))
+        if (remove and total is not None) or pages is not None:
+            edits[name] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return edits
+
+
+def render_join(source: Path, destination: Path, spec):
+    """始终保留阅读顺序靠前的名字。两页在新画布上的位置由用户决定。"""
+    validate(spec)
+    suffix = source.suffix.lower()
+    if suffix not in PACKAGES or destination.exists() and destination.samefile(source):
+        raise ValueError("拼接需要将整本漫画写入独立临时文件")
+    epub = suffix == ".epub"
+    with ZipFile(source) as z:
+        order = _order(z, epub)
+        if any(order.count(name) != 1 for name in spec["names"]):
+            raise ValueError("两页不在正文中或出现多次，请刷新后重试")
+        start, end = sorted(order.index(name) for name in spec["names"])
+        if end != start+1:
+            raise ValueError("只允许拼接阅读顺序中相邻的两页")
+        first, second = order[start], order[end]
+        result, w, h, sizes, boxes, bands = _compose(z, first, spec)
+        if epub:
+            from .spread_epub import epub_plan
+            edits, removed = epub_plan(z, first, second, w, h)
+            if set(removed).intersection(order) != {second}:
+                raise ValueError("EPUB 拼接清单与所选页面不符")
+        else:
+            edits = _comic_info(z, start, len(order), w, h, len(result))
+            removed = {second}
+    _write_package(source, destination, {}, {first: result}, metadata=edits, removed=removed)
+    with ZipFile(destination) as saved:
+        if _order(saved, epub) != order[:end] + order[end+1:]:
+            raise ValueError("拼接后阅读顺序异常，保留原书")
+    details = dict(spec, positions=[order.index(name)+1 for name in spec["names"]],
+                   sizes=sizes, boxes=boxes, output_size=[w, h], retained=first)
+    if bands:
+        details["seam"] = bands
+    check_details(details, first)
+    return first, second, details
+
+
+def render_trim(source, destination, details, current_total, trim):
+    """仅替换已拼接结果及对应排版尺寸，不再删除任何页。"""
+    validate_trim(details, trim)
+    name = details["retained"]
+    suffix = source.suffix.lower()
+    if (suffix not in PACKAGES or destination.exists() and destination.samefile(source)
+            or current_total not in (0, 90, 180, 270)):
+        raise ValueError("去白边需要有效方向并写入独立临时文件")
+    epub = suffix == ".epub"
+    with ZipFile(source) as z, ExitStack() as stack:
+        order = _order(z, epub)
+        if order.count(name) != 1:
+            raise ValueError("未找到唯一的已拼接页，保留原书")
+        data = z.read(name)
+        with Image.open(BytesIO(data)) as header:
+            fmt = header.format
+            if header.mode == "I;16":
+                raise ValueError("暂不支持 16 位图片去白边")
+        merged = stack.enter_context(prepare_image(data))
+        if current_total:
+            merged = stack.enter_context(merged.rotate(current_total, expand=True))
+        result, updated = _trimmed(merged, details, trim)
+        stack.callback(result.close)
+        check_details(updated, name)
+        if current_total:
+            result = stack.enter_context(result.rotate(-current_total, expand=True))
+        encoded = _encode(result, fmt)
+        if epub:
+            from .spread_epub import resize_plan
+            edits = resize_plan(z, name, *result.size)
+        else:
+            edits = _comic_info(z, order.index(name), len(order), *result.size, len(encoded), remove=False)
+    _write_package(source, destination, {}, {name: encoded}, metadata=edits)
+    with ZipFile(destination) as saved:
+        if _order(saved, epub) != order:
+            raise ValueError("去白边后阅读顺序异常，保留原书")
+    return updated
