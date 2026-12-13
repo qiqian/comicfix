@@ -124,7 +124,7 @@ def join_summary(row, *, detail=False):
         return "\n".join(parts)
     change = f"    ·    接缝已去{edge_color}边 {sum(trim)} 像素" if any(trim) else ""
     if gap:
-        change = f"    ·    接缝新增{gap_color}色间距 {gap} 像素"
+        change += f"    ·    接缝新增{gap_color}色间距 {gap} 像素"
     return "    |    ".join(parts) + f"    →    {w} × {h}" + change
 
 
@@ -507,17 +507,16 @@ class PageComparison:
         self.trim_status = ttk.Label(options, width=32, anchor="e", foreground=theme.ACCENT)
         self.trim_status.pack(side="left", fill="x", expand=True, padx=4)
         footer = ttk.Frame(frame, padding=(4, 2) if self.inline else (6, 3, 6, 7))
-        self.confirm_button = ttk.Button(footer, text="接受拼接", width=0, style="Primary.TButton",
-                                         padding=padding, command=self.confirm)
-        self.confirm_button.pack(side="right")
         self.discard_button = ttk.Button(footer, text="放弃", width=0, padding=padding, command=self.back)
         self.discard_button.pack(side="left")
+        self.confirm_button = ttk.Button(footer, text="接受拼接", width=0, style="Primary.TButton",
+                                         padding=padding, command=self.confirm)
+        self.confirm_button.pack(side="left", padx=(4, 0))
         self.rotate_spread_button = ttk.Button(footer, text="整图右转90°", width=0, padding=padding,
                                                command=self.rotate_spread)
         self.rotate_spread_button.pack(side="left", padx=(8, 0))
-        ttk.Label(footer, width=1, anchor="center", foreground=theme.AMBER,
-                  text="负值裁边，0 保留原样，正值加缝。接受后书中只保留拼接页。").pack(
-                      side="left", fill="x", expand=True, padx=4)
+        self.spacing_hint = ttk.Label(footer, width=1, anchor="center", foreground=theme.AMBER)
+        self.spacing_hint.pack(side="left", fill="x", expand=True, padx=4)
         # pack 先为操作区留位置，再让图像使用剩余高度。
         footer.pack(side="bottom", fill="x")
         actions.pack(side="bottom", fill="x")
@@ -664,6 +663,7 @@ class PageComparison:
         image, size = neighbors.spread_preview(images, sizes, self.vertical)
         self.show_result(image, size)
         self.spacing_text.set("")
+        self.spacing_hint.configure(text="接受后书中只保留拼接页。")
         self.trim_status.configure(text="正在比较接缝…", foreground=theme.SECONDARY)
         try:
             self.detection = self.detect(self.spec)
@@ -713,17 +713,27 @@ class PageComparison:
         except Exception as error:
             self.trim_failed(error)
             return
-        # 间距按原图像素计，0 为原缝。只保留原样、全裁及自动推荐的缩略图，不缓存每次微调。
+        # 白边先裁，间距 0 对应裁后贴合；无白边时从原图微调。裁量和间距均按原图像素计。
         axis = int(self.vertical)
-        full_size = list(size)
-        full_size[axis] += sum(trim)
-        self.spacing_min = -sum(trim)
-        self.straight_limit = spread.straight_limit(trim, image.info.get("seam"))
+        base_size = list(size)
+        if image.info.get("base_trim"):
+            base_trim = trim
+            self.spacing_min = 0
+            self.straight_limit = [0, 0]
+            self.spacing_views = {0: (image, size, base_trim)}
+            hint = "先去白边，0 直接贴合，正值加缝。"
+        else:
+            base_trim = [0, 0]
+            base_size[axis] += sum(trim)
+            self.spacing_min = -sum(trim)
+            self.straight_limit = spread.straight_limit(trim, image.info.get("seam"))
+            original = image.info.pop("untrimmed", self.spread) if any(trim) else image
+            self.spacing_views = {0: (original, tuple(base_size), base_trim)}
+            if any(trim):
+                self.spacing_views[self.spacing_min] = image, size, trim
+            hint = ("负值裁边，" if any(trim) else "") + "0 保留原样，正值加缝。"
+        self.spacing_hint.configure(text=hint + "接受后书中只保留拼接页。")
         self.straight_min = -sum(self.straight_limit)
-        original = image.info.pop("untrimmed", self.spread) if any(trim) else image
-        self.spacing_views = {0: (original, tuple(full_size), [0, 0])}
-        if any(trim):
-            self.spacing_views[self.spacing_min] = image, size, trim
         self.recommended = self.spacing_min if image.info.get("prefer_trim") else 0
         adjusted = image.info.pop("adjusted", None)
         suggested = image.info.pop("suggested_trim", None)
@@ -732,12 +742,12 @@ class PageComparison:
         self.gap_color = image.info.get("gap_color", "black")
         if gap and spaced is not None:
             self.recommended = gap
-            gap_size = full_size.copy()
+            gap_size = base_size.copy()
             gap_size[axis] += gap
-            self.spacing_views[gap] = spaced, tuple(gap_size), [0, 0]
+            self.spacing_views[gap] = spaced, tuple(gap_size), base_trim
         elif self.recommended and adjusted is not None and suggested:
             self.recommended = -sum(suggested)
-            adjusted_size = full_size.copy()
+            adjusted_size = base_size.copy()
             adjusted_size[axis] -= sum(suggested)
             self.spacing_views[self.recommended] = adjusted, tuple(adjusted_size), list(suggested)
         self.apply_spacing()
@@ -753,7 +763,7 @@ class PageComparison:
         if value != self.spacing_min and (value is None or not self.straight_min <= value <= spread.MAX_GAP):
             self.spacing_valid = False
             self.confirm_button.configure(state="disabled")
-            slope = f"，或斜裁 {self.spacing_min}" if self.spacing_min < self.straight_min else "，0 为原样"
+            slope = f"，或斜裁 {self.spacing_min}" if self.spacing_min < self.straight_min else "，0 直接贴合"
             self.trim_status.configure(text=f"请输入 {self.straight_min} 至 {spread.MAX_GAP}{slope}",
                                        foreground=theme.AMBER)
             self.update_controls()
@@ -779,10 +789,11 @@ class PageComparison:
     def spacing_view(self, value):
         if value in self.spacing_views:
             return self.spacing_views[value]
-        original, full_size, _ = self.spacing_views[0]
-        args = original, full_size, self.first_extent, self.vertical
+        base, base_size, base_trim = self.spacing_views[0]
+        args = base, base_size, self.first_extent - base_trim[0], self.vertical
         if value > 0:
-            return (*neighbors.space_preview(*args, value, self.gap_color), [0, 0])
+            options = {"bands": base.info["seam"]} if any(base_trim) and base.info.get("seam") else {}
+            return (*neighbors.space_preview(*args, value, self.gap_color, **options), base_trim)
         # 在可裁范围内按两边的实际宽度分摊，确保两边之和等于输入的像素数。
         first = round(value * self.straight_limit[0] / self.straight_min)
         trim = [first, -value - first]
@@ -802,15 +813,20 @@ class PageComparison:
         self.spec = {k: v for k, v in self.spec.items() if k not in ("trim", "gap", "gap_color")}
         if any(trim):
             self.spec["trim"] = trim
+        color = "白" if self.gap_color == "white" else "黑"
+        if self.spacing > 0:
+            self.spec.update(gap=self.spacing, gap_color=self.gap_color)
+        if any(trim) and self.spacing >= 0:
+            gap = f"加{color}缝 {self.spacing} 像素" if self.spacing else "直接贴合"
+            status = f"{mode} · 去白边 {sum(trim)} 像素，{gap}"
+        elif any(trim):
             label = "自动调距" if automatic else "手动去边"
             status = trim_result(trim, self.vertical, image.info.get("seam"), label=label)
         elif self.spacing:
-            self.spec.update(gap=self.spacing, gap_color=self.gap_color)
-            color = "白" if self.gap_color == "white" else "黑"
             status = f"{mode}增距 · 新增{color}边 {self.spacing} 像素"
         else:
             status = f"{mode}保留原边 · 不加缝，裁 0 像素"
-        self.trim_status.configure(text=status, foreground=theme.ACCENT if self.spacing else theme.SECONDARY)
+        self.trim_status.configure(text=status, foreground=theme.ACCENT if self.spacing or any(trim) else theme.SECONDARY)
         self.show_result(image, size)
 
     def dismiss(self, event=None):
@@ -1694,7 +1710,8 @@ class Review:
                     text = "该页已有后台操作，写回后将刷新预览。"
                 elif any(joined.get("trim", [])):
                     color = "黑" if joined.get("black_edge") else "白"
-                    text = f"接缝已去{color}边。左侧预览在裁切处补回{color}色，点击可放大。"
+                    gap = f"已移除新增的 {joined['gap']} 像素间距，" if joined.get("gap") else ""
+                    text = f"接缝已去{color}边。左侧预览{gap}在裁切处补回{color}色，点击可放大。"
                 elif joined.get("gap"):
                     text = f"左侧预览已移除接缝新增的 {joined['gap']} 像素间距，点击可放大。"
         if self.inbox:

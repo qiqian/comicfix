@@ -49,16 +49,62 @@ class SpreadGapTests(TestCase):
         spec = dict(names=["1.png", "2.png"], angles=[0, 0], vertical=False, stamp="stamp")
         spread.validate(spec)
         spread.validate(dict(spec, gap=1, gap_color="white", trim=[0, 0]))
+        spread.validate(dict(spec, gap=4, gap_color="black", trim=[0, 1]))
         spread.validate(dict(spec, gap=96, gap_color="black"))
         for fields in [dict(gap=1), dict(gap_color="white"), dict(gap=5, gap_color="gray"),
-                       dict(gap=4, gap_color="black", trim=[0, 1]),
+                       dict(gap=4, gap_color="black", trim=[0, -1]),
                        *(dict(gap=g, gap_color="white") for g in (True, -1, 0, 1.5, "2", 97))]:
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 spread.validate(dict(spec, **fields))
         with self.assertRaises(ValueError):
-            spread.layout([(20, 30)] * 2, [0, 0], False, [1, 0], gap=1)
-        with self.assertRaises(ValueError):
-            spread._assemble([Image.new("RGB", (20, 30))] * 2, True, [0, 0], [[0, 5, 1]], gap=1)
+            spread.layout([(20, 30)] * 2, [0, 0], False, [9, 0], gap=1)
+        for gap in (0, 1):
+            with self.subTest(gap=gap), self.assertRaises(ValueError):
+                spread._assemble([Image.new("RGB", (20, 30))] * 2, True, [0, 0], [[0, 5, 1]], gap=gap)
+
+    def test_trim_then_space_straight_and_sloping_edges(self):
+        from test_seam import complementary, encode, pair
+        path, dest = self.root / "book.cbz", self.root / "out.cbz"
+        names = ["1.png", "2.png"]
+        for sloping in (False, True):
+            pages = complementary() if sloping else pair()
+            trim = [10, 16] if sloping else [6, 5]
+            # 给两侧贴缝的最后一列和第一列加标记，检查窄缝也没有盖掉画面。
+            edges = [(100, 290), (300, 288), (500, 286)] if sloping else [(75, 116)]
+            for y, split in edges:
+                pages[0].putpixel((split - 1, y if sloping else y - 8), (200, 0, 0))
+                pages[1].putpixel((split - pages[0].width + sum(trim), y), (0, 120, 0))
+            with ZipFile(path, "w") as book:
+                for name, page in zip(names, pages):
+                    book.writestr(name, encode(page))
+            for vertical in (False, True):
+                base = dict(names=names, angles=[90, 90] if vertical else [0, 0],
+                            vertical=vertical, stamp=stamp(path))
+                for gap, color in ((1, "white"), (9, "black")):
+                    with self.subTest(sloping=sloping, vertical=vertical, gap=gap):
+                        spec = dict(base, trim=trim, gap=gap, gap_color=color)
+                        _, _, details = spread.render_join(path, dest, spec)
+                        spread.check_details(details, names[0])
+                        self.assertEqual({k: details[k] for k in spec}, spec)
+                        self.assertEqual(bool(details.get("seam")), sloping)
+                        width, height = (584 + gap, 600) if sloping else (215 + gap, 151)
+                        size = (height, width) if vertical else (width, height)
+                        with ZipFile(path) as book, neighbors._queued_image(book, names[0], spec) as queued, \
+                                read_page(dest, names[0]) as saved:
+                            self.assertEqual((queued.size, saved.size), (size, size))
+                            self.assertEqual(queued.tobytes(), saved.tobytes())
+                            fill = (255, 255, 255) if color == "white" else (0, 0, 0)
+                            for y, split in edges:
+                                pixels = [saved.getpixel((height-1-y, x) if vertical else (x, y))
+                                          for x in range(split-1, split+gap+1)]
+                                self.assertEqual(pixels, [(200, 0, 0)] + [fill] * gap + [(0, 120, 0)])
+                            for i, original in enumerate(pages):
+                                with spread.restore_part(saved, details, i) as restored:
+                                    self.assertEqual(restored.size, original.size)
+                                    self.assertEqual(restored.tobytes(), original.tobytes())
+                unsafe = [10, 13] if sloping else [6, 6]
+                with self.subTest(sloping=sloping, vertical=vertical), self.assertRaisesRegex(ValueError, "裁量"):
+                    spread.render_join(path, dest, dict(base, trim=unsafe, gap=9, gap_color="black"))
 
     def test_queue_restart_both_axes_history_rotation_and_trim_guard(self):
         workspace = Workspace(self.root / "state")

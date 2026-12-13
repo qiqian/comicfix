@@ -14,6 +14,7 @@ _SIDE = 256
 class Page:
     shape: tuple
     image: np.ndarray
+    full_spread: bool = False
 
 
 def features(image):
@@ -26,7 +27,10 @@ def features(image):
     # 比较 16×16 分块的平均亮度，避免把这些纹理学成一对相似的出血页。
     if int(a.max()) - int(a.min()) < 20 or a.reshape(16, 16, 16, 16).mean((1, 3)).std() < 4:
         return None
-    return Page(image.size, a)
+    # regular_size 同时认可普通竖页和同高、约两倍宽的完整跨页。
+    # 必须先在原向判断；试转后两张大横页看起来也能组成比例正常的单页。
+    full_spread = image.width > image.height and image.info.get("_comic_regular", False)
+    return Page(image.size, a, full_spread)
 
 
 @dataclass(frozen=True)
@@ -130,6 +134,8 @@ _BIAS = -2.872098
 
 
 def _hypotheses(first, second, angles, rtl):
+    if first.full_spread and second.full_spread:
+        return
     # 优先采用本地模型给的角度。另测原向，以免错误建议掩盖原本连续的跨页。
     options = [angles] if angles == (0, 0) else [angles, (0, 0)]
     a, b = (p.shape[0] / p.shape[1] for p in (first, second))
@@ -137,11 +143,19 @@ def _hypotheses(first, second, angles, rtl):
         # 横竖各一张时连试两种单页转法，不能靠一张图的方向覆盖另一张。
         options.extend(((90, 0), (270, 0), (0, 90), (0, 270)))
     for pair in dict.fromkeys(options):
+        (aw, ah), (bw, bh) = (p.shape[::-1] if angle % 180 else p.shape
+                              for p, angle in zip((first, second), pair))
         for vertical in (False, True):
-            length1, length2 = (
-                page.shape[int((angle % 180 == 0) != vertical)]
-                for page, angle in zip((first, second), pair)
-            )
+            # 原图旋转后按实际画布计算。整幅再转正只会交换宽高，
+            # 长短边之比保持不变，不能用横竖互换绕过比例限制。
+            if vertical:
+                width, height = max(aw, bw), ah + bh
+                length1, length2 = aw, bw
+            else:
+                width, height = aw + bw, max(ah, bh)
+                length1, length2 = ah, bh
+            if max(width, height) > 2 * min(width, height):
+                continue
             ratio = min(length1, length2) / max(length1, length2)
             if ratio < .65:
                 continue

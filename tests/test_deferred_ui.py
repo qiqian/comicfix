@@ -31,6 +31,11 @@ class PreviewLockTest(TestCase):
             gap = dict(join_info=json.dumps(dict(base, gap=28, gap_color=color, output_size=[68, 30])))
             self.assertIn(f"新增{label}色间距 28 像素", desktop.join_summary(gap))
             self.assertIn("拆分预览时已移除", desktop.join_summary(gap, detail=True))
+        both = dict(join_info=json.dumps(dict(base, trim=[3, 4], gap=5, gap_color="black", output_size=[38, 30])))
+        self.assertIn("接缝已去白边 7 像素", desktop.join_summary(both))
+        self.assertIn("新增黑色间距 5 像素", desktop.join_summary(both))
+        self.assertIn("补回白色", desktop.join_summary(both, detail=True))
+        self.assertIn("拆分预览时已移除", desktop.join_summary(both, detail=True))
 
     def test_wait_for_busy_book_can_be_cancelled_on_page_change(self):
         with TemporaryDirectory() as base, ThreadPoolExecutor(max_workers=1) as pool:
@@ -332,6 +337,76 @@ class DeferredUI(TestCase):
             self.assertEqual(detect.call_count, 2)
             self.assertEqual(submit.call_args.args[1]["gap"], 12)
             self.assertEqual(submit.call_args.args[1]["gap_color"], "white")
+
+    def test_white_trim_precedes_auto_and_manual_gap(self):
+        window = self.pages
+        base = Image.new("RGB", (33, 30), "red")
+        spaced = Image.new("RGB", (38, 30), "green")
+        base.info.update(base_trim=True, gap=5, gap_color="black", spaced=spaced)
+        with patch.object(spread, "preview_join", return_value=(base, base.size, [3, 4])) as detect, \
+                patch.object(window, "submit") as submit:
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertIs(window.spread, spaced)
+            self.assertIn("38 × 30", window.preview_title["text"])
+            self.assertIn("去白边 7 像素，加黑缝 5 像素", window.trim_status["text"])
+            self.assertIn("0 直接贴合", window.spacing_hint["text"])
+            self.assertEqual(window.spacing_entry.get(), "5")
+            self.assertEqual(window.spec["trim"], [3, 4])
+            self.assertEqual(window.spec["gap"], 5)
+            self.set_spacing(0)
+            self.assertIs(window.spread, base)
+            self.assertEqual(window.spec["trim"], [3, 4])
+            self.assertNotIn("gap", window.spec)
+            self.assertNotIn("gap_color", window.spec)
+            self.assertIn("直接贴合", window.trim_status["text"])
+            self.assertTrue(window.spacing_minus.instate(["disabled"]))
+            self.set_spacing(-1)
+            self.wait(lambda: not window.redraw)
+            self.assertTrue(window.confirm_button.instate(["disabled"]))
+            window.confirm()
+            submit.assert_not_called()
+            window.trim_auto.invoke()
+            self.wait_for_preview()
+            self.assertIs(window.spread, spaced)
+            self.assertEqual(window.spacing_entry.get(), "5")
+            window.spacing_plus.invoke()
+            self.assertEqual(window.spread.size, (39, 30))
+            self.assertEqual(window.spread.getpixel((16, 4)), (255, 0, 0))
+            self.assertEqual(window.spread.getpixel((17, 4)), (0, 0, 0))
+            self.assertEqual(window.spread.getpixel((22, 4)), (0, 0, 0))
+            self.assertEqual(window.spread.getpixel((23, 4)), (255, 0, 0))
+            self.wait_for_preview()
+            window.confirm_button.invoke()
+            spec = submit.call_args.args[1]
+            self.assertEqual((spec["trim"], spec["gap"], spec["gap_color"]), ([3, 4], 6, "black"))
+            detect.assert_called_once()
+
+    def test_sloped_white_trim_kept_at_zero_and_forwarded_to_manual_gap(self):
+        window = self.pages
+        base = Image.new("RGB", (10, 26), "red")
+        bands = [[0, 10, 0], [10, 20, 2]]
+        base.info.update(base_trim=True, seam=bands)
+        spaced = Image.new("RGB", (10, 28), "green")
+        with patch.object(spread, "preview_join", return_value=(base, (20, 52), [3, 5])), \
+                patch.object(desktop.neighbors, "space_preview", return_value=(spaced, (20, 56))) as make_gap, \
+                patch.object(window, "submit") as submit:
+            window.join_buttons[2, True].invoke()
+            self.wait_for_preview()
+            self.assertEqual(window.spacing_entry.get(), "0")
+            self.assertEqual(window.spec["trim"], [3, 5])
+            self.assertTrue(window.spacing_minus.instate(["disabled"]))
+            self.set_spacing(4)
+            make_gap.assert_called_once_with(base, (20, 52), 27, True, 4, "black", bands=bands)
+            self.assertIs(window.spread, spaced)
+            self.assertIn("20 × 56", window.preview_title["text"])
+            window.trim_auto.invoke()
+            self.wait_for_preview()
+            self.assertIs(window.spread, base)
+            window.confirm_button.invoke()
+            spec = submit.call_args.args[1]
+            self.assertEqual(spec["trim"], [3, 5])
+            self.assertFalse({"gap", "gap_color", "seam"} & spec.keys())
 
     def test_partial_cut_skips_unsafe_sloped_widths(self):
         window = self.pages

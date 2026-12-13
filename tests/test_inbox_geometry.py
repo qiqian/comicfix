@@ -112,7 +112,10 @@ class InboxGeometryTests(TestCase):
                 pages.axis_buttons[vertical].invoke()
                 self.check_controls(*pages.axis_buttons.values(), pages.swap_button, pages.trim_auto,
                                     pages.spacing_minus, pages.spacing_entry, pages.spacing_plus,
-                                    pages.confirm_button, pages.discard_button)
+                                    pages.discard_button, pages.confirm_button, pages.rotate_spread_button)
+                discard, confirm = pages.discard_button, pages.confirm_button
+                self.assertEqual(confirm.winfo_x(), discard.winfo_x() + discard.winfo_width() + 4)
+                self.assertGreater(pages.rotate_spread_button.winfo_x(), confirm.winfo_x() + confirm.winfo_width())
                 self.assertGreater(pages.join_canvas.winfo_height(), 1)
                 self.assertEqual(pages.spec["vertical"], vertical)
             pages.discard_button.invoke()

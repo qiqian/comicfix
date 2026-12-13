@@ -1,7 +1,15 @@
-import unittest
+from contextlib import closing
+from io import BytesIO
+from pathlib import Path
 from random import Random
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
 
-from comicfix import pairmodel
+from comicfix import pages, pairmodel, pairscan
+from comicfix.ledger import Ledger
+from comicfix.vision import Decision
 from PIL import Image, ImageDraw
 
 
@@ -41,6 +49,46 @@ class PairModelTests(unittest.TestCase):
             result = compare(first, second, rtl=not reverse)
             self.assertTrue(result["vertical"])
             self.assertEqual(result["reverse"], reverse)
+
+    def test_shape_filter_uses_rotated_canvas_before_scoring(self):
+        a, b = (pairmodel.features(p.resize(size)) for p, size in
+                zip(spread(), ((736, 1200), (728, 1200))))
+        # 原向纵拼为 736 × 2400。一起侧转后横拼同样不合理，纵拼则可行。
+        for hint in ((0, 0), (90, 90), (270, 270), (180, 180)):
+            options = {(angles, vertical) for angles, vertical, _, _ in
+                       pairmodel._hypotheses(a, b, hint, None)}
+            supported = hint[0] in (90, 270)
+            self.assertIn((hint, supported), options)
+            self.assertNotIn((hint, not supported), options)
+            self.assertNotIn(((0, 0), True), options)
+        # 即使两竖页的上下边确有连续线条，也不能生成过高的合图。
+        x, y = (p.transpose(Image.Transpose.TRANSPOSE).resize((368, 600)) for p in spread())
+        self.assertIsNone(compare(x, y))
+
+    def test_full_spreads_and_real_halves_in_fresh_scan_and_backfill(self):
+        with TemporaryDirectory() as tmp, closing(Ledger(Path(tmp) / "test.db")) as db:
+            path = Path(tmp) / "book.cbz"
+            # 两组相同的横向线稿，长宽比一致。只有前一组与整书竖页同高、宽约两倍。
+            with ZipFile(path, "w") as z:
+                for i in range(16):
+                    with BytesIO() as out:
+                        if i < 12:
+                            page = Image.new("L", (390, 600), 255)
+                        else:
+                            size = (780, 600) if i < 14 else (390, 300)
+                            page = spread()[i % 2].transpose(Image.Transpose.TRANSPOSE).resize(size)
+                        page.save(out, "PNG")
+                        z.writestr(f"{i}.png", out.getvalue())
+            for fresh in (True, False):
+                cache, report = {}, None
+                if fresh:
+                    report = pages.analyze(path, lambda im: Decision(0, 0, .99),
+                                           capture=lambda n, im: pairscan.capture(cache, n, im))
+                with self.subTest(fresh=fresh), patch.object(pairscan, "typical_size", wraps=pages.typical_size) as ref:
+                    result = pairscan.scan(db, path, path, "test", report, cache, lambda msg: None, lambda: None)
+                    self.assertEqual(ref.call_count, 0 if fresh else 1)
+                    self.assertEqual([(p["first"], p["second"], p["vertical"]) for p in result.matches],
+                                     [("14.png", "15.png", True)])
 
     def test_rotation_hint_in_page_order(self):
         a, b = spread()

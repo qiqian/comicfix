@@ -128,7 +128,10 @@ class PopupControlTests(TestCase):
             button.invoke()
             self.check_visible(*popup.axis_buttons.values(), popup.swap_button, popup.trim_auto,
                                popup.spacing_minus, popup.spacing_entry, popup.spacing_plus,
-                               popup.confirm_button, popup.discard_button)
+                               popup.discard_button, popup.confirm_button, popup.rotate_spread_button)
+            discard, confirm = popup.discard_button, popup.confirm_button
+            self.assertEqual(confirm.winfo_x(), discard.winfo_x() + discard.winfo_width() + 4)
+            self.assertGreater(popup.rotate_spread_button.winfo_x(), confirm.winfo_x() + confirm.winfo_width())
             self.assertGreater(popup.join_canvas.winfo_height(), 1)
         self.assertTrue(popup.spec["vertical"])
         self.root.after(180, self.root.quit)

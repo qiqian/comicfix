@@ -7,7 +7,7 @@ from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 from . import inbox_order, pairmodel
-from .pages import PACKAGES
+from .pages import PACKAGES, regular_size, typical_size
 from .vision import advice
 
 
@@ -383,11 +383,18 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
         # 定向抽样和遍历共享小图。超长书使用额外的小型滑动窗口，不在文件系统落图。
         from functools import lru_cache
 
+        @lru_cache(maxsize=1)
+        def reference_size():
+            # 初扫缓存已有尺寸标记。只补查拼接或恢复中断的书时按需抽样一次图片头。
+            return typical_size(z, z.infolist())
+
         @lru_cache(maxsize=72)
         def feature(name):
             if name in cache:
                 return cache[name]
             with prepare_image(z.read(name)) as page:
+                if page.width > page.height:
+                    page.info["_comic_regular"] = regular_size(page.size, reference_size())
                 return pairmodel.features(page)
 
         unscored = set()

@@ -37,7 +37,7 @@ def spacing(pages, vertical=False, limit=spread.MAX_GAP):
 
 class SpacingTests(TestCase):
     def test_contract_keep_and_expand_on_both_axes(self):
-        for distance in (0, 1, 8, 15, 16, 17, 26, 44):
+        for distance in (0, 1, 2, 3, 8, 14, 15, 16, 17, 18, 19, 26, 44, 65):
             for black in (True, False):
                 pages = pair(distance, black)
                 for angle in (0, 90, 180, 270):
@@ -45,7 +45,10 @@ class SpacingTests(TestCase):
                         images = [p.rotate(-angle, expand=True) for p in pages]
                         if angle >= 180:
                             images.reverse()
-                        self.assertEqual(spacing(images, bool(angle % 180)), distance-16)
+                        # 白纸边先全裁，黑边才相对原图增减。只抹掉自动新增的 1、2 像素。
+                        extra = distance-16 if black else distance
+                        expected = (0 if extra in (1, 2) else min(extra, 45)) - (0 if black else 16)
+                        self.assertEqual(spacing(images, bool(angle % 180)), expected)
 
     def test_can_expand_even_if_no_rim_detected(self):
         pages = pair(28, rims=(0, 0))
@@ -68,12 +71,42 @@ class SpacingTests(TestCase):
         self.assertEqual(spacing([Image.fromarray(rng.integers(0, 256, (512, 216, 3), np.uint8))
                                   for _ in range(2)]), 0)
 
+    def test_aligned_tips_take_priority_over_disconnected_strokes(self):
+        pages = pair(30, rims=(0, 0))
+        for i, tip in enumerate(pair(0, rims=(0, 0))):
+            x = 0 if i else tip.width - 12
+            pages[i].paste(tip.crop((x, 0, x+12, tip.height)), (x, 0))
+        self.assertEqual(spacing(pages), 0)
+
+    def test_white_margins_are_removed_before_spacing(self):
+        with TemporaryDirectory() as folder:
+            src, dst = (Path(folder) / name for name in ("before.cbz", "after.cbz"))
+            for distance, expected in ((1, 0), (2, 0), (3, 3), (16, 16), (65, 45)):
+                with ZipFile(src, "w") as archive:
+                    for name, page in zip(("1.png", "2.png"), pair(distance)):
+                        data = BytesIO()
+                        page.save(data, "PNG")
+                        archive.writestr(name, data.getvalue())
+                spec = dict(names=["1.png", "2.png"], vertical=False, angles=[0, 0], stamp=stamp(src))
+                image, size, trim = spread.preview_join(src, spec)
+                self.assertTrue(image.info["base_trim"])
+                self.assertEqual(trim, [6, 10])
+                self.assertEqual(size, (416, 512))
+                self.assertEqual(image.info.get("gap", 0), expected)
+                spec["trim"] = trim
+                if expected:
+                    spec.update(gap=expected, gap_color=image.info["gap_color"])
+                kept, _, details = spread.render_join(src, dst, spec)
+                self.assertEqual(details["output_size"], [416 + expected, 512])
+                with ZipFile(dst) as archive, Image.open(BytesIO(archive.read(kept))) as written:
+                    self.assertEqual(written.tobytes(), image.info.get("spaced", image).tobytes())
+
     def test_only_preview_optimizes_and_manual_value_wins_on_write(self):
         with TemporaryDirectory() as folder:
             src, dst = (Path(folder) / name for name in ("before.cbz", "after.cbz"))
-            for distance, expected in ((8, -8), (16, 0), (44, 28)):
+            for distance, expected in ((8, -8), (16, 0), (17, 0), (18, 0), (44, 28)):
                 with ZipFile(src, "w") as archive:
-                    for name, page in zip(("1.png", "2.png"), pair(distance)):
+                    for name, page in zip(("1.png", "2.png"), pair(distance, black=True)):
                         data = BytesIO()
                         page.save(data, "PNG")
                         archive.writestr(name, data.getvalue())
@@ -92,6 +125,7 @@ class SpacingTests(TestCase):
                     else:
                         self.assertFalse(image.info["prefer_trim"])
                         self.assertNotIn("gap", image.info)
-                    _, _, details = spread.render_join(src, dst, dict(spec, gap=1, gap_color="black"))
-                    self.assertEqual(details["output_size"], [433, 512])
+                    manual = {18: 2, 44: 96}.get(distance, 1)
+                    _, _, details = spread.render_join(src, dst, dict(spec, gap=manual, gap_color="black"))
+                    self.assertEqual(details["output_size"], [432 + manual, 512])
                     choose.assert_called_once()

@@ -9,6 +9,22 @@ from comicfix import neighbors, spread
 
 
 class NeighborSpacingTests(TestCase):
+    def test_sloping_gap_follows_the_actual_cut_on_both_axes(self):
+        from test_seam import complementary
+        for vertical in (False, True):
+            pages = complementary()
+            if vertical:
+                pages = [p.transpose(Image.Transpose.TRANSPOSE) for p in pages]
+            trim, bands, _ = spread._join_edges(pages, vertical)
+            self.assertTrue(bands)
+            base, boxes = spread._assemble(pages, vertical, trim, bands)
+            for gap in (1, 9):
+                spaced, size = neighbors.space_preview(base, base.size, boxes[1][int(vertical)],
+                                                       vertical, gap, "black", bands=bands)
+                expected, _ = spread._assemble(pages, vertical, trim, bands, gap=gap)
+                self.assertEqual(size, expected.size)
+                self.assertEqual(spaced.tobytes(), expected.tobytes())
+
     def test_unequal_rotated_pages_match_assembly_on_both_axes(self):
         a = Image.new("RGB", (12, 19), "red").rotate(-90, expand=True)
         b = Image.new("RGB", (17, 15), "blue")

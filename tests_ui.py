@@ -747,10 +747,10 @@ def check(root, app_class):
                 app.close()
                 wait(lambda: app.closed)
 
-        # 红蓝纯色块没有跨缝延续证据，默认保留。手动选择即时预览，提交参数跟随最后选择。
-        for remove in (True, False):
-            trim_state = base / f"接缝白边{remove}"
-            book = review / f"白边{remove}.cbz"
+        # 红蓝块之间的白边先裁掉。缺少跨缝线索时直接贴合，也可在裁后加缝。
+        for case, gap in (("直接贴合", 0), ("手动加缝", 7), ("旧版未裁", None)):
+            trim_state = base / f"接缝白边{case}"
+            book = review / f"白边{case}.cbz"
             trim_report = Report(pages=2)
             with ZipFile(book, "w") as z:
                 for i, (color, bounds) in enumerate((("red", (0, 0, 6, 90)), ("blue", (96, 0, 100, 90)))):
@@ -793,16 +793,23 @@ def check(root, app_class):
                         assert window.spacing_plus.instate(["!disabled"])
                     window.swap_button.invoke()
                     wait(lambda: window.confirm_button.instate(["!disabled"]))
-                    assert window.spacing_entry.get() == "0" and window.spacing_minus.instate(["!disabled"])
-                    assert "自动保留" in window.trim_status["text"] and "裁 0 像素" in window.trim_status["text"]
-                    assert "trim" not in window.spec and window.spread.size == (200, 90)
-                    window.spacing_entry.delete(0, "end")
-                    window.spacing_entry.insert(0, "-10")
-                    assert window.confirm_button.instate(["disabled"]) and not window.detection
-                    wait(lambda: window.confirm_button.instate(["!disabled"]))
+                    assert window.spacing_entry.get() == "0" and window.spacing_minus.instate(["disabled"])
+                    assert "去白边 10 像素，直接贴合" in window.trim_status["text"]
                     assert window.spec["trim"] == [4, 6] and window.spread.size == (190, 90)
-                    assert "手动去边" in window.trim_status["text"]
-                    assert "左页 4 像素" in window.trim_status["text"] and "右页 6 像素" in window.trim_status["text"]
+                    assert "gap" not in window.spec and "gap_color" not in window.spec
+                    assert window.spread.getpixel((95, 8)) == (0, 0, 255)
+                    assert window.spread.getpixel((96, 8)) == (255, 0, 0)
+                    if gap:
+                        window.spacing_entry.delete(0, "end")
+                        window.spacing_entry.insert(0, str(gap))
+                        assert window.confirm_button.instate(["disabled"]) and not window.detection
+                        wait(lambda: window.confirm_button.instate(["!disabled"]))
+                        assert window.spec["trim"] == [4, 6] and window.spec["gap"] == gap
+                        assert window.spread.size == (190 + gap, 90)
+                        assert window.spread.getpixel((95, 8)) == (0, 0, 255)
+                        assert window.spread.getpixel((96 + gap, 8)) == (255, 0, 0)
+                        fill = Image.new("RGB", (gap, 90), window.spec["gap_color"])
+                        assert window.spread.crop((96, 0, 96 + gap, 90)).tobytes() == fill.tobytes()
                     expected = window.spread.tobytes()
                     rotated = window.spread
                     for step in range(1, 5):
@@ -811,20 +818,23 @@ def check(root, app_class):
                         assert window.confirm_button.instate(["disabled"])
                         wait(lambda: window.confirm_button.instate(["!disabled"]))
                         assert window.spec["trim"] == ([6, 4] if step in (2, 3) else [4, 6])
+                        assert window.spec.get("gap", 0) == (gap or 0)
                         assert window.spread.size == rotated.size and window.spread.tobytes() == rotated.tobytes()
-                    if not remove:
-                        window.spacing_entry.delete(0, "end")
-                        window.spacing_entry.insert(0, "0")
-                        wait(lambda: window.confirm_button.instate(["!disabled"]))
+                    if gap is None:
+                        # 只模拟旧版预览未检出白边，真实写回、拆页和历史去白边流程照常执行。
+                        window.discard_button.invoke()
+                        legacy = neighbors.spread_preview([window.images[2], window.images[1]], [(100, 90)] * 2, False)
+                        with patch.object(spread, "preview_join", return_value=(*legacy, [0, 0])):
+                            window.join_buttons[2, False].invoke()
+                            wait(lambda: window.confirm_button.instate(["!disabled"]))
                         assert "trim" not in window.spec and window.spread.size == (200, 90)
-                        assert "手动保留" in window.trim_status["text"]
                     window.confirm_button.invoke()
                     wait(lambda: not panel.busy and panel.total == 0 and "后台写回完成" in app.job_text.get())
                     panel.mode.set("已拼接")
                     panel.search.set("0.png")
                     panel.load()
                     wait(lambda: not panel.busy and panel.images and panel.total == 1)
-                    if not remove:
+                    if gap is None:
                         previous_file = book.read_bytes()
                         assert panel.images[1].size == (200, 90)
                         for accept in (False, True):
@@ -847,10 +857,14 @@ def check(root, app_class):
                             wait(lambda: not panel.busy and panel.images and panel.images[1].size == (190, 90))
                     assert panel.mode.get() == "已拼接" and panel.search.get() == "0.png" and panel.total == 1
                     assert panel.images[1].tobytes() == expected
-                    assert json.loads(panel.current["join_info"])["trim"] == [4, 6]
+                    details = json.loads(panel.current["join_info"])
+                    assert details["trim"] == [4, 6] and details.get("gap", 0) == (gap or 0)
                     assert "接缝已去白边 10 像素" in panel.details.get()
+                    if gap:
+                        assert f"色间距 {gap} 像素" in panel.details.get()
                     assert [im.size for im in panel.images[0]] == [(100, 90), (100, 90)]
                     assert panel.images[0][0].getpixel((99, 0)) == (255, 255, 255)
+                    assert panel.images[0][1].getpixel((0, 0)) == (255, 255, 255)
                     with ZipFile(book) as z:
                         assert z.namelist() == ["0.png"]
                         assert Image.open(BytesIO(z.read("0.png"))).tobytes() == expected

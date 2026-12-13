@@ -26,20 +26,20 @@ from .viewer import _natural, _picture_names, _spine
 MAX_GAP = 96
 
 
-def _check_gap(gap, trim):
-    if type(gap) is not int or not 0 <= gap <= MAX_GAP or (gap and any(trim)):
-        raise ValueError("拼接间距无效，不能同时加间距和裁切接缝")
+def _check_gap(gap):
+    if type(gap) is not int or not 0 <= gap <= MAX_GAP:
+        raise ValueError("拼接间距无效")
 
 
 def validate(spec):
     if (not isinstance(spec, dict) or
             spec.keys() - {"trim", "gap", "gap_color"} != {"names", "angles", "vertical", "stamp"}):
         raise ValueError("拼接参数不完整")
-    trim = _trim_pair(spec.get("trim", [0, 0]))
+    _trim_pair(spec.get("trim", [0, 0]))
     if "gap" in spec or "gap_color" in spec:
         if not spec.get("gap") or spec.get("gap_color") not in ("black", "white"):
             raise ValueError("拼接间距或填色无效")
-        _check_gap(spec["gap"], trim)
+        _check_gap(spec["gap"])
     names, angles = spec["names"], spec["angles"]
     if (type(names) is not list or len(names) != 2 or names[0] == names[1]
             or any(type(n) is not str or not n or "\0" in n for n in names)
@@ -106,6 +106,49 @@ def _scan_rims(light, rgb):
     return rims
 
 
+def _jpeg_paper_end(light, tint, cut):
+    """JPEG 振铃可能让第一笔提前。只在一个压缩块内找白纸到画面的明显跳变。"""
+    if light.shape[1] < 256:
+        return cut
+    # 很短的明暗渐变会在第三、四列就达到墨色阈值，不能把起始几列当成纸。
+    drop = -np.diff(light[:4].mean(axis=1))
+    if len(drop) == 3 and np.all((drop >= 3) & (drop <= 12)):
+        return 0
+    dark = (light[cut:cut+10] < 208).mean(axis=1) >= .25
+    steps = np.flatnonzero(dark[:-1] & dark[1:])
+    if not steps.size or not steps[0]:
+        return cut
+    edge = cut + int(steps[0])
+    if edge < 2 or light[edge].std() < 18:
+        return cut
+    start = max(0, edge-8)
+    paper = light[start:edge]
+    color = tint[start:edge]
+    if (paper[:-1].mean(axis=1).min() < 247 or paper[:-1].min() < 210
+            or np.median(color, axis=1).max() > 6 or np.median(paper[-1]) < 242):
+        return cut
+    # 贴画面的最后一列可以是白纸与相邻列的混色，不能是一条独立的浅灰线。
+    x, y = 255. - light[edge], 255. - paper[-1]
+    marks = paper < 235
+    if y.mean() > 8 or y.max() > 45:
+        dx, dy = x-x.mean(), y-y.mean()
+        cov = (dx*dy).mean()
+        if cov < .65 * x.std() * y.std() or not .04 <= cov / (dx*dx).mean() <= .30:
+            return cut
+        marks[-1] = y - .4*x > 20
+    # 仅放过短小噪点。与下一列颜色或亮度不符的连贯笔迹仍保留。
+    marks |= color > tint[edge].astype(int) + 16
+    if (y - .4*x).max() > 36 or marks.mean(axis=1).max() >= .04:
+        return cut
+    if marks.any():
+        from scipy import ndimage
+        labels, count = ndimage.label(marks, structure=np.ones((3, 3)))
+        for a, b in ndimage.find_objects(labels, max_label=count):
+            if max(a.stop-a.start, b.stop-b.start) >= 4:
+                return cut
+    return edge
+
+
 def _paper_width(light, rgb, jpeg, rims):
     """纸面亮度、色差分开估计，避免把浅色彩印当成低对比度的灰纸。"""
     paper = np.median(light[0])
@@ -121,6 +164,8 @@ def _paper_width(light, rgb, jpeg, rims):
     for edge, length in rims.items():
         ink[:length, edge] = False
     cut = _ink_start(ink)
+    if jpeg and paper >= 248:
+        cut = _jpeg_paper_end(light, tint, cut)
     if not cut:
         return 0
     clean = cut
@@ -236,7 +281,7 @@ def _join_edges(pages, vertical):
 
 def layout(sizes, angles, vertical, trim=(0, 0), *, gap=0):
     """返回画布尺寸和两张图的半开裁切框。以旋转后的原始像素计，框内不含间距。"""
-    _check_gap(gap, trim)
+    _check_gap(gap)
     (aw, ah), (bw, bh) = [size[::-1] if angle in (90, 270) else size
                            for size, angle in zip(sizes, angles)]
     if (trim[0] > _limit(ah if vertical else aw) or trim[1] > _limit(bh if vertical else bw)):
@@ -324,12 +369,11 @@ def restore_part(merged, details, index):
         split = details["boxes"][1][int(vertical)]
         for band in details.get("seam", ()):
             # 基准缝左侧的这段属于右页。还原左页时补白，右页时取回原来的有效像素。
-            source = _seam_box(vertical, split, *band)
             if index:
-                with merged.crop(source) as strip:
+                with merged.crop(_seam_box(vertical, split, *band)) as strip:
                     page.paste(strip, _seam_box(vertical, amount, *band))
             else:
-                page.paste("white", source)
+                page.paste("white", _seam_box(vertical, split-details.get("gap", 0), *band))
         return page.rotate(details["angles"][index], expand=True)
 
 
@@ -350,7 +394,7 @@ def _read_pair(z, spec, stack):
 
 
 def _assemble(images, vertical, trim, bands=(), *, gap=0, gap_color="black"):
-    if gap_color not in ("black", "white") or (gap and bands):
+    if gap_color not in ("black", "white") or (bands and not all(trim)):
         raise ValueError("拼接间距或填色无效")
     size, boxes = layout([im.size for im in images], (0, 0), vertical, trim, gap=gap)
     if size[0]*size[1] > MAX_PIXELS:
@@ -372,6 +416,10 @@ def _assemble(images, vertical, trim, bands=(), *, gap=0, gap_color="black"):
         # 间距只填在两张图之间，较短页居中留下的上下（左右）补白不染色。
         joined.paste(gap_color, _seam_box(vertical, split, 0, size[1-int(vertical)], gap))
     for band in bands:
+        # 斜边把一段有效画面交给右页，实色间距也必须跟着切线移动。
+        if gap:
+            start, stop, shift = band
+            joined.paste(gap_color, _seam_box(vertical, split-shift, start, stop, gap))
         with images[1].crop(_seam_box(vertical, trim[1], *band)) as strip:
             joined.paste(strip, _seam_box(vertical, split, *band))
     return joined, boxes
@@ -433,7 +481,9 @@ def preview_join(path, spec, max_side=2200):
         trim, bands, black = _join_edges(images, vertical)
         sizes = [im.size for im in images]
         axis = int(vertical)
-        raw, _ = layout(sizes, [0, 0], vertical)
+        base_trim = any(trim) and not black
+        base = trim if base_trim else [0, 0]
+        raw, _ = layout(sizes, [0, 0], vertical, base)
         available = MAX_PIXELS // raw[1-axis] - raw[axis]
         suggested, gap = choose_spacing(images, vertical, trim, bands, black=black,
                                         max_gap=max(0, min(MAX_GAP, available)))
@@ -447,11 +497,13 @@ def preview_join(path, spec, max_side=2200):
 
         preview, size = thumbnail(trim, bands)
         preview.info["prefer_trim"] = any(suggested)
+        if base_trim:
+            preview.info["base_trim"] = True
         if gap:
-            color = "white" if sum(trim) > 2 and not black else "black"
-            spaced = thumbnail([0, 0], gap=gap, gap_color=color)[0]
+            color = "black"
+            spaced = thumbnail(base, bands, gap=gap, gap_color=color)[0]
             preview.info.update(gap=gap, gap_color=color, spaced=spaced)
-        if any(trim):
+        if any(trim) and not base_trim:
             def alternate(cuts):
                 w, h = layout(sizes, [0, 0], vertical, cuts)[0]
                 if w*h <= MAX_PIXELS:

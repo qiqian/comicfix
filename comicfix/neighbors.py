@@ -160,7 +160,7 @@ def spread_preview(images, sizes, vertical, max_side=2200):
     return out, (width, height)
 
 
-def _seam_preview(image, size, first_extent, vertical, trim, gap, color):
+def _seam_preview(image, size, first_extent, vertical, trim, gap, color, bands=()):
     """始终从未调整的预览取两侧，按拼接轴换算缩略图位置，避免多次调节累积误差。"""
     axis = int(vertical)
     full, pixels = size[axis], image.size[axis]
@@ -184,15 +184,28 @@ def _seam_preview(image, size, first_extent, vertical, trim, gap, color):
         out.paste(part, (0, 0))
     with image.crop(second) as part:
         out.paste(part, (0, end + space) if vertical else (end + space, 0))
+    if bands:
+        # 零间距预览中，基准缝左侧的一部分图像实际属于右页。
+        # 每次微调都从这张缓存图搬移对应条带，不重新读取原书。
+        from .spread import _seam_box
+        cross_scale = image.size[1-axis] / size[1-axis]
+        for a, b, shift in bands:
+            lo, hi = round(a*cross_scale), round(b*cross_scale)
+            width = min(end, round(shift*scale))
+            if not width or lo >= hi:
+                continue
+            with image.crop(_seam_box(vertical, end, lo, hi, width)) as strip:
+                out.paste(strip, _seam_box(vertical, end+space, lo, hi, width))
+            out.paste(color, _seam_box(vertical, end+space-width, lo, hi, space))
     return out, tuple(actual)
 
 
-def space_preview(image, size, first_extent, vertical, gap, gap_color):
+def space_preview(image, size, first_extent, vertical, gap, gap_color, *, bands=()):
     """仅为缩略图插入黑色或白色间距。gap 和返回的画布尺寸均以原图像素计。"""
     from .spread import MAX_GAP
     if type(gap) is not int or not 1 <= gap <= MAX_GAP or gap_color not in ("black", "white"):
         raise ValueError("拼接间距或填色无效")
-    return _seam_preview(image, size, first_extent, vertical, (0, 0), gap, gap_color)
+    return _seam_preview(image, size, first_extent, vertical, (0, 0), gap, gap_color, bands)
 
 
 def clip_preview(image, size, first_extent, vertical, trim):
