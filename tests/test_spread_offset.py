@@ -75,6 +75,27 @@ class SpreadOffsetTests(TestCase):
                     align.assert_called_once()
                     fit.assert_called_once()
 
+    def test_disable_trim_keeps_original_edges_with_offset_and_gap(self):
+        for vertical, offset in ((False, 19), (True, -16)):
+            with self.subTest(vertical=vertical):
+                pages = pair(vertical)
+                spec = self.book(pages, vertical)
+                with patch.object(spread, "choose_alignment", return_value=(offset, 0)), \
+                        patch.object(spread, "choose_spacing", return_value=([6, 5], 7)):
+                    image, _, trim = spread.preview_join(self.src, spec)
+                self.assertEqual(trim, [6, 5])
+                raw = image.info["untrimmed"]
+                self.assertEqual(raw.info["offset"], offset)
+                adjusted, size = neighbors.space_preview(
+                    raw, raw.size, pages[0].size[int(vertical)], vertical, 7, "black")
+                spec.update(offset=offset, gap=7, gap_color="black")
+                first, _, details = spread.render_join(self.src, self.dst, spec)
+                self.assertNotIn("trim", details)
+                with read_page(self.dst, first) as written:
+                    self.assertEqual(written.size, size)
+                    self.assertEqual(written.tobytes(), adjusted.tobytes())
+                    self.assert_restored(written, details)
+
     def test_black_rim_alternatives_use_the_same_offset(self):
         spec = self.book(ruled_pair(8, black=True))
         with patch.object(spread, "choose_alignment", return_value=(-12, 0)), \
@@ -94,6 +115,11 @@ class SpreadOffsetTests(TestCase):
             preview, _, trim = spread.preview_join(self.src, spec)
             align.assert_not_called()
             self.assertTrue(preview.info["seam"])
+        first, _, details = spread.render_join(self.src, self.dst, spec)
+        self.assertNotIn("seam", details)
+        with read_page(self.dst, first) as written:
+            self.assertEqual(written.tobytes(), preview.info["untrimmed"].tobytes())
+            self.assert_restored(written, details)
         with self.assertRaisesRegex(ValueError, "偏移"):
             spread.render_join(self.src, self.dst, dict(spec, trim=trim, offset=17))
         tuning = dict(model=spread.SEAM_VERSION, spacing=dict(auto=0, final=0, manual=False),
@@ -116,3 +142,9 @@ class SpreadOffsetTests(TestCase):
                 preview, _, _ = spread.preview_join(self.src, spec)
                 self.assertEqual(preview.info.get("offset", 0), offset)
                 self.assertEqual(fit.call_args.kwargs["max_gap"], gap_limit)
+                raw = preview.info["untrimmed"]
+                self.assertLessEqual(raw.width * raw.height, cap)
+                self.assertEqual(raw.info.get("offset", 0), offset)
+                if offset:
+                    self.assertEqual(raw.getpixel((raw.width-1, 0)), (255, 255, 255))
+                    self.assertEqual(raw.getpixel((raw.width-1, 16)), (0, 0, 128))

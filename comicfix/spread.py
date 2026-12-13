@@ -568,16 +568,28 @@ def preview_join(path, spec, max_side=2200):
             color = "black"
             spaced = thumbnail(base, bands, gap=gap, gap_color=color)[0]
             preview.info.update(gap=gap, gap_color=color, spaced=spaced)
-        if any(trim) and not base_trim:
+        if any(trim):
             def alternate(cuts):
-                w, h = layout(sizes, [0, 0], vertical, cuts, offset=offset)[0]
+                (w, h), boxes = layout(sizes, [0, 0], vertical, cuts, offset=offset)
                 if w*h <= MAX_PIXELS:
                     return thumbnail(cuts)[0]
-                # 只在超大原图时复用预览缩放路径，接受仍受原图像素上限约束。
-                from .neighbors import spread_preview
-                return spread_preview(images, sizes, vertical, max_side)[0]
+                # 未裁时可能超限。按原布局直接绘制缩略图，不分配原尺寸画布或丢掉偏移。
+                scale = min(max_side / max(w, h), (MAX_PIXELS / (w*h)) ** .5)
+                out = Image.new("RGB", (max(1, int(w*scale)), max(1, int(h*scale))), "white")
+                for i, (page, box) in enumerate(zip(images, boxes)):
+                    x, y, r, b = (int(n*scale) for n in box)
+                    bounds = [0, 0, *page.size]
+                    if i == 0:
+                        bounds[axis + 2] -= cuts[0]
+                    else:
+                        bounds[axis] = cuts[1]
+                    with page.resize((max(1, r-x), max(1, b-y)), Image.Resampling.LANCZOS, box=bounds) as part:
+                        out.paste(part, (x, y))
+                if offset:
+                    out.info["offset"] = offset
+                return out
             preview.info["untrimmed"] = alternate([0, 0])
-            if any(suggested) and suggested != trim:
+            if not base_trim and any(suggested) and suggested != trim:
                 preview.info["adjusted"] = alternate(suggested)
                 preview.info["suggested_trim"] = suggested
         if stamp(path) != spec["stamp"]:

@@ -76,7 +76,9 @@ class OffsetControlsTests(TestCase):
         base, _ = spread._assemble(pages, spec["vertical"], [2, 2], offset=offset)
         spaced, _ = spread._assemble(pages, spec["vertical"], [2, 2], offset=offset, gap=6)
         preview = base.reduce(2)
-        preview.info.update(offset=offset, base_trim=True, gap=6, gap_color="black", spaced=spaced.reduce(2))
+        original, _ = spread._assemble(pages, spec["vertical"], [0, 0], offset=offset)
+        preview.info.update(offset=offset, base_trim=True, gap=6, gap_color="black", spaced=spaced.reduce(2),
+                            untrimmed=original.reduce(2))
         return ready((preview, base.size, [2, 2]))
 
     def finish(self):
@@ -153,6 +155,61 @@ class OffsetControlsTests(TestCase):
         self.assertEqual(restored["tuning"]["spacing"], dict(auto=6, final=6, manual=False))
         self.assertEqual(restored["tuning"]["offset"], dict(auto=-8, final=-8, manual=False))
         self.assertEqual(spec["tuning"]["offset"]["final"], 0)
+
+    def test_trim_toggle_keeps_shift_and_spacing_without_reloading(self):
+        w = self.window
+        w.preview(2, False)
+        self.finish()
+        w.offset_plus.invoke()
+        w.spacing_plus.invoke()
+        before = w.spec.copy()
+        w.trim_toggle.invoke()
+        self.assertNotIn("trim", w.spec)
+        self.assertIn("87 × 67", w.preview_title["text"])
+        self.assertEqual((w.spec["offset"], w.spec["gap"]), (-7, 7))
+        self.assertEqual(w.trim_toggle["text"], "开启裁边")
+        self.assertTrue(w.confirm_button.instate(["disabled"]))
+        w.trim_toggle.invoke()
+        self.assertEqual(w.spec, before)
+        self.detect.assert_called_once()
+        w.trim_toggle.invoke()
+        w.win.after_cancel(w.redraw)
+        w.draw()
+        w.confirm()
+        spec = self.submit.call_args.args[1]
+        spread.validate(spec)
+        self.assertNotIn("trim", spec)
+        self.assertEqual(spec["tuning"]["spacing"]["final"], 7)
+        w.set_axis(True)
+        self.finish()
+        self.assertNotIn("trim", w.spec)
+        self.assertIn("44 × 127", w.preview_title["text"])
+        w.back()
+        w.preview(2, False)
+        self.finish()
+        self.assertEqual(w.spec["trim"], [2, 2])
+
+    def test_turning_off_negative_trim_records_zero_and_can_toggle_back(self):
+        w = self.window
+        base = Image.new("RGB", (76, 60), "white")
+        base.info.update(prefer_trim=True, untrimmed=Image.new("RGB", (80, 60), "white"))
+        self.detect.side_effect = None
+        self.detect.return_value = ready((base, base.size, [2, 2]))
+        w.preview(2, False)
+        self.finish()
+        self.assertEqual(w.spacing, -4)
+        w.trim_toggle.invoke()
+        self.assertEqual(w.spacing, 0)
+        self.assertTrue(w.spacing_minus.instate(["disabled"]))
+        w.win.after_cancel(w.redraw)
+        w.draw()
+        w.confirm()
+        spec = self.submit.call_args.args[1]
+        spread.validate(spec)
+        self.assertNotIn("trim", spec)
+        self.assertEqual(spec["tuning"]["spacing"], dict(auto=-4, final=0, manual=True))
+        w.trim_toggle.invoke()
+        self.assertEqual(w.spec["trim"], [2, 2])
 
     def test_abandon_discards_adjustments(self):
         w = self.window
