@@ -247,18 +247,19 @@ class _Peak(NamedTuple):
     share: float
     sections: int
     scores: np.ndarray
+    wide_support: bool = False
 
 
-def _inset_peak(a, b, gaps, scales, threshold=.17, min_weight=.06, *, capped=False):
+def _inset_peak(a, b, gaps, scales, threshold=.17, min_weight=.06, *, capped=False, original=0):
     matches = []
     for y, z, slope, weight in _line_pairs(a, b, scales, threshold, min_weight):
         distance = (z-y) / slope
         ok = (distance >= -8) & (distance <= min(gaps[-1], 192)+8)
         if ok.any():
-            matches.append(np.stack((distance[ok], weight[ok], y[ok], z[ok])))
+            matches.append(np.stack((distance[ok], weight[ok], y[ok], z[ok], slope[ok])))
     if not matches:
         return None
-    dist, weight, y, z = np.concatenate(matches, axis=1)
+    dist, weight, y, z, slope = np.concatenate(matches, axis=1)
     if len(dist) > 2048:
         return None  # 重复排线产生大量歧义配对，避免分配过大的评分矩阵。
     if capped:
@@ -274,7 +275,13 @@ def _inset_peak(a, b, gaps, scales, threshold=.17, min_weight=.06, *, capped=Fal
     if sections < 2:
         return None
     support = max(v.max(axis=1).sum() for v in votes)
-    return _Peak(int(gaps[peak]), value, value/support, sections, total)
+    # 超限的轮廓即使不在同一精确峰值上，也支持同一个预览。要求强线分散在
+    # 接缝两端且斜率有正有负，避免一束平行线凭外推误差直接推到上限。
+    limit = original + AUTO_MAX_GAP
+    wide = (dist >= limit) & (weight >= .10)
+    wide_support = (np.any(slope[wide] < -.2) and np.any(slope[wide] > .2)
+                    and min(np.ptp(y[wide]), np.ptp(z[wide])) >= a.shape[1]/2)
+    return _Peak(int(gaps[peak]), value, value/support, sections, total, bool(wide_support))
 
 
 def _profile_similarity(a, b):
@@ -288,30 +295,37 @@ def _profile_similarity(a, b):
 
 def _confirm_expansion(a, b, gaps, original, peak):
     """精确峰值有歧义时，检查几种取样是否仍一致支持拉开。"""
-    distances = []
-    strong = 0
+    peaks = []
     for scales in (_NORMAL, _FINE, _SOFT):
         if scales != _NORMAL:
-            peak = _inset_peak(a, b, gaps, scales, .11, .04, capped=True)
+            peak = _inset_peak(a, b, gaps, scales, .11, .04, capped=True, original=original)
         if peak is None or peak.value < .20 or peak.share < .30:
             return None
-        if peak.distance <= original + 2 or (peak.sections == 2 and peak.share < .5):
+        if peak.distance <= original + 2:
             return None
         # 超过限幅的候选会得到同样的预览，真正的反证是更窄的缝也能接好。
         extra = min(AUTO_MAX_GAP, peak.distance-original)
         narrower = peak.scores[gaps < original + 2*extra/3]
         if narrower.max(initial=0) > .85 * peak.value:
             return None
-        if peak.sections >= 4 and peak.share >= .5:
-            strong += 1
-        distances.append(peak.distance)
-    distances.sort()
+        peaks.append(peak)
+    # 仅有两段时不能靠同一处的许多排线凑票。多段强轮廓可以跨越不同底色。
+    strong = sum(p.sections >= 4 and p.share >= .5 for p in peaks)
+    if strong < 2 and _profile_similarity(a, b) < .25:
+        return None
+    # 三个峰都达到上限时只需确认宽缝。精确峰较弱时，另查各尺度是否都有
+    # 分散的超限轮廓，且至少两种尺度的峰值有多段支持，防止偶然错配。
+    distances = sorted(p.distance for p in peaks)
+    limit = original + AUTO_MAX_GAP
+    if distances[0] >= limit:
+        distributed = all(p.wide_support for p in peaks) and sum(p.sections >= 4 for p in peaks) >= 2
+        if strong == len(peaks) or distributed:
+            return limit
+    if any(p.sections == 2 and p.share < .5 for p in peaks):
+        return None
     # 线索稀少时不随外推距离放宽容差，两条近水平线的误差容易被成倍放大。
     tolerance = max(12, .20*distances[1]) if strong >= 2 else 12
     if distances[2]-distances[0] > tolerance:
-        return None
-    # 仅有两段时不能靠同一处的许多排线凑票。多段强轮廓可以跨越不同底色。
-    if strong < 2 and _profile_similarity(a, b) < .25:
         return None
     return distances[1]
 
@@ -319,7 +333,7 @@ def _confirm_expansion(a, b, gaps, original, peak):
 def _inset_distance(sides, gaps, original, *, trimmed=False):
     """只让多处独立轮廓共同支持的缺口改变间距，允许仅局部画格跨页。"""
     a, b = [side.mean(axis=2) for side in sides]
-    peak = _inset_peak(a, b, gaps, _NORMAL, capped=not trimmed)
+    peak = _inset_peak(a, b, gaps, _NORMAL, capped=not trimmed, original=original)
     if peak is None or peak.scores[np.searchsorted(gaps, original)] >= .95*peak.value:
         return None
     other = peak.scores[abs(gaps-peak.distance) > max(6, .24*peak.distance)]

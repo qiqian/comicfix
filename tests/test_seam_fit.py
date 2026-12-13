@@ -56,6 +56,29 @@ class SpacingTests(TestCase):
         self.assertEqual(spacing(pages), 28)
         self.assertEqual(spacing(pages, limit=0), 0)
 
+    def test_three_scales_confirm_the_cap_despite_sparse_exact_peak(self):
+        # 普通、细线、平滑三组的峰值分别为 60、77、50。只有两段恰好支持 60，
+        # 其余长线也能确认至少要加 45。已有黑边时上限只限制新增量。
+        def pairs(distances, parallel=False):
+            y = np.arange(100, 1200, 200)
+            slope = np.full(6, .44) if parallel else np.array([.43, -.36, .54, -.51, .68, -.66])
+            weight = np.array([.17, .17, .12, .13, .14, .14])
+            return [(y, y + slope * distances, slope, weight)]
+
+        sides = [np.zeros((40, 1230, 3))] * 2
+        sparse = [60, 60, 15, 30, 88, 100]
+        for original, third, expected in ((0, 50, 45), (5, 50, 50), (0, 18, None)):
+            with self.subTest(original=original, third=third):
+                votes = [pairs(sparse), pairs(77), pairs(third)]
+                with patch.object(seam_fit, "_line_pairs", side_effect=votes):
+                    distance = seam_fit._inset_distance(sides, np.arange(97 + original), original)
+                self.assertEqual(distance, expected)
+        # 只有平行线时，三个峰值都要有充分支持才可忽略超限后的宽度分歧。
+        for first, expected in ((sparse, None), (60, 45)):
+            votes = [pairs(distance, parallel=True) for distance in (first, 77, 50)]
+            with patch.object(seam_fit, "_line_pairs", side_effect=votes):
+                self.assertEqual(seam_fit._inset_distance(sides, np.arange(97), 0), expected)
+
     def test_wide_binding_compares_original_outside_search_range(self):
         pages = []
         for i, page in enumerate(pair(0, rims=(0, 0))):

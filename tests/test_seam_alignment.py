@@ -54,5 +54,20 @@ class AlignmentTests(TestCase):
         for distance in (0, 33, 61):
             self.check(scene(distance, 0, [-.36, .27], masked=6), min(45, distance), 0)
 
+    def test_distributed_contours_agree_on_limit_but_not_exact_width(self):
+        # 模拟装订处的变形。不同高度的画线外推宽度不同，近缝笔尖被遮住。
+        y, x = np.ogrid[:1400, :120]
+        for gaps, expected in (((55, 62, 66, 78, 86, 93), 45), ((0, 0, 0, 78, 86, 93), 0)):
+            pages = []
+            for i in range(2):
+                depth = x if i else 119-x
+                ink = np.zeros((1400, 120))
+                for row, slope, gap in zip(np.linspace(150, 1250, 6), (.43, -.36, .54, -.51, .68, -.66), gaps):
+                    pos = depth+gap+1 if i else -depth
+                    ink = np.maximum(ink, np.clip(2.4-abs(y-row-pos*slope), 0, 1))
+                pixels = np.rint(212+30*np.sin(y/111)-175*ink*(depth >= 6)).astype("uint8")
+                pages.append(Image.fromarray(pixels).convert("RGB"))
+            self.check(pages, expected, 0)
+
     def test_one_stroke_cannot_establish_displacement(self):
         self.check(scene(0, 26, [0]), 0, 0)
