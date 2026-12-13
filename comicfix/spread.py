@@ -19,13 +19,13 @@ from PIL import Image
 from .pages import MAX_ITEM, PACKAGES, _members, _write_package
 from .rotation import MAX_PIXELS, _open, prepare_image
 from .seam_fit import MAX_OFFSET, choose_alignment, choose_spacing
-from .seam_rim import black_edges, faded_edges
+from .seam_rim import black_edges, clear_rim, faded_edges
 from .viewer import _natural, _picture_names, _spine
 
 
 MAX_GAP = 96
 # 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
-SEAM_VERSION = "seam-1"
+SEAM_VERSION = "seam-2"
 _REQUIRED = {"names", "angles", "vertical", "stamp"}
 _OPTIONAL = {"trim", "gap", "gap_color", "offset", "tuning"}
 
@@ -304,12 +304,19 @@ def _detect(pages, vertical, previous=(0, 0)):
 def _join_edges(pages, vertical):
     """取可裁上限，沿用旧白边优先级，已入队的斜边参数不会改变。"""
     trim, bands = _plan(pages, vertical)
-    if any(trim):
+    if bands:
         return trim, bands, False
-    if faded_edges(pages, vertical):
-        return [1, 1], [], False
-    black = black_edges(pages, vertical)
-    return black, [], any(black)
+    least = 0
+    if not any(trim):
+        # 两侧的弱证据互相印证时才成立，先于只看单侧的清理。
+        if faded_edges(pages, vertical):
+            least = 1
+        else:
+            black = black_edges(pages, vertical)
+            if any(black):
+                return black, [], True
+    clean = [max(least, clear_rim(page, vertical, i == 0, cut)) for i, (page, cut) in enumerate(zip(pages, trim))]
+    return clean, [], False
 
 
 def cross_layout(first, second, offset=0):

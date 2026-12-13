@@ -86,6 +86,137 @@ class BookScanTests(TestCase):
         self.assertEqual(alternative["pair"]["names"], ["10.png", "2.png"])
         self.assertEqual(digest(self.path), before)
 
+    def recheck(self, *hits):
+        """按页宽认页。hits 是补查能接上的（先读页，后读页）。"""
+        def check(first, second, rtl):
+            names = tuple(str(p.shape[0] - 200) for p in (first, second))
+            return hint(score=.30) if names in hits else None
+        return patch.object(pairmodel, "recheck", side_effect=check)
+
+    def test_recheck_only_adds_and_ranks_last(self):
+        self.book()
+        # 1、2 页已有建议，补出的 2、10 页共用第 2 页，只能作备选。
+        with patch.object(pairmodel, "match", side_effect=[hint(score=.66), None]), self.recheck(("2", "10")) as check:
+            self.scan()
+        self.assertNotIn(("1", "2"), [tuple(str(p.shape[0]-200) for p in c.args[:2]) for c in check.call_args_list])
+        best, = history.records(self.db, "inbox")
+        self.assertEqual(best["pair"]["names"], ["2.png", "1.png"])
+        history.dismiss_pair(self.db, best["id"])
+        extra, = history.records(self.db, "inbox")
+        self.assertEqual(extra["pair"]["names"], ["10.png", "2.png"])
+
+    def pairs(self):
+        return [r["pair"]["names"] for r in history.records(self.db, "inbox") if r["pair"]]
+
+    def test_dismissing_unrelated_pair_preserves_tied_rechecks_and_ids(self):
+        self.book(names=tuple("123456789"))
+        hits = [(str(i), str(i + 1)) for i in range(1, 6)]
+        with patch.object(pairmodel, "match", side_effect=[None] * 7 + [hint()]), self.recheck(*hits):
+            self.scan()
+
+        def listed():
+            return {tuple(r["pair"]["names"]): r["id"] for r in history.records(self.db, "inbox")}
+
+        expected = listed()
+        last = expected.pop(("9.png", "8.png"))
+        self.assertEqual(set(expected), {("2.png", "1.png"), ("4.png", "3.png"), ("6.png", "5.png")})
+        history.dismiss_pair(self.db, last)
+        self.assertEqual(listed(), expected)
+        # 同分备选仍在。只有在两侧都腾出来之后才能递补。
+        history.dismiss_pair(self.db, expected.pop(("2.png", "1.png")))
+        self.assertEqual(listed(), expected)
+        history.dismiss_pair(self.db, expected.pop(("4.png", "3.png")))
+        self.assertEqual(set(listed()), {("3.png", "2.png"), ("6.png", "5.png")})
+        self.assertEqual(listed()[("6.png", "5.png")], expected[("6.png", "5.png")])
+
+    def test_rescan_does_not_replace_a_listed_recheck_with_an_earlier_tie(self):
+        self.book()
+        with patch.object(pairmodel, "match", return_value=None), self.recheck(("2", "10")):
+            self.scan()
+        original, = history.records(self.db, "inbox")
+        self.assertEqual(original["pair"]["names"], ["10.png", "2.png"])
+        with self.db.conn:
+            self.db.conn.execute("UPDATE pair_scans SET version=''")
+        with patch.object(pairmodel, "match", return_value=None), self.recheck(("1", "2"), ("2", "10")):
+            self.scan()
+        kept, = history.records(self.db, "inbox")
+        self.assertEqual((kept["id"], kept["pair"]), (original["id"], original["pair"]))
+
+    def test_listed_recheck_gives_way_after_dismissal_and_rescan(self):
+        # 3、4 页的补漏项先占了位置。否决 1、2 页后，更可靠的 2、3 页仍要立即递补。
+        self.book(names=tuple("1234"))
+        with patch.object(pairmodel, "match", side_effect=[hint(), hint(score=.83), None]), self.recheck(("3", "4")):
+            self.scan()
+        self.assertCountEqual(self.pairs(), [["2.png", "1.png"], ["4.png", "3.png"]])
+        first = next(r for r in history.records(self.db, "inbox") if r["pair"]["names"][1] == "1.png")
+        history.dismiss_pair(self.db, first["id"])
+        self.assertEqual(self.pairs(), [["3.png", "2.png"]])
+        # 补漏项没有丢，仍是备选。
+        second, = history.records(self.db, "inbox")
+        history.dismiss_pair(self.db, second["id"])
+        self.assertEqual(self.pairs(), [["4.png", "3.png"]])
+
+    def test_rescan_prefers_new_match_over_listed_recheck(self):
+        self.book()
+        for manual, expected in ((False, ["10.png", "2.png"]), (True, ["2.png", "1.png"])):
+            with self.subTest(manual=manual):
+                with self.db.conn:
+                    for table in ("questions", "pair_scans", "pair_alternatives"):
+                        self.db.conn.execute(f"DELETE FROM {table}")
+                with patch.object(pairmodel, "match", return_value=None), self.recheck(("1", "2")):
+                    self.scan()
+                self.assertEqual(self.pairs(), [["2.png", "1.png"]])
+                with self.db.conn:
+                    self.db.conn.execute("UPDATE pair_scans SET version=''")
+                    if manual:
+                        self.db.conn.execute("UPDATE questions SET precheck='manual'")
+                with patch.object(pairmodel, "match", side_effect=[None, hint(score=.7)]), self.recheck(("1", "2")):
+                    self.scan()
+                self.assertEqual(self.pairs(), [expected])
+
+    def test_recheck_hit_does_not_put_old_pair_up_for_replacement(self):
+        for version in pairscan.PREVIOUS_VERSIONS:
+            with self.subTest(version=version):
+                with self.db.conn:
+                    for table in ("questions", "pair_scans", "pair_alternatives"):
+                        self.db.conn.execute(f"DELETE FROM {table}")
+                old_id = self.legacy_pair(version)
+                # 旧组合 2、10 页这次只剩放大复核命中，1、2 页即使分数更高也不能换掉它。
+                with patch.object(pairmodel, "match", side_effect=[hint(score=.9), None]), self.recheck(("2", "10")):
+                    self.scan()
+                kept, = history.records(self.db, "inbox")
+                self.assertEqual((kept["id"], kept["pair"]["names"]), (old_id, ["10.png", "2.png"]))
+                self.assertEqual(kept["pair"]["score"], .714)
+
+    def test_recheck_uses_book_direction(self):
+        for direction, rtl in (("rtl", True), ("ltr", False)):
+            self.book(direction)
+            with self.subTest(direction=direction), patch.object(pairmodel, "match", return_value=None), \
+                    self.recheck() as check:
+                pairscan.scan(self.db, self.path, self.path, "test", None, {}, lambda m: None, lambda: None)
+                self.assertEqual({c.args[2] for c in check.call_args_list}, {rtl})
+
+    def test_recheck_ignores_edges_shared_by_the_whole_book(self):
+        names = tuple(map(str, range(1, 9)))
+        self.book(names=names)
+        everywhere = {(a, b) for a in names for b in names}
+        for hits, found in ((everywhere, 0), ({("3", "4")}, 1), ({("3", "4"), ("3", "6")}, 0),
+                            ({("3", "4"), ("1", "4")}, 0), ({("3", "4"), ("4", "5")}, 1)):
+            with self.subTest(hits=len(hits)), patch.object(pairmodel, "match", return_value=None), \
+                    self.recheck(*hits):
+                result = pairscan.scan(self.db, self.path, self.path, "test", None, {}, lambda m: None, lambda: None)
+                self.assertEqual(len([m for m in result.matches if m["first"] == "3.png"]), found)
+
+    def test_recheck_leaves_pages_with_turn_hints_alone(self):
+        self.book()
+        for name, left in (("1.png", ["2.png"]), ("2.png", []), ("10.png", ["1.png"])):
+            turned = Report(3, 3, review={name: dict(angle=90, guess=90, score=.95)})
+            with self.subTest(name=name), patch.object(pairscan, "advice", return_value=(90, 90)), \
+                    patch.object(pairmodel, "match", return_value=None), self.recheck(("1", "2"), ("2", "10")):
+                result = pairscan.scan(self.db, self.path, self.path, "test", turned, {},
+                                       lambda m: None, lambda: None)
+                self.assertEqual([m["first"] for m in result.matches], left)
+
     def test_old_pair_keeps_id_for_small_score_difference(self):
         old_id = self.legacy_pair("pairs-2")
         with patch.object(pairmodel, "match", side_effect=[hint(score=.73), hint(score=.714)]):

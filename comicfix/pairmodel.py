@@ -6,6 +6,8 @@ import math
 import numpy as np
 from PIL import Image
 
+from . import seamscan
+
 
 _SIDE = 256
 
@@ -15,6 +17,7 @@ class Page:
     shape: tuple
     image: np.ndarray
     full_spread: bool = False
+    edges: tuple | None = None
 
 
 def features(image):
@@ -30,7 +33,7 @@ def features(image):
     # regular_size 同时认可普通竖页和同高、约两倍宽的完整跨页。
     # 必须先在原向判断；试转后两张大横页看起来也能组成比例正常的单页。
     full_spread = image.width > image.height and image.info.get("_comic_regular", False)
-    return Page(image.size, a, full_spread)
+    return Page(image.size, a, full_spread, seamscan.edges(image))
 
 
 @dataclass(frozen=True)
@@ -194,6 +197,8 @@ _WEIGHTS = np.array([
     0.59704, 0.48488, -2.28849, -0.41198,
 ], dtype=np.float32)
 _BIAS = -2.872098
+# match 至少给 .31。放大复核补出的建议固定低于它，永远排在后面。
+RECHECK_SCORE = .30
 
 
 def _hypotheses(first, second, angles, rtl):
@@ -229,6 +234,18 @@ def _hypotheses(first, second, angles, rtl):
 def match(first, second, angles=(0, 0), *, rtl=True, fixed=(False, False)):
     """按阅读顺序比较一对。分数只用于候选排序，绝不据此写回。"""
     return _match(first, second, angles, rtl, _WEIGHTS, _BIAS, fixed)
+
+
+def recheck(first, second, rtl):
+    """粗略比对没有结果时，用较高分辨率再看一次原向横拼。分数恒低于 match，排在已有建议之后。"""
+    if first is None or second is None or first.edges is None or second.edges is None:
+        return None
+    heights = sorted(p.shape[1] for p in (first, second))
+    if heights[0] < .96 * heights[1] or np.array_equal(first.image, second.image):
+        return None
+    right, left = (first, second) if rtl else (second, first)
+    reason = seamscan.confirm(right.edges[0], left.edges[1])
+    return reason and dict(score=RECHECK_SCORE, angles=[0, 0], vertical=False, reverse=rtl, reason=reason)
 
 
 def _match(first, second, angles, rtl, weights, bias, fixed=(False, False)):

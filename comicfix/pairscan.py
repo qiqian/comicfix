@@ -12,9 +12,9 @@ from .vision import advice
 
 
 # 旧版检查仍有效。扫目录只补查尚有未领取配对的旧书，点名单本可补查漏检。
-PREVIOUS_VERSIONS = ("pairs-1", "pairs-2")
+PREVIOUS_VERSIONS = ("pairs-1", "pairs-2", "pairs-3")
 _PREVIOUS_SQL = ",".join(f"'{version}'" for version in PREVIOUS_VERSIONS)
-VERSION = "pairs-3"
+VERSION = "pairs-4"
 STRONG_SEAM = .65
 
 
@@ -97,10 +97,10 @@ def install(conn):
         WHERE p.id IS NULL OR (a.id IS NOT NULL AND b.id IS NOT NULL)""")
 
 
-def _unreviewed_pairs(conn, pk):
+def _unreviewed_pairs(conn, pk, which=f"model IN ({_PREVIOUS_SQL})"):
     # 上次升级保留原待办 ID 时，配对的 model 可能早于本书的检查版本。
-    return conn.execute(f"""SELECT pair_anchor,partner,id FROM questions
-        WHERE path_key=? AND model IN ({_PREVIOUS_SQL}) AND pair_info IS NOT NULL AND confirmed_at IS NULL
+    return conn.execute(f"""SELECT pair_anchor,partner,id,pair_info FROM questions
+        WHERE path_key=? AND {which} AND pair_info IS NOT NULL AND confirmed_at IS NULL
           AND precheck='waiting' AND review_reason='' AND review_sending=0
           AND review_until<=unixepoch() AND review_token IS NULL""", (pk,))
 
@@ -234,15 +234,28 @@ def _activate(db, pk, matches, *, refresh=False):
         occupied.update(r[0] for r in conn.execute("""SELECT name FROM questions WHERE path_key=?
             AND (review_until>unixepoch() OR review_sending=1)""", (pk,)))
     if refresh and active:
-        seen = {(m["first"], m["second"]) for m in matches}
-        reconsider = {(a, b): qid for a, b, qid in _unreviewed_pairs(conn, pk)
+        # 只剩放大复核还命中时，不算重新检出，原待办照旧占位。
+        seen = {(m["first"], m["second"]) for m in matches if m["score"] > pairmodel.RECHECK_SCORE}
+        reconsider = {(a, b): qid for a, b, qid, _ in _unreviewed_pairs(conn, pk)
                       if (a, b) in seen and (a, b) not in rejected and not occupied.intersection((a, b))}
-        active.difference_update(reconsider)
+    # 已列出的补漏项只要还没人动过，随时给更可靠的组合让位。让位后仍留作备选。
+    listed, weak = {(m["first"], m["second"]) for m in matches}, set()
+    for a, b, qid, info in _unreviewed_pairs(conn, pk, f"score<={pairmodel.RECHECK_SCORE}").fetchall():
+        if occupied.intersection((a, b)):
+            continue
+        reconsider[a, b] = qid
+        weak.add((a, b))
+        if (a, b) not in listed:
+            matches = [*matches, json.loads(info)]
+    active.difference_update(reconsider)
     reserved = {name for pair in active for name in pair}
 
     def priority(m):
-        # 接近的分数维持原建议，避免轻微波动造成待办来回切换。
-        return m["score"] + (.05 if (m["first"], m["second"]) in reconsider else 0.)
+        # 旧版常规配对保留分差容限。补查项仅同分时优先保留已列出的组合，
+        # 避免否决无关配对后，先读入的同分备选挤掉原待办。更高分仍可递补。
+        pair = m["first"], m["second"]
+        score = m["score"] + (.05 if pair in reconsider and pair not in weak else 0.)
+        return score, pair in weak
 
     rows = []
     for item in sorted(matches, key=priority, reverse=True):
@@ -257,6 +270,9 @@ def _activate(db, pk, matches, *, refresh=False):
             continue
         reserved.update((a, b))
         if (a, b) in reconsider:
+            if (a, b) in weak and item["score"] > pairmodel.RECHECK_SCORE:
+                conn.execute("UPDATE questions SET score=?,pair_info=? WHERE id=?",
+                             (float(item["score"]), json.dumps(item, ensure_ascii=False), reconsider[a, b]))
             continue
         conn.execute("""UPDATE questions SET review_token=NULL,review_until=0,review_sending=0
             WHERE path_key=? AND name IN (?,?) AND confirmed_at IS NULL AND review_token IS NOT NULL""", (pk, a, b))
@@ -373,7 +389,7 @@ def _direction(pinned, declared, previous, edges, compare):
 
 
 def capture(cache, name, image):
-    # 上限约 96 MiB。超长合订本未缓存部分直接从本地临时副本逐页读。
+    # 上限约 140 MiB。超长合订本未缓存部分直接从本地临时副本逐页读。
     if cache is not None and image is not None and len(cache) < 1536:
         cache[name] = pairmodel.features(image)
 
@@ -520,6 +536,20 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                 return pairmodel.match(x, y, turns, rtl=rtl, fixed=(a in fixed, b in fixed))
             return pairmodel.match(x, y, turns, rtl=rtl)
 
+        def recheck(i, rtl):
+            """补查一组漏掉的邻页。装订线孔、统一页框在全书各页都接得上，用隔开的页对照后排除。"""
+            a, b = order[i:i+2]
+            match = pairmodel.recheck(feature(a), feature(b), rtl)
+            if not match:
+                return None
+            for step in (2, 4):
+                for j, k in ((i-step, i+1), (i, i+1+step)):
+                    if 0 <= j and k < len(order) and order[j] in valid and order[k] in valid:
+                        checkpoint()
+                        if pairmodel.recheck(feature(order[j]), feature(order[k]), rtl):
+                            return None
+            return match
+
         rtl, why = _direction(pinned, declared, previous, edges, compare)
         label = "从右往左" if rtl else "从左往右"
         result = Result(sha, rtl, why, [], unavailable=not order, order=order)
@@ -539,6 +569,9 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                 # 方向完全明确的两页也检查。没有任何单页疑点时，要求更强的连续证据。
                 if match and a not in evidence and b not in evidence and match["score"] < STRONG_SEAM:
                     match = None
+                # 只补漏。已有结果的、有转向建议的组合都按原来的判断走。
+                if not match and not (angles.get(a) or angles.get(b)):
+                    match = recheck(order.index(a), rtl)
                 if match:
                     if a not in fixed and b not in fixed:
                         match = _upright(z, a, b, match, evidence, detect)
