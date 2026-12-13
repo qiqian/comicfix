@@ -404,13 +404,14 @@ def check(root, app_class):
                 archive.writestr(name, originals[n % 2])
         with closing(Ledger(browse_state / "records.sqlite3")) as db:
             db.finish(browse_book, stamp(browse_book), digest(browse_book), "checked",
-                      Report(pages=4, review={"01.png": {}, "03.png": {}}))
+                      Report(pages=4, review={name: {} for name in body}))
         app = open_test(browse_state)
         panel = app.review
         started, resume_move = Event(), Event()
         try:
             wait(lambda: not panel.busy and panel.images and panel.inline.pages)
             ids = {r["name"]: r["id"] for r in panel.rows}
+            assert list(ids) == body and panel.current["name"] == body[0]
             panel.table.selection_set(str(ids["01.png"]))
             wait(lambda: not panel.busy and panel.inline.pages and panel.current["name"] == "01.png")
             window = compare()
@@ -440,7 +441,7 @@ def check(root, app_class):
                 assert window.arrows[-1].instate(["disabled"]) and window.arrows[1].instate(["!disabled"])
                 assert window.accept.instate(["!disabled"])
             with app.workspace.use() as db:
-                assert history.count(db, "inbox") == 2 and jobs.status(db) == (0, 0, "")
+                assert history.count(db, "inbox") == 4 and jobs.status(db) == (0, 0, "")
         finally:
             resume_move.set()
             app.close()
@@ -575,7 +576,7 @@ def check(root, app_class):
                     original_book = joined.read_bytes()
                     window = compare()
                     wait(lambda: not window.poll_id and not window.redraw)
-                    window.join_buttons[0, False].invoke()
+                    window.join_buttons[2, False].invoke()
                     wait(lambda: not window.redraw and window.confirm_button.instate(["!disabled"]))
                     window.confirm_button.invoke()
                     flush_confirmed()
@@ -778,7 +779,7 @@ def check(root, app_class):
 
                     with patch.object(spread, "preview_join", slow_detect):
                         assert window.auto_trim.get()
-                        window.join_buttons[0, False].invoke()
+                        window.join_buttons[2, False].invoke()
                         wait(lambda: started.is_set() and not window.redraw)
                         assert window.confirm_button.instate(["disabled"])
                         window.swap_button.invoke()
@@ -1076,7 +1077,7 @@ def check(root, app_class):
         with ZipFile(book, "w") as archive:
             for n in range(report.pages):
                 name = f"图{n:04}.png"
-                archive.writestr(name, originals[1 if n == 1117 else 0])
+                archive.writestr(name, originals[1 if n == 2 else 0])
                 report.review[name] = dict(guess=0, score=.5)
         report.review["图0555.png"]["lettering"] = {"kind": "conflict"}
         with closing(Ledger(long_state / "records.sqlite3")) as db:
@@ -1096,7 +1097,7 @@ def check(root, app_class):
                  and panel.images and panel.total == 1120)
             assert app.run.targets == [str(book)] and "已载入上次未完成" in app.run.status.get()
             assert app.run.start_button.instate(["!disabled"]) and not app.run.busy
-            assert panel.current["name"] == "图1119.png" and not panel.current["guess"]
+            assert panel.current["name"] == "图0000.png" and not panel.current["guess"]
             assert "待处理" in panel.headline.get() and compare().toggle_button.instate(["disabled"])
             assert_pending(1120)
             wait(lambda: not panel.inline.poll_id)
@@ -1104,25 +1105,25 @@ def check(root, app_class):
             with patch("comicfix.neighbors.read_neighbors", wraps=neighbors.read_neighbors) as read:
                 panel.inline.accept.invoke()
                 wait(lambda: not panel.busy and panel.images and panel.total == 1119)
-                assert panel.current["name"] == "图1118.png"
+                assert panel.current["name"] == "图0001.png"
                 assert_pending(1119)
                 window = compare()
                 rotate()
                 wait(lambda: not window.poll_id and not window.redraw)
                 check_dark_theme(app, window)
-                read.assert_called_once_with(book, "图1118.png", details=True)
-                assert [img.size for img in window.images] == [(15, 20), (20, 14), (14, 20)]
+                read.assert_called_once_with(book, "图0001.png", details=True)
+                assert [img.size for img in window.images] == [(14, 20), (20, 14), (15, 20)]
                 assert window.images[1] is panel.images[1] and "右 90°" in window.labels[1]
                 assert panel.preview_delta == 90 and len(window.photos) == 3
                 assert [int(c.grid_info()["column"]) for c in window.canvases] == [2, 1, 0]
                 original = book.read_bytes()
                 window.join_buttons[0, False].invoke()
-                assert window.spec["names"] == ["图1118.png", "图1117.png"]
+                assert window.spec["names"] == ["图0001.png", "图0000.png"]
                 assert window.spec["angles"] == [90, 0] and not window.spec["vertical"]
-                assert window.spread.size == (35, 20)
+                assert window.spread.size == (34, 20)
                 assert window.confirm_button.instate(["disabled"])
                 window.swap_button.invoke()
-                assert window.spec["names"] == ["图1117.png", "图1118.png"]
+                assert window.spec["names"] == ["图0000.png", "图0001.png"]
                 assert window.spec["angles"] == [0, 90]
                 window.axis_buttons[True].invoke()
                 assert window.spec["angles"] == [0, 90] and window.spec["vertical"]
@@ -1137,10 +1138,10 @@ def check(root, app_class):
                 for _ in range(3):
                     window.rotate_buttons[2].invoke()
                 window.join_buttons[2, True].invoke()
-                assert window.spec["names"] == ["图1118.png", "图1119.png"]
-                assert window.spec["angles"] == [90, 270] and window.spread.size == (20, 28)
+                assert window.spec["names"] == ["图0001.png", "图0002.png"]
+                assert window.spec["angles"] == [90, 270] and window.spread.size == (20, 29)
                 window.axis_buttons[False].invoke()
-                assert not window.spec["vertical"] and window.spread.size == (40, 14)
+                assert not window.spec["vertical"] and window.spread.size == (40, 15)
                 window.back()
                 assert window.angles == [90, 90, 270]
                 assert book.read_bytes() == original and panel.total == 1119
@@ -1151,10 +1152,10 @@ def check(root, app_class):
                 assert not panel.preview_delta and window.images[1].size == (14, 20)
                 assert window.angles == [90, 0, 270] and window.toggle_button.instate(["disabled"])
                 window.order_buttons[True].invoke()
-                read.assert_called_once_with(book, "图1118.png", details=True)
+                read.assert_called_once_with(book, "图0001.png", details=True)
             with patch("comicfix.neighbors.read_neighbors", side_effect=ValueError("无法确定 EPUB 的相邻页")):
                 panel.table.selection_set(panel.table.get_children()[1])
-                wait(lambda: not panel.busy and panel.images and panel.current["name"] == "图1117.png")
+                wait(lambda: not panel.busy and panel.images and panel.current["name"] == "图0002.png")
                 window = compare()
                 wait(lambda: not window.poll_id and not window.redraw)
                 assert "无法确定 EPUB 的相邻页" in window.messages[0] and len(window.photos) == 1
@@ -1181,7 +1182,7 @@ def check(root, app_class):
             wait(lambda: not popup.poll_id and not popup.redraw)
             popup.rotate_buttons[1].invoke()
             assert popup.angles[1] == 90 and not panel.preview_delta
-            popup.join_buttons[0, False].invoke()
+            popup.join_buttons[2, False].invoke()
             popup.win.tk.call(popup.win.protocol("WM_DELETE_WINDOW"))
             assert popup.win.winfo_exists() and popup.panes.winfo_manager() and popup.angles[1] == 90
             popup.close()
@@ -1192,7 +1193,7 @@ def check(root, app_class):
             wait(lambda: not panel.busy and not panel.live_running and panel.images and panel.total == 1120)
             assert "全库待处理 1120 页" in app.run.status.get()
             assert_pending(1120)
-            assert panel.current["name"] == "图1119.png"
+            assert panel.current["name"] == "图0000.png"
             first_id = panel.current["id"]
             assert len(panel.table.get_children()) >= 336
             rotate(3)
@@ -1202,23 +1203,24 @@ def check(root, app_class):
             assert [im.size for im in panel.images] == [(14, 20), (20, 14)]
             window = compare()
             wait(lambda: not window.poll_id and not window.redraw)
-            assert window.images[2] is None and "最后一页" in window.messages[2]
-            assert all(window.join_buttons[2, v].instate(["disabled"]) for v in (False, True))
+            assert window.images[0] is None and "第一页" in window.messages[0]
+            assert all(window.join_buttons[0, v].instate(["disabled"]) for v in (False, True))
+            assert window.images[2] and window.pages.names == (None, "图0000.png", "图0001.png")
             panel.table.yview_moveto(1)
             panel.load_more()  # 隐藏测试窗口时 Tk 不一定调用 yscrollcommand。
             wait(lambda: not panel.live_running and len(panel.table.get_children()) == 1120)
             assert panel.current["id"] == first_id and panel.preview_delta == 270
-            assert [row["name"] for row in panel.rows] == [f"图{n:04}.png" for n in reversed(range(1120))]
+            assert [row["name"] for row in panel.rows] == [f"图{n:04}.png" for n in range(1120)]
             assert all(panel.table.item(item, "values")[2] == "待处理" for item in panel.table.get_children())
             panel.table.selection_set(panel.table.get_children()[-1])
-            wait(lambda: not panel.busy and panel.images and panel.current["name"] == "图0000.png")
+            wait(lambda: not panel.busy and panel.images and panel.current["name"] == "图1119.png")
             assert panel.preview_delta == 0 and panel.inline.accept.instate(["!disabled"])
             assert window.images[1].size == (14, 20)
-            first_page = compare()
-            wait(lambda: not first_page.poll_id and not first_page.redraw)
-            assert first_page.images[0] is None and "第一页" in first_page.messages[0]
-            assert all(first_page.join_buttons[0, v].instate(["disabled"]) for v in (False, True))
-            assert first_page.images[2] and first_page.pages.names == (None, "图0000.png", "图0001.png")
+            last_page = compare()
+            wait(lambda: not last_page.poll_id and not last_page.redraw)
+            assert last_page.images[2] is None and "最后一页" in last_page.messages[2]
+            assert all(last_page.join_buttons[2, v].instate(["disabled"]) for v in (False, True))
+            assert last_page.images[0] and last_page.pages.names == ("图1118.png", "图1119.png", None)
             panel.first.invoke()
             wait(lambda: not panel.busy and panel.images and panel.current["id"] == first_id)
             panel.search.set("图00")
@@ -1241,12 +1243,12 @@ def check(root, app_class):
                 rotate()
                 assert panel.preview_delta == 90 and window.images[1].size == (20, 14)
                 panel.table.selection_set(panel.table.get_children()[2])
-                wait(lambda: not panel.busy and panel.images and panel.current["name"] == "图1117.png")
+                wait(lambda: not panel.busy and panel.images and panel.current["name"] == "图0002.png")
                 assert window.images[1].size == (15, 20) and not window.pages and not window.angles[1]
                 allow_read.set()
                 wait(lambda: not window.poll_id and not window.redraw)
-                assert window.pages.names == ("图1116.png", "图1117.png", "图1118.png")
-                assert window.images[1].size == (15, 20) and stale.result().names[1] == "图1118.png"
+                assert window.pages.names == ("图0001.png", "图0002.png", "图0003.png")
+                assert window.images[1].size == (15, 20) and stale.result().names[1] == "图0001.png"
                 reading.clear()
                 allow_read.clear()
                 panel.first.invoke()
@@ -1343,8 +1345,11 @@ def check(root, app_class):
             panel.open_edits()
             wait(lambda: not panel.busy and panel.images is not None and panel.total == 3)
             assert_pending(3)
-            assert [row["path"] for row in panel.rows] == [str(paths[0]), str(questions[1]), str(questions[0])]
-            assert panel.rows[0]["id"] > 0 and panel.rows[1]["id"] < panel.rows[2]["id"] < 0
+            assert [row["path"] for row in panel.rows] == [str(questions[0]), str(questions[1]), str(paths[0])]
+            assert panel.rows[2]["id"] > 0 and panel.rows[1]["id"] < panel.rows[0]["id"] < 0
+            assert panel.current["path"] == str(questions[0])
+            panel.table.selection_set(panel.table.get_children()[2])
+            wait(lambda: not panel.busy and panel.images and panel.current["path"] == str(paths[0]))
             assert panel.mode.get() == "待处理"
             assert app.run.busy
             assert [im.size for im in panel.images] == [(10, 20), (20, 10)]
@@ -1360,15 +1365,16 @@ def check(root, app_class):
             panel.reset_filter()
             wait(lambda: not panel.busy and panel.images and panel.total == 3)
             assert not panel.preview_delta
+            panel.table.selection_set(panel.table.get_children()[2])
+            wait(lambda: not panel.busy and panel.images and panel.current["path"] == str(paths[0]))
             window.toggle_button.invoke()
             assert window.angles[1] == 270 and not panel.display_angle()
             window.accept.invoke()
             wait(lambda: writing.is_set() and not panel.busy and panel.images and panel.total == 2)
             assert "剩余 1 项" in app.job_text.get()
             assert_pending(2)
-            assert panel.current["path"] == str(questions[1])
-            panel.table.selection_set(panel.table.get_children()[1])
-            wait(lambda: not panel.busy and panel.images and panel.current["path"] == str(questions[0]))
+            # 最后一项处理完，从最早扫描的书开始，不从末尾倒着走。
+            assert panel.current["path"] == str(questions[0])
             with Image.open(paths[0]) as saved, Image.open(BytesIO(raw)) as original:
                 assert saved.size == (20, 10)
                 assert saved.tobytes() == original.rotate(-90, expand=True).tobytes()
@@ -1400,8 +1406,7 @@ def check(root, app_class):
             panel.open_edits()
             wait(lambda: not panel.busy and panel.images is not None and panel.total == 2)
             assert_pending(2)
-            panel.table.selection_set(panel.table.get_children()[1])
-            wait(lambda: not panel.busy and panel.images and panel.current["path"] == str(questions[0]))
+            assert panel.current["path"] == str(questions[0])
             assert "建议" in window.labels[1]
             assert window.accept["text"] == "接受"
             window.accept.invoke()

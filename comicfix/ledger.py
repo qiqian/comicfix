@@ -11,7 +11,7 @@ import secrets
 import sqlite3
 from datetime import datetime, timezone
 
-from . import pairscan
+from . import inbox_order, pairscan
 from .pages import Report
 from .vision import MODEL_VERSION, Decision, advice
 
@@ -266,6 +266,7 @@ class Ledger:
                 self.conn.execute("PRAGMA user_version=1")
 
         pairscan.install(self.conn)
+        inbox_order.install(self.conn)
 
     def close(self):
         self.conn.close()
@@ -416,6 +417,9 @@ class Ledger:
                     pairscan.invalidate_page(self.conn, pk, item["name"])
                     if item.get("removed"):
                         pairscan.invalidate_page(self.conn, pk, item["removed"])
+                        # 正文保留较早页。其余页的相对位置不变，排序用的序号允许有空隙。
+                        self.conn.execute("DELETE FROM page_order WHERE path_key=? AND name=?",
+                                          (pk, item["removed"]))
                     if "trim_edit" not in item:
                         self.conn.execute("DELETE FROM questions WHERE path_key=? AND name=?", (pk, item["name"]))
                         if item.get("join_info"):
@@ -459,7 +463,7 @@ class Ledger:
                 self._questions(pk, report.review, report.model, time)
             elif not prior or prior[0] != sha:
                 self.conn.execute("DELETE FROM pair_scans WHERE path_key=?", (pk,))
-                for table in ("pair_rejections", "pair_alternatives", "pair_unchecked", "rescan_pages"):
+                for table in ("pair_rejections", "pair_alternatives", "pair_unchecked", "rescan_pages", "page_order"):
                     self.conn.execute(f"DELETE FROM {table} WHERE path_key=?", (pk,))
                 self.conn.execute("DELETE FROM questions WHERE path_key=?", (pk,))
                 if report:
@@ -491,6 +495,7 @@ class Ledger:
                                       "VALUES (?,?,?,?,?,?)",
                                       (str(path), "manual" if manual else action, original or sha, sha,
                                        str(backup) if backup else None, time)).lastrowid
+            self.conn.execute("INSERT OR IGNORE INTO book_order VALUES(?,?)", (pk, event))
             # 无持久备份的提交也必须登记每页的增量和相对首次原向的累计角度。
             if backup is not None and report:
                 details = {item["name"]: item for item in items} if manual else report.turned

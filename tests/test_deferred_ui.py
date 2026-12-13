@@ -13,7 +13,7 @@ from zipfile import ZipFile
 from PIL import Image
 
 import desktop
-from comicfix import history, jobs
+from comicfix import history, jobs, pairscan, spread
 from comicfix.ledger import Workspace, stamp
 from comicfix.pages import Report
 from comicfix.vision import digest
@@ -80,25 +80,105 @@ class DeferredUI(TestCase):
         if not self.app.closed:
             self.app.close()
             self.wait(lambda: self.app.closed)
+        # 关闭窗口无需等待在途预览，销毁临时书前要让线程释放文件和 Tk 引用。
+        self.app.review.neighbor_pool.shutdown(wait=True)
+        self.app.review.index_pool.shutdown(wait=True)
+        self.app.review.pool.shutdown(wait=True)
+        import gc
+        gc.collect()
 
     def confirm_join(self, count):
-        self.pages.join_buttons[0, False].invoke()
+        self.pages.join_buttons[2, False].invoke()
         self.wait(lambda: self.pages.confirm_button.instate(["!disabled"]))
         self.pages.confirm_button.invoke()
         self.wait(lambda: self.app.queued_jobs == count and self.pages.pages and not self.app.review.busy)
         self.assertIn("等同书待办", self.app.job_text.get())
         self.assertEqual(digest(self.book), self.original)
 
+    def another_book(self):
+        book = self.book.with_name("A.cbz")
+        book.write_bytes(self.book.read_bytes())
+        with self.app.workspace.use() as db:
+            db.finish(book, stamp(book), digest(book), "checked",
+                      Report(pages=5, review={f"{i}.png": {} for i in range(5)}))
+        return book
+
+    def test_legacy_book_waits_for_order_without_blocking_review(self):
+        panel = self.app.review
+        book = self.another_book()
+        started, resume = Event(), Event()
+        real_order = spread._order
+
+        def paused(*args):
+            started.set()
+            self.assertTrue(resume.wait(6))
+            return real_order(*args)
+
+        with patch.object(spread, "_order", paused):
+            try:
+                panel.load()
+                self.wait(lambda: started.is_set() and not panel.busy and panel.images)
+                self.assertEqual(panel.total, 10)
+                self.assertEqual([r["path"] for r in panel.rows], [str(self.book)] * 5)
+                self.assertIn("整理页序", panel.info.get())
+                self.pages.accept.invoke()
+                self.wait(lambda: not panel.busy and panel.images and panel.current["name"] == "1.png")
+                panel.turn(90)
+            finally:
+                resume.set()
+            self.wait(lambda: not panel.live_running and len(panel.rows) == 9)
+        self.assertEqual([r["path"] for r in panel.rows], [str(self.book)] * 4 + [str(book)] * 5)
+        self.assertEqual([r["name"] for r in panel.rows[-5:]], [f"{i}.png" for i in range(5)])
+        self.assertEqual(panel.current["name"], "1.png")
+        self.assertEqual(panel.preview_delta, 90)
+
+    def test_retries_old_book_on_unlock(self):
+        panel = self.app.review
+        book = self.another_book()
+        with self.app.workspace.book(book):
+            panel.load()
+            self.wait(lambda: not panel.busy and panel.total == 10)
+            self.assertIn("整理页序", panel.info.get())
+            self.assertEqual(len(panel.rows), 5)
+        self.wait(lambda: not panel.live_running and len(panel.rows) == 10
+                  and not any(r["order_missing"] for r in panel.rows))
+        self.assertEqual([r["name"] for r in panel.rows[-5:]], [f"{i}.png" for i in range(5)])
+
+    def test_released_single_pages_not_skipped_after_dismiss_or_turn(self):
+        panel = self.app.review
+        proposals = [dict(first=f"{i}.png", second=f"{i+1}.png", score=.8+i*.05,
+                          angles=[0, 0], vertical=False, names=[f"{i+1}.png", f"{i}.png"], reason="测试")
+                     for i in (0, 2)]
+        with self.app.workspace.use() as db, db.guard, db.conn:
+            pairscan._activate(db, panel.current["path_key"], proposals)
+        panel.load()
+        self.wait(lambda: not panel.busy and panel.total == 3 and self.pages.pages)
+        self.assertEqual(panel.current["pair"], proposals[0])
+        self.pages.dismiss_button.invoke()
+        self.wait(lambda: not panel.busy and panel.total == 4 and self.pages.pages)
+        for i in range(2):
+            self.assertEqual(panel.current["name"], f"{i}.png")
+            self.assertIsNone(panel.current["pair"])
+            self.pages.accept.invoke()
+            self.wait(lambda: not panel.busy and self.pages.pages)
+        self.assertEqual(panel.current["pair"], proposals[1])
+        panel.turn(90)
+        self.pages.accept.invoke()
+        self.wait(lambda: not panel.busy and self.pages.pages and self.app.queued_jobs)
+        self.assertEqual(panel.current["name"], "3.png")
+        self.assertEqual(panel.total, 2)
+
     def test_preview_collapses_queued_pair_but_allows_next_pair(self):
+        self.assertEqual(self.pages.pages.names, (None, "0.png", "1.png"))
         self.confirm_join(1)
-        self.assertEqual(self.pages.pages.names, ("1.png", "2.png", "3.png"))
-        self.assertEqual(self.pages.images[2].size, (40, 30))
-        self.assertEqual(self.pages.images[2].getpixel((0, 0))[0], 4)
-        self.assertTrue(self.pages.join_buttons[2, False].instate(["disabled"]))
-        self.assertTrue(self.pages.join_buttons[0, False].instate(["!disabled"]))
-        self.pages.move(-1)
+        self.assertEqual(self.pages.pages.names, ("0.png", "2.png", "3.png"))
+        self.assertEqual(self.pages.images[0].size, (40, 30))
+        self.assertEqual(self.pages.images[0].getpixel((0, 0))[0], 1)
+        self.assertTrue(self.pages.join_buttons[0, False].instate(["disabled"]))
+        self.assertTrue(self.pages.join_buttons[2, False].instate(["!disabled"]))
+        self.pages.move(1)
         self.wait(lambda: not self.pages.move_future)
-        self.assertEqual(self.pages.pages.names, ("2.png", "3.png", None))
+        self.assertEqual(self.pages.pages.names, (None, "0.png", "2.png"))
         self.assertTrue(self.pages.rotate_buttons[1].instate(["disabled"]))
         self.assertTrue(all(b.instate(["disabled"]) for b in self.pages.join_buttons.values()))
         self.pages.move(0)
@@ -111,7 +191,7 @@ class DeferredUI(TestCase):
             self.assertEqual(history.count(db, "joined"), 2)
             self.assertEqual(history.count(db, "kept"), 1)
         with ZipFile(self.book) as z:
-            self.assertEqual(z.namelist(), ["0.png", "1.png", "3.png"])
+            self.assertEqual(z.namelist(), ["0.png", "2.png", "4.png"])
 
     def test_stop_waits_for_scan_and_write_before_closing(self):
         self.confirm_join(1)

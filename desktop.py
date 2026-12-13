@@ -15,7 +15,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from comicfix import HOME, LIBRARY, PROJECT
-from comicfix import history, jobs, neighbors, precheck, spread, theme
+from comicfix import history, inbox_order, jobs, neighbors, precheck, spread, theme
 from comicfix.ledger import Workspace, key, stamp
 from comicfix.pages import PACKAGES
 from comicfix.review_bridge import Bridge
@@ -135,7 +135,8 @@ def job_counts(db):
 
 
 def history_task(workspace, mode, search, limit, action=None,
-                 edit_id=None, angle=None, focus=None, wake=None, *, join_spec=None, neighbor=None, turn_row=None):
+                 edit_id=None, angle=None, focus=None, wake=None, *, join_spec=None, neighbor=None, turn_row=None,
+                 anchor=None):
     # 保存操作只需短暂持有数据库锁。耗时的整本复制和校验交给写回线程。
     with workspace.use() as db, db.guard:
         if action in ("join", "trim"):
@@ -158,13 +159,16 @@ def history_task(workspace, mode, search, limit, action=None,
             history.dismiss_pair(db, edit_id)
         elif action == "undo":
             history.accept(db, edit_id, False)
-        pending = history.count(db, "inbox")
-        full = pending if mode == "inbox" else history.count(db, mode)
-        total = history.count(db, mode, search) if search.strip() else full
-        if focus is not None and total > limit:
-            # 新条目插到当前页前方时，延长连续列表，保证正在看的页面仍在列表内。
-            limit = max(limit, history.position(db, focus, mode, search) + 1)
-        rows = history.records(db, mode, search, limit, 0)
+        if mode == "inbox":
+            rows, total = history.inbox(db, search, limit, focus, anchor)
+            full = pending = history.count(db, "inbox") if search.strip() else total
+        else:
+            pending = history.count(db, "inbox")
+            full = history.count(db, mode)
+            total = history.count(db, mode, search) if search.strip() else full
+            if focus is not None and total > limit:
+                limit = max(limit, history.position(db, focus, mode, search) + 1)
+            rows = history.records(db, mode, search, limit, 0)
         return rows, total, pending, full, job_counts(db), precheck.waiting(db)
 
 
@@ -1181,7 +1185,10 @@ class Review:
         self.root = app.root
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.order_saves = set()
-        self.index_pool = ThreadPoolExecutor(max_workers=1)
+        # 旧库补正文顺序时，仍可独立查询正在预览的 EPUB 页码。
+        self.index_pool = ThreadPoolExecutor(max_workers=2)
+        self.order_future = None
+        self.order_skipped = set()
         self.neighbor_pool = ThreadPoolExecutor(max_workers=1)
         self.neighbor_window = None
         self.trim_window = None
@@ -1368,6 +1375,61 @@ class Review:
                 and self.table.yview()[1] >= .92 and self.limit <= len(self.rows)):
             self.limit = len(self.rows) + max(CHUNK, len(self.rows) // 4)
             self.refresh_live()
+
+    def prepare_order(self):
+        """旧库首次打开待处理时按书补页序。不要占用读图和保存操作的线程。"""
+        workspace = self.app.workspace
+        changed = Event()
+        self.order_skipped = skipped = set()
+        busy = []
+
+        def skip(pk):
+            lock = workspace.book(pk)
+            if lock.locked():
+                busy.append(lock)
+                return
+            skipped.add(pk)
+            changed.set()
+
+        def read():
+            with workspace.use() as db:
+                while not self.app.closing:
+                    busy.clear()
+                    inbox_order.backfill(db, stopped=lambda: self.app.closing,
+                                         book_lock=workspace.book, on_book=changed.set, on_skip=skip)
+                    if not busy:
+                        return
+                    # 扫描或写回占用的卷留到解锁后再补；等待期间不读库，也不持有书锁。
+                    while not self.app.closing and all(lock.locked() for lock in busy):
+                        time.sleep(.2)
+
+        self.order_future = future = self.index_pool.submit(read)
+
+        def update():
+            if self.app.closing or future is not self.order_future:
+                return
+            if future.done():
+                self.refresh_live()
+            else:
+                if changed.is_set():
+                    changed.clear()
+                    self.refresh_live()
+                self.root.after(400, update)
+        self.root.after(60, update)
+
+    def ordered_prefix(self, rows, focus):
+        # 先看已经排好的卷，其余卷依次追加。忙碌卷要等解锁，确实无法读取的仍列出。
+        for i, row in enumerate(rows):
+            if not row["order_missing"] or row["path_key"] in self.order_skipped:
+                continue
+            if self.order_future is None:
+                self.prepare_order()
+            while i and rows[i-1]["path_key"] == row["path_key"]:
+                i -= 1
+            if focus is None or not any(r["id"] == focus for r in rows[i:]):
+                return rows[:i]
+            break  # 不能因为后台补页序而移除正在试转、拼接的条目。
+        return rows
 
     def comparison_labels(self, question, guess=0):
         self.captions[0].set("原图")
@@ -1661,13 +1723,14 @@ class Review:
         mode = MODES[self.mode.get()]
         inbox = mode == "inbox"
         focus = edit if live or action == "trim" else None
+        # 当前条目消失后，按原书的正文位置续看。不沿用旧列表的下一条 ID，
+        # 否则会越过刚从配对中恢复的方向建议，或在 AI 同时移除条目时跳页。
+        anchor = self.current.get("inbox_key") if inbox and self.current and (action or live) else None
         # 去白边直接更新已有拼接记录，保留正在查看的列表及筛选。
         writing = action in ("repair", "confirm", "join", "pair_turn")
         turn_row = (history.focus_pair(self.current, turn_name or self.current["name"])
                     if action == "pair_turn" else None)
-        removes = (((action in ("accept", "dismiss_pair") or writing) and inbox) or
-                   (action == "undo" and mode in ("accepted", "kept")))
-        if removes and index+1 < len(self.rows):
+        if action == "undo" and mode in ("accepted", "kept") and index+1 < len(self.rows):
             focus = self.rows[index+1]["id"]
         join_spec = None
         if join:
@@ -1680,6 +1743,10 @@ class Review:
         if writing and not inbox:
             mode, query, index = "inbox", "", 0
         limit = self.limit
+        if not (live or action) and self.order_future and self.order_future.done():
+            self.order_future = None  # 主动刷新时可以再试一次之前被占用的书。
+            self.order_skipped.clear()
+        preparing = mode == "inbox" and (not self.order_future or not self.order_future.done())
         if not live:
             self.notice.set("正在保存操作…" if action else "正在读取修改记录…")
 
@@ -1687,6 +1754,10 @@ class Review:
             rows, total, pending, full, queue_status, waiting = result
             self.app.show_pending(pending, waiting)
             self.app.show_jobs(queue_status)
+            loaded = len(rows)
+            if preparing and not self.app.closing:
+                rows = self.ordered_prefix(rows, focus)
+            sorting = len(rows) < loaded
             if writing and not inbox and not self.requested:
                 self.mode.set("待处理")
                 self.query = ""
@@ -1694,7 +1765,11 @@ class Review:
             summary = f"待处理 {pending}" if mode == "inbox" else f"全部 {full}"
             if query:
                 summary += f"  ·  筛选后 {total}"
-            if total > len(rows):
+            if sorting:
+                summary += "  ·  正在整理页序"
+            elif mode == "inbox" and any(row["order_missing"] for row in rows):
+                summary += "  ·  部分页序未取得"
+            elif total > len(rows):
                 summary += f"  ·  已加载 {len(rows)}"
             self.info.set(summary)
             self.first.configure(state="normal" if total else "disabled")
@@ -1721,12 +1796,22 @@ class Review:
             self.deferred_list = False
             old = {r["id"]: r for r in self.rows}
             top = round(self.table.yview()[0] * len(self.rows))
-            anchor = self.rows[top]["id"] if top < len(self.rows) else None
+            top_id = self.rows[top]["id"] if top < len(self.rows) else None
             self.rows, self.total = rows, total
             self.limit = max(self.limit, len(rows))
             fallback = min(index, len(rows)-1) if action or live else 0
             positions = {r["id"]: i for i, r in enumerate(rows)}
-            index_in_list = positions.get(focus, fallback)
+            if mode == "inbox":
+                index_in_list = history.inbox_index(rows, focus, anchor)
+                if anchor and self.current.get("pair") and focus not in positions:
+                    # 递补配对有可能从原配对的前一页开始，优先留在原来这两页附近。
+                    members = self.current["name"], self.current["partner"]
+                    index_in_list = next((i for i, row in enumerate(rows)
+                                          if row["path_key"] == self.current["path_key"]
+                                          and (row["name"] in members or row.get("partner") in members)),
+                                         index_in_list)
+            else:
+                index_in_list = positions.get(focus, fallback)
             same = (live and rows and self.current and self.images and
                     all(self.current.get(k) == rows[index_in_list].get(k) for k in
                         ("id", "accepted_at", "replaced_by", "name", "path", "angle", "total",
@@ -1791,14 +1876,18 @@ class Review:
                     self.buttons(True)
                 self.table.selection_set(selected)
                 self.table.focus(selected)
-                if live and anchor in positions:
-                    self.table.yview_moveto(positions[anchor] / len(rows))
+                if live and keep and top_id in positions:
+                    self.table.yview_moveto(positions[top_id] / len(rows))
                 else:
                     if not action:
                         self.table.yview_moveto(0)
                     self.table.see(selected)
                 if not keep:
                     self.select(trial=trial)
+            elif sorting:
+                self.headline.set("正在按阅读顺序整理待办…")
+                self.details.set("先显示最早扫描的书，按正文页序逐卷加载。")
+                self.notice.set("只读取书内目录和正文引用，不重新检测漫画。")
             else:
                 self.captions[1].set("修改后")
                 empty = {"inbox": "目前没有待处理的页面",
@@ -1817,7 +1906,8 @@ class Review:
 
         def fetch():
             return history_task(self.app.workspace, mode, query, limit, action, edit, angle,
-                                focus, self.app.worker.wake, join_spec=join_spec, neighbor=neighbor, turn_row=turn_row)
+                                focus, self.app.worker.wake, join_spec=join_spec, neighbor=neighbor,
+                                turn_row=turn_row, anchor=anchor)
         if not live:
             self.task(fetch, display, saving=bool(action))
             return
@@ -2390,6 +2480,7 @@ class App:
 
     def wait_for_close(self):
         if (self.run.busy or self.review.busy or self.review.live_running or self.review.order_saves
+                or (self.review.order_future and not self.review.order_future.done())
                 or not self.restore.done()
                 or (self.bridge and self.bridge.is_alive())
                 or (self.transfer_future and not self.transfer_future.done())

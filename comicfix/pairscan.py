@@ -6,7 +6,7 @@ import json
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from . import pairmodel
+from . import inbox_order, pairmodel
 from .pages import PACKAGES
 from .vision import advice
 
@@ -28,6 +28,7 @@ class Result:
     quiet: int = 0
     published: int = 0
     combined: int = 0
+    order: list[str] | None = None
 
 
 def install(conn):
@@ -121,12 +122,16 @@ def publish(db, pk, result, *, preserve=False):
         conn.execute("DELETE FROM pair_unchecked WHERE path_key=?", (pk,))
         conn.executemany("INSERT INTO pair_unchecked VALUES(?,?)", ((pk, n) for n in unchecked))
     if result.unavailable:
+        if result.order is not None:
+            inbox_order.publish(conn, pk, result.order)
         return 0
     # 只刷新本书的配对建议。过期的取图令牌不能提交给其他建议。
     if not preserve:
         conn.execute("""DELETE FROM questions WHERE path_key=? AND pair_info IS NOT NULL
             AND precheck='waiting' AND review_until<=unixepoch() AND review_sending=0""", (pk,))
     result.published = _activate(db, pk, result.matches)
+    if result.order is not None:
+        inbox_order.publish(conn, pk, result.order)
     result.combined = conn.execute('''SELECT count(*) FROM questions q WHERE q.path_key=?
         AND q.pair_info IS NULL AND q.confirmed_at IS NULL AND EXISTS(
             SELECT 1 FROM questions p WHERE p.path_key=q.path_key AND q.name IN (p.pair_anchor,p.partner))
@@ -369,7 +374,7 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
             order = _order(z, epub, metadata=metadata)
         except (ET.ParseError, UnicodeError, ValueError) as exc:
             stage(f"无法核实正文页序，跳过拼接检测，保留方向候选。{exc}")
-            return Result(sha, True if pinned is None else pinned, "页序不可用", [], unavailable=True)
+            return Result(sha, True if pinned is None else pinned, "页序不可用", [], unavailable=True, order=[])
         declared = ({"rtl": True, "ltr": False}.get(metadata.get("direction")) if epub
                     else _comic_direction(z))
         counts = Counter(order)
@@ -407,7 +412,7 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
 
         rtl, why = _direction(pinned, declared, previous, edges, compare)
         label = "从右往左" if rtl else "从左往右"
-        result = Result(sha, rtl, why, [], unavailable=not order)
+        result = Result(sha, rtl, why, [], unavailable=not order, order=order)
         result.covered = {n for i, n in enumerate(order) if n in valid and len(order) >= 2
                           and (i == 0 or order[i-1] in valid)
                           and (i+1 == len(order) or order[i+1] in valid)}

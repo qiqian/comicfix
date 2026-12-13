@@ -1,5 +1,6 @@
 """待查看列表和单页修复。接受只改变查看状态，不影响内容去重。"""
 
+from bisect import bisect_left
 from datetime import datetime
 from contextlib import ExitStack
 import json
@@ -8,7 +9,7 @@ import tempfile
 
 from .engine import Engine, _copy, _link, _unchanged, selection
 from .ledger import Ledger, now, stamp, key, serialized
-from .pages import Report, render
+from .pages import PACKAGES, Report, render
 from .viewer import read_page
 
 
@@ -139,8 +140,92 @@ def focus_pair(row, name):
     return dict(row, name=name, partner=row["name"])
 
 
+def _decode(record, mode):
+    row = dict(record)
+    row["pair"] = json.loads(row["pair_info"]) if row.get("pair_info") else None
+    if row["pair"]:
+        turns = ((row["name"], row.pop("anchor_turn")), (row["partner"], row.pop("partner_turn")))
+        row["single_turns"] = {name: angle for name, angle in turns if angle}
+    if mode in ("important", "optional", "kept"):
+        row["guess"] = row["suggestion"]
+    row["time"] = datetime.fromisoformat(row["recorded_at"]).astimezone().strftime("%Y-%m-%d %H:%M")
+    return row
+
+
+def _inbox_question(row, term):
+    # review 直接查询保留原始判断。列表只显示已核验的建议角度。
+    row["guess"] = row["suggestion"]
+    if row["pair"] and term and term not in row["name"].casefold() and term in row["partner"].casefold():
+        return focus_pair(row, row["partner"])
+    return row
+
+
+UNKNOWN_PAGE = 2**63 - 1
+
+
+def _inbox_index(keys, focus, anchor):
+    if focus is not None:
+        for i, entry in enumerate(keys):
+            if entry[3] == focus:
+                return i
+    if anchor is None or not keys:
+        return 0
+    # 解除配对后同页可能恢复为另一个 ID。书内页序未知时才需要用旧 ID 区分各行。
+    target = anchor if anchor[2] == UNKNOWN_PAGE else anchor[:3]
+    index = bisect_left(keys, target)
+    # 最后一条处理完后，从剩余最早的书继续，避免一路倒着翻。
+    return index if index < len(keys) else 0
+
+
+def inbox_index(rows, focus, anchor):
+    """定位已加载的界面行，与分页时决定加载范围使用同一套规则。"""
+    return _inbox_index([row["inbox_key"] for row in rows], focus, anchor)
+
+
+@serialized
+def inbox(db: Ledger, search="", limit=100, focus=None, anchor=None, *, offset=0):
+    """窗口按首次扫描和书内页序混排两类待办，返回当前页及筛选后的总数。"""
+    pending, args = _filter("pending", search)
+    review, extra = _filter("review", search)
+    # 先只取排序键，不让下方包含历史版本、配对、转向等信息的详细查询遍历所有候选。
+    # review_candidates.name 是按正文顺序选出的配对锚点，搜索伙伴时也不变。
+    query = f"""WITH matches(path_key, name, id) AS (
+                    SELECT e.path_key,e.name,e.id {_EDITS} WHERE {pending}
+                    UNION ALL
+                    SELECT e.path_key,e.name,-e.id {_QUESTIONS} WHERE {review})
+                SELECT coalesce(b.first_scan,?),m.path_key,coalesce(p.ordinal,?),m.id,p.path_key IS NULL
+                FROM matches m LEFT JOIN book_order b ON b.path_key=m.path_key
+                  LEFT JOIN page_order p ON p.path_key=m.path_key AND p.name=m.name
+                ORDER BY 1,2,3,4"""
+    keys = [tuple(r) for r in db.conn.execute(query, (*args, *extra, UNKNOWN_PAGE, UNKNOWN_PAGE))]
+    offset = max(offset, 0)
+    end = len(keys) if limit < 0 else offset + limit
+    if end < len(keys) and (focus is not None or anchor is not None):
+        end = max(end, _inbox_index(keys, focus, anchor) + 1)
+    selected = keys[offset:end]
+    by_id = {}
+    term = search.strip().casefold()
+    for question, source in ((False, _SELECT), (True, _QUESTION_SELECT)):
+        ids = [abs(k[3]) for k in selected if (k[3] < 0) == question]
+        if not ids:
+            continue
+        # 一次绑定 ID 数组，避免分块查询或过长的 IN 参数列表。
+        sql = source + " WHERE e.id IN (SELECT value FROM json_each(?))"
+        for record in db.conn.execute(sql, (json.dumps(ids),)):
+            row = _decode(record, "review" if question else "pending")
+            by_id[row["id"]] = _inbox_question(row, term) if question else row
+    rows = []
+    for entry in selected:
+        row = by_id[entry[3]]
+        row["inbox_key"] = entry[:4]
+        row["order_missing"] = bool(entry[4]) and Path(row["path"]).suffix.lower() in PACKAGES
+        rows.append(row)
+    return rows, len(keys)
+
+
 @serialized
 def records(db: Ledger, mode="pending", search="", limit=100, offset=0) -> list[dict]:
+    """历史及旧接口保持按记录 ID 倒序，桌面待处理列表使用 inbox。"""
     if mode in _INBOX_MODES:
         rows = []
         offset = max(0, offset)
@@ -154,13 +239,8 @@ def records(db: Ledger, mode="pending", search="", limit=100, offset=0) -> list[
                     continue
             chunk = records(db, part, search, limit, offset)
             if part == "review":
-                # review 直接查询保留原始判断。列表只显示已核验的建议角度。
                 term = search.strip().casefold()
-                for i, row in enumerate(chunk):
-                    row["guess"] = row["suggestion"]
-                    if (row.get("pair") and term and term not in row["name"].casefold()
-                            and term in row["partner"].casefold()):
-                        chunk[i] = focus_pair(row, row["partner"])
+                chunk = [_inbox_question(row, term) for row in chunk]
             rows.extend(chunk)
             offset = 0
             if limit > 0:
@@ -169,18 +249,7 @@ def records(db: Ledger, mode="pending", search="", limit=100, offset=0) -> list[
     where, values = _filter(mode, search)
     source = _QUESTION_SELECT if mode in _QUESTION_MODES else _SELECT
     query = source + " WHERE " + where + " ORDER BY e.id DESC LIMIT ? OFFSET ?"
-    result = []
-    for record in db.conn.execute(query, (*values, limit, offset)):
-        row = dict(record)
-        row["pair"] = json.loads(row["pair_info"]) if row.get("pair_info") else None
-        if row["pair"]:
-            turns = ((row["name"], row.pop("anchor_turn")), (row["partner"], row.pop("partner_turn")))
-            row["single_turns"] = {name: angle for name, angle in turns if angle}
-        if mode in ("important", "optional", "kept"):
-            row["guess"] = row["suggestion"]
-        row["time"] = datetime.fromisoformat(row["recorded_at"]).astimezone().strftime("%Y-%m-%d %H:%M")
-        result.append(row)
-    return result
+    return [_decode(record, mode) for record in db.conn.execute(query, (*values, limit, offset))]
 
 
 def _question_file(row):
