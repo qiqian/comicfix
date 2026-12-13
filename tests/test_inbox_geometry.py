@@ -90,6 +90,45 @@ class InboxGeometryTests(TestCase):
         self.open_pages(144, "529x222")
         self.check_pages()
 
+    def test_manual_check_actions_follow_the_visible_page(self):
+        self.open_pages(144, "529x222")
+        pages = self.inline
+        row = self.review.current
+        row.update(path="test.cbz", review_stage="manual", guess=0,
+                   review_reason="检查拼接 · 可能横拼，左侧人物跨出分格")
+        self.review.initial_angle.return_value = self.review.display_angle.return_value = 0
+        pages.angles[1] = 0
+        pages.update_controls()
+        self.check_controls(pages.accept, *pages.join_buttons.values())
+        self.assertFalse(pages.toggle_button.winfo_ismapped())
+        self.assertEqual(pages.accept["text"], "不拼接·保留原向")
+        self.assertEqual(desktop.review_evidence(row), "左侧人物跨出分格")
+        self.assertEqual(pages.join_buttons[2, False]["text"], "预览横拼")
+        pages.join_buttons[2, False].invoke()
+        self.assertEqual(pages.spec["names"], ["3.png", "2.png"])
+        self.submit.assert_not_called()
+        pages.discard_button.invoke()
+        pages.accept.invoke()
+        self.review.modify.assert_called_once_with("accept")
+        self.review.modify.reset_mock()
+        self.review.display_angle.return_value = pages.angles[1] = 90
+        pages.update_controls()
+        self.check_controls(pages.accept, pages.toggle_button)
+        self.assertEqual(pages.accept["text"], "不拼接·接受转向")
+        self.assertEqual(pages.join_buttons[2, True]["text"], "预览纵拼")
+        self.assertEqual(pages.join_buttons[2, False]["text"], "横向拼接")
+        pages.accept.invoke()
+        self.review.modify.assert_called_once_with("confirm", 90)
+        row["review_reason"] = "上下两种方向均无文字可核对"
+        self.review.display_angle.return_value = pages.angles[1] = 0
+        pages.update_controls()
+        self.assertEqual(pages.accept["text"], "保留原向")
+        self.assertIn("待判断", pages.labels[1])
+        row.update(review_stage="", review_reason="")
+        pages.update_controls()
+        self.check_pages()
+        self.assertEqual(pages.accept["text"], "接受")
+
     def test_toggle_long_labels_at_same_width(self):
         self.open_pages(192, "779x404")
         self.check_pages()

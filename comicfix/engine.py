@@ -222,6 +222,7 @@ class Engine:
                     return None
                 result = pairscan.scan(self.db, path, source, original, report, cache, stage,
                                        lambda: _check_stop(stop), detect=self.detector)
+                result.revisit_isolated = explicit
                 _check_stop(stop)
                 _unchanged(path, signature)
                 return result

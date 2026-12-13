@@ -33,8 +33,14 @@ _ELIGIBLE = """
       AND NOT EXISTS(SELECT 1 FROM repair_queue j WHERE j.path_key=q.path_key
                      AND (q.name IN (j.name,j.partner) OR q.partner IN (j.name,j.partner)))
 """
+# 旧库可从同一内容版本的完整扫描计数确认单图。页序失败时不放宽，
+# EPUB 还要有严格正文检查的成功记录，复核取图不额外打开书脊文档。
 _CANDIDATES = """
-    SELECT q.id,q.name,q.path_key,q.review_token,q.spread_edit,q.partner,q.pair_info,q.pair_checked,
+    SELECT q.id,q.name,q.path_key,q.review_token,q.spread_edit,q.partner,q.pair_info,
+           q.pair_checked OR (q.pair_info IS NULL AND q.spread_edit IS NULL
+               AND (SELECT pages FROM results r WHERE r.sha256=f.sha256)=1
+               AND coalesce((SELECT s.available FROM pair_scans s WHERE s.path_key=q.path_key
+                   AND s.sha256=f.sha256), lower(substr(f.path,-5))<>'.epub')) AS pair_checked,
            f.path,f.stamp AS current_stamp,
            f.sha256 AS current_sha
 """ + _ELIGIBLE
@@ -382,7 +388,7 @@ def _validate_decisions(decisions):
 
 
 def _recommendation(d, layout_only, pair_checked=False):
-    # 仅本页已完成邻页检测时，整页或半页大图本身才不再触发人工复核。
+    # 已完成邻页检测或已核实没有邻页，整页或半页大图本身不再触发人工复核。
     layout = d.get("layout", "unclear")
     join = d.get("join", "unclear")
     clear = layout in ("panels", "blank") or (

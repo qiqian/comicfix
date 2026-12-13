@@ -91,6 +91,34 @@ class ReviewQualityTests(TestCase):
         detector.reader.return_value = dict(kind="heading", angle=180, score=.99)
         self.assertEqual(detector(page).angle, 180)
 
+    def test_wordless_flip_requires_independent_support_even_for_preview(self):
+        page = Image.new("RGB", (400, 600), "white")
+        detector = Detector.__new__(Detector)
+        detector.visual = Mock()
+        strong = (.05, .05, .85, .05)
+        for score, check, doc in ((.95, .94, (.24, .13, .50, .13)),
+                                  (.95, .94, (.30, .03, .64, .03)),
+                                  (.74, .94, strong), (.95, .62, strong)):
+            detector.visual.return_value = Decision(180, 180, score, check=check, document=doc)
+            for reader in (None, Mock(return_value=None)):
+                with self.subTest(score=score, check=check, doc=doc, reader=bool(reader)):
+                    detector.reader = reader
+                    result = detector(page)
+                    self.assertEqual((result.angle, result.guess, result.review), (0, 180, True))
+                    self.assertEqual(advice(vars(result)), (True, 0))
+        detector.visual.return_value = Decision(180, 180, .97, check=.92, document=strong)
+        self.assertEqual(detector(page).angle, 180)
+        self.assertEqual(advice(vars(detector.visual.return_value)), (True, 180))
+        self.assertEqual(advice(dict(deferred_angle=180)), (True, 180))
+
+    def test_wordless_axis_recheck_rejects_weak_flip_without_affecting_sideways(self):
+        whole = [.03, .03, .90, .04]
+        doc = [.20, .16, .48, .16]
+        uncertain = Decision(0, 180, .9, True, regular=True, document=doc, check=.9)
+        self.assertEqual(verify_axis(uncertain, whole, [whole]*3, doc), uncertain)
+        sideways = Decision(0, 270, .9, True, swapped=True)
+        self.assertEqual(verify_axis(sideways, whole, [whole]*3, doc).angle, 270)
+
     def test_title_printed_sideways_does_not_force_sideways_art(self):
         for angle in (0, 90, 180, 270):
             sideways = angle in (90, 270)

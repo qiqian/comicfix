@@ -102,11 +102,11 @@ def check(root, app_class):
     errors = []
     root.report_callback_exception = lambda kind, error, trace: errors.append(error)
 
-    def compare():
+    def compare(expected='接受'):
         assert panel.inbox and panel.inline.win.winfo_manager() and not panel.split.winfo_manager()
         assert panel.neighbor_button.instate(["disabled"]) and panel.neighbor_window is None
         assert panel.inline.accept.master is panel.inline.turns[1]
-        assert panel.inline.accept["text"] == "接受"
+        assert panel.inline.accept["text"] == expected, panel.inline.accept["text"]
         assert panel.inline.accept.instate(["!disabled"])
         return panel.inline
 
@@ -990,7 +990,7 @@ def check(root, app_class):
                     wait(lambda: app.bridge.ready.is_set() and panel.images and not panel.busy)
                     assert panel.current["id"] == approved and panel.current["total"] == 90
                     assert panel.images[0].size == (14, 20) and panel.images[1].size == (20, 14)
-                    window = compare()
+                    window = compare("不拼接·保留现状")
                     wait(lambda: not window.poll_id and window.pages)
                     assert window.angles[1] == 0 and panel.display_angle() == 90
                     assert window.toggle_button["text"] == "原图" and "已写回" in window.labels[1]
@@ -1024,7 +1024,10 @@ def check(root, app_class):
                         assert window.angles[partner] == 90 and not window.angles[1]
                     assert_pending(1)
                     assert panel.table.set(str(approved), "status") == "检查竖拼"
-                    assert "右半页" in panel.notice.get()
+                    assert "右半页" in panel.notice.get() and "检查拼接 ·" not in panel.notice.get()
+                    assert "预览纵拼" in panel.notice.get() and "不拼接·保留现状" in panel.notice.get()
+                    assert window.join_buttons[partner, True]["text"] == "预览纵拼"
+                    assert window.join_buttons[partner, False]["text"] == "横向拼接"
                     assert app.waiting_count == 0
                     if turn == 2:
                         window.accept.invoke()

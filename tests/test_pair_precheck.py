@@ -13,9 +13,10 @@ from zipfile import ZipFile
 from PIL import Image
 
 from comicfix import history, pairscan, precheck
+from comicfix.engine import Engine
 from comicfix.ledger import Workspace, key, stamp
 from comicfix.pages import Report
-from comicfix.vision import digest
+from comicfix.vision import Decision, digest
 
 
 class PairPrecheckTest(unittest.TestCase):
@@ -261,3 +262,92 @@ class PairPrecheckTest(unittest.TestCase):
                            dict(join="unclear"), dict(layout="spread"), dict(layout="unclear")):
                 with self.subTest(layout=layout, change=change):
                     self.assertFalse(precheck._recommendation(d | change, layout_only=False, pair_checked=True)[0])
+
+    def epub(self, refs, extra=()):
+        path = self.book.with_suffix(".epub")
+        with ZipFile(self.book) as src, ZipFile(path, "w") as out:
+            out.writestr("mimetype", "application/epub+zip")
+            names = ["a", "b", "createinfo", *extra]
+            manifest = "".join(f'<item id="{n}" href="{n}.png" media-type="image/png"/>' for n in names)
+            spine = "".join(f'<itemref idref="{n}"/>' for n in refs)
+            out.writestr("book.opf", f"<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>")
+            for n in names:
+                out.writestr(n + ".png", src.read(n + ".png" if n in ("a", "b") else "c.png"))
+        return path
+
+    def test_single_body_and_non_spine_art_need_direction_but_no_neighbor(self):
+        path = self.epub(["a"])
+        engine = Engine(self.db, self.root, None, lambda _: Decision(0, 0, .56, True))
+        result = engine.process(path, apply=True)
+        self.assertEqual(result.pairs.isolated, {"a.png", "b.png", "createinfo.png"})
+        self.assertFalse(result.pairs.covered)
+        items = self.call("next")["items"]
+        self.assertEqual(len(items), 3)
+        self.assertTrue(all(i.get("pair_checked") for i in items))
+        self.submit(items[0], layout="single", decision="right")
+        self.submit(items[1], layout="half", join="horizontal")
+        self.submit(items[2], layout="single", reason="右下角标识正读")
+        kept, = history.records(self.db, "kept")
+        self.assertEqual(kept["name"], "createinfo.png")
+        self.assertCountEqual([r["guess"] for r in history.records(self.db, "inbox")], [0, 90])
+
+    def test_reused_or_unreadable_spine_not_proof_of_isolation(self):
+        path = self.epub(["a", "b", "a"])
+        engine = Engine(self.db, self.root, None, lambda _: Decision(0, 0, .56, True))
+        result = engine.process(path, apply=True)
+        self.assertEqual(result.pairs.isolated, {"createinfo.png"})
+        self.assertEqual([bool(i.get("pair_checked")) for i in self.call("next")["items"]], [False, False, True])
+        for refs in (["a", "missing"], []):
+            with self.subTest(refs=refs):
+                result = engine.process(self.epub(refs), apply=True)
+                self.assertTrue(result.pairs.unavailable)
+                self.assertFalse(result.pairs.isolated)
+                self.assertFalse(any(i.get("pair_checked") for i in self.call("next")["items"]))
+
+    def test_explicit_rescan_only_reopens_old_layout_fallback_for_ai(self):
+        names = ("createinfo", "angle", "seam", "unclear", "done", "error", "leased")
+        path = self.epub(["a", "b"], names[1:])
+        sha = digest(path)
+        old = pairscan.Result(sha, True, "default", [], order=["a.png", "b.png"], covered={"a.png", "b.png"})
+        report = Report(pages=len(names)+2, review={n + ".png": {} for n in names})
+        self.db.finish(path, stamp(path), sha, "checked", report, pairs=old)
+        prefix = "检查拼接 · 整页无分镜且未确认已拼好，"
+        with self.db.conn:
+            self.db.conn.execute("UPDATE questions SET precheck='manual',review_reason=?",
+                                 (prefix + "右下标识正读，未标记相邻页检查",))
+            self.db.conn.execute("UPDATE questions SET suggestion=90 WHERE name='angle.png'")
+            self.db.conn.execute("UPDATE questions SET confirmed_at='ok' WHERE name='done.png'")
+            self.db.conn.execute("UPDATE questions SET precheck='waiting',review_reason='' WHERE name='leased.png'")
+            self.db.conn.executemany("UPDATE questions SET review_reason=? WHERE name=?", [
+                ("检查拼接 · 可能横拼，右侧被截断", "seam.png"), ("方向不确定", "unclear.png"),
+                ("无法核验原书或读取缩略图，请检查文件。", "error.png")])
+        leased, = self.call("next")["items"]
+        engine = Engine(self.db, self.root, None, None)
+        self.assertEqual(engine.process(path, apply=True).action, "skipped")
+        self.assertEqual(engine.process(path, apply=True, explicit=True).action, "matched")
+        self.assertEqual(history.count(self.db, "kept"), 1)
+        self.assertEqual(self.submit(leased, decision="right")["submitted"], 1)
+        item, = self.call("next")["items"]
+        self.assertTrue(item["pair_checked"])
+        self.submit(item, layout="single", reason="标志正向")
+        self.assertCountEqual([r["name"] for r in history.records(self.db, "kept")], ["createinfo.png", "done.png"])
+        self.assertEqual(history.count(self.db, "inbox"), 5)
+        self.assertEqual(engine.process(path, apply=True, explicit=True).action, "skipped")
+        self.assertEqual(digest(path), sha)
+
+    def test_old_single_image_book_and_loose_picture_use_current_page_count(self):
+        with ZipFile(self.book) as src:
+            raw = src.read("a.png")
+        loose = self.book.with_name("loose.png")
+        loose.write_bytes(raw)
+        book = self.book.with_name("only.cbz")
+        with ZipFile(book, "w") as z:
+            z.writestr("only.png", raw)
+        for path, name in ((loose, "1"), (book, "only.png")):
+            self.db.finish(path, stamp(path), digest(path), "checked", Report(pages=1, review={name: {}}))
+        items = self.call("next")["items"]
+        self.assertEqual(len(items), 2)
+        for item in items:
+            self.assertTrue(item["pair_checked"])
+            self.submit(item, layout="single")
+        self.assertEqual(history.count(self.db, "kept"), 2)

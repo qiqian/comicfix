@@ -14,7 +14,14 @@ MODEL = HOME / "models" / "tinylens-tanh.onnx"
 MODEL_SHA256 = "6a468816c78190feb32a73cde7ab23400e4f84bd2af83a32653b9929ab4da207"
 DOC_MODEL = HOME / "models" / "paddle.onnx"
 DOC_SHA256 = "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92"
-MODEL_VERSION = "tinylens-base-c508847/tanh+pplcnet-7330ab7/epub+mangaocr-d658389/review-v10.4"
+MODEL_VERSION = "tinylens-base-c508847/tanh+pplcnet-7330ab7/epub+mangaocr-d658389/review-v10.5"
+
+
+def _strong_visual_flip(whole, local, document):
+    # 无文字的倒置页很少见。整图和内裁可能同时被同一倒立人物误导，
+    # 还要求独立的文档模型明显偏向倒置，不能只在四个接近的分数里排第一。
+    return (whole >= .85 and local >= .70 and document is not None
+            and document[2] >= .60 and document[0] < .25)
 
 
 def advice(detail):
@@ -52,7 +59,8 @@ def advice(detail):
     if (regular and guess in (90, 270) and score >= .90 and check >= .90
             and doc[label] == max(doc) and doc[label] >= .30 and doc[0] < .35):
         return True, guess
-    if (guess and doc[label] == max(doc) and doc[label] >= .45
+    if (guess and (guess != 180 or _strong_visual_flip(score, check, doc))
+            and doc[label] == max(doc) and doc[label] >= .45
             and score >= .70 and check >= .60 and doc[0] < .35):
         return True, guess
     # 同卷尺寸正常时，单凭构图或人物姿势不提供侧转建议。
@@ -78,6 +86,12 @@ class Decision:
     swapped: bool = False
     regular: bool = False
     layout_hint: int = 0
+
+
+def _weak_visual_flip(result):
+    return (result.angle == 180 and not result.lettering
+            and (result.guess != 180 or not _strong_visual_flip(
+                result.score, result.check or 0, result.document)))
 
 
 def verify_direction(result, read, swapped=False, regular=False):
@@ -172,7 +186,7 @@ def verify_axis(result, whole, tiles, document):
                       or (doc >= .04 and full >= .65 and part >= .70 and local[label] >= .45)
                       or (doc >= .15 and full >= .15 and part >= .80 and local[label] >= .65)):
         return replace(result, guess=0, review=False)
-    if angle and supported:
+    if angle and supported and (angle != 180 or _strong_visual_flip(whole[2], local[2], document)):
         return replace(result, angle=angle, guess=angle, review=False)
     return result
 
@@ -358,6 +372,8 @@ class Detector:
     def __call__(self, page: Image.Image) -> Decision:
         result = self.visual(page)
         if self.reader is None or min(page.size) < 96:
+            if _weak_visual_flip(result):
+                return replace(result, angle=0, review=True)
             return result
         swapped = bool(page.info.get("_comic_swapped"))
         if swapped and result.document is None:
@@ -446,10 +462,7 @@ class Detector:
             return replace(checked, angle=0, guess=0, review=True, swapped=True)
         if regular:
             checked = replace(checked, regular=True)
-        if (regular and checked.angle == 180 and not checked.lettering and checked.document
-                and checked.document[2] < .30 and max(checked.document) > checked.document[2]+.10):
-            # 同卷常规版面上，整图和内裁可能同时被同一幅倒立人物误导。
-            # 局部模型明显倾向其他方向时，取消无文字支持的翻转。
+        if _weak_visual_flip(checked):
             checked = replace(checked, angle=0, review=True)
         elif (regular and checked.angle in (90, 270) and not checked.lettering and
                 max((checked.document or (0,)*4)[1::2]) < .55):

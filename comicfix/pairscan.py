@@ -31,6 +31,8 @@ class Result:
     published: int = 0
     combined: int = 0
     order: list[str] | None = None
+    isolated: set[str] | None = None
+    revisit_isolated: bool = False
 
 
 def install(conn):
@@ -71,6 +73,8 @@ def install(conn):
           AND NOT EXISTS(SELECT 1 FROM questions p WHERE p.path_key=q.path_key AND p.partner=q.name))""")
     # AI 仍领一组图。桌面按有独立转向建议的页展开，复用第二页的真实 ID，
     # 两行共用原配对的状态及操作 ID。只为试拼提出的角度不能生成单页待办。
+    # 原向试拼时先核对接缝，不把独立的倒置猜测套在其中一页上。
+    # 在展开两行之前过滤，避免重复显示同一组。拒绝配对后仍能单独处理方向。
     conn.execute("""CREATE TEMP VIEW page_candidates AS
         SELECT t.id, c.id AS source_id, t.path_key,
                CASE WHEN t.id=c.id THEN c.name ELSE c.partner END AS name,
@@ -86,8 +90,10 @@ def install(conn):
         JOIN review_candidates c ON c.id=coalesce(p.id,t.id)
         LEFT JOIN questions a ON c.pair_info IS NOT NULL AND a.path_key=c.path_key AND a.name=c.name
            AND a.confirmed_at IS NULL AND a.spread_edit IS NULL AND a.suggestion<>0
+           AND (a.suggestion<>180 OR json_extract(c.pair_info,'$.angles')<>'[0,0]')
         LEFT JOIN questions b ON c.pair_info IS NOT NULL AND b.path_key=c.path_key AND b.name=c.partner
            AND b.confirmed_at IS NULL AND b.spread_edit IS NULL AND b.suggestion<>0
+           AND (b.suggestion<>180 OR json_extract(c.pair_info,'$.angles')<>'[0,0]')
         WHERE p.id IS NULL OR (a.id IS NOT NULL AND b.id IS NOT NULL)""")
 
 
@@ -99,16 +105,38 @@ def _unreviewed_pairs(conn, pk):
           AND review_until<=unixepoch() AND review_token IS NULL""", (pk,))
 
 
+def _unchecked_singles(conn, pk):
+    # 旧版只有 join=none 才把版式直接放在前缀后。0° 不代表已确认正立，
+    # 点名单本复查时仍须重新看图，不解析自由文本来自动接受。
+    return conn.execute("""SELECT q.id,q.name,q.precheck FROM review_candidates q
+        WHERE q.path_key=? AND q.confirmed_at IS NULL AND q.pair_info IS NULL
+          AND q.spread_edit IS NULL AND NOT q.pair_checked
+          AND q.review_token IS NULL AND q.review_sending=0 AND q.review_until=0
+          AND (q.precheck='waiting' OR (q.precheck='manual' AND q.suggestion=0 AND q.priority=0
+              AND (q.review_reason LIKE '检查拼接 · 整页无分镜且未确认已拼好，%'
+                OR q.review_reason LIKE '检查拼接 · 约半页是一幅连续大图，%')))
+          AND NOT EXISTS(SELECT 1 FROM repair_queue j WHERE j.path_key=q.path_key
+                      AND q.name IN (j.name,j.partner))""", (pk,))
+
+
 def needed(db, path, sha, *, explicit=False):
     from .ledger import key
     if not db.precheck_enabled or path.suffix.lower() not in PACKAGES:
         return False
     with db.guard:
         pk = key(path)
-        row = db.conn.execute("SELECT version FROM pair_scans WHERE path_key=? AND sha256=?",
+        row = db.conn.execute("SELECT version,available FROM pair_scans WHERE path_key=? AND sha256=?",
                               (pk, sha)).fetchone()
         if row and row[0] in PREVIOUS_VERSIONS:
             return explicit or _unreviewed_pairs(db.conn, pk).fetchone() is not None
+        if explicit and row and row[0] == VERSION and row[1]:
+            # 旧版的空序号也可能是正文重复引用，只触发补查，不据此断言没有邻页。
+            missing = {r[0] for r in db.conn.execute("""SELECT u.name FROM pair_unchecked u
+                LEFT JOIN page_order p USING(path_key,name)
+                WHERE u.path_key=? AND (p.ordinal IS NULL OR
+                    (SELECT pages FROM results WHERE sha256=?)=1)""", (pk, sha))}
+            if missing and any(r["name"] in missing for r in _unchecked_singles(db.conn, pk)):
+                return True
         return not row or row[0] != VERSION
 
 
@@ -147,12 +175,23 @@ def publish(db, pk, result, *, preserve=False):
     if pinned and conn.execute("SELECT 1 FROM pair_scans WHERE path_key=? AND rtl<>?", (pk, result.rtl)).fetchone():
         preserve = False
         conn.execute("DELETE FROM pair_rejections WHERE path_key=?", (pk,))
+    isolated = set(result.isolated or ())
+    if result.revisit_isolated and isolated and db.precheck_enabled and not result.unavailable:
+        # 在更新 pair_checked 之前找旧兜底项。保留原理由，直到下次复核给出新结论。
+        retry = [(r["id"],) for r in _unchecked_singles(conn, pk)
+                 if r["precheck"] == "manual" and r["name"] in isolated]
+        conn.executemany("UPDATE questions SET precheck='waiting' WHERE id=?", retry)
+    if isolated:
+        # pair_checked 参与令牌校验。旧图在途、或扫目录时保留的人工项，等点名单本再补。
+        isolated.difference_update(r[0] for r in conn.execute("""SELECT name FROM review_candidates
+            WHERE path_key=? AND NOT pair_checked AND (review_token IS NOT NULL OR precheck='manual')""", (pk,)))
     conn.execute("INSERT OR REPLACE INTO pair_scans VALUES(?,?,?,?,?,?)",
                  (pk, result.sha256, VERSION, result.rtl, result.source, not result.unavailable))
     if result.covered is not None:
-        # 仅对真实正文中完成了相邻检查的单页放宽 AI 的保留条件。
+        # 无邻页时无需确认拼接，但仍须复核方向，不能进入 reduce_weak。
+        checked = result.covered | isolated
         unchecked = [r[0] for r in conn.execute(
-            "SELECT name FROM questions WHERE path_key=? AND pair_info IS NULL", (pk,)) if r[0] not in result.covered]
+            "SELECT name FROM questions WHERE path_key=? AND pair_info IS NULL", (pk,)) if r[0] not in checked]
         conn.execute("DELETE FROM pair_unchecked WHERE path_key=?", (pk,))
         conn.executemany("INSERT INTO pair_unchecked VALUES(?,?)", ((pk, n) for n in unchecked))
     if result.unavailable:
@@ -484,6 +523,11 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
         rtl, why = _direction(pinned, declared, previous, edges, compare)
         label = "从右往左" if rtl else "从左往右"
         result = Result(sha, rtl, why, [], unavailable=not order, order=order)
+        if order:
+            # 严格书脊之外的图片、单页书没有可拼对象。重复引用、已合页、
+            # 预览特征不可用等造成的缺边均不能视为没有邻页。
+            result.isolated = {n for n in evidence if n in z.NameToInfo and
+                               ((epub and n not in counts) or (len(order) == 1 and n == order[0]))}
         result.covered = {n for i, n in enumerate(order) if n in valid and len(order) >= 2
                           and (i == 0 or order[i-1] in valid)
                           and (i+1 == len(order) or order[i+1] in valid)}

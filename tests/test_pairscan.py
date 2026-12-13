@@ -309,6 +309,26 @@ class BookScanTests(TestCase):
         self.assertEqual(history.count(self.db, "inbox"), 0)
         self.assertEqual(digest(self.path), sha)
 
+    def test_original_pair_defers_conflicting_flips_until_dismissed(self):
+        self.book(names=("1", "2"))
+        sha = digest(self.path)
+        names = ["1.png", "2.png"]
+        pair = dict(first=names[0], second=names[1], names=names[::-1], angles=[0, 0],
+                    vertical=False, score=.91, reason="横拼")
+        self.db.finish(self.path, stamp(self.path), sha, "checked",
+                       Report(pages=2, review={n: dict(deferred_angle=180) for n in names}),
+                       pairs=pairscan.Result(sha, True, "default", [pair], order=names))
+        for search in ("", *names):
+            (row,), count = history.inbox(self.db, search)
+            self.assertEqual((count, row["guess"], row["single_turns"]), (1, 0, {}))
+            self.assertEqual(row["name"], search or names[0])
+            original, preview = history.comparison(history.preview_row(self.db, row))
+            self.assertEqual(original.tobytes(), preview.tobytes())
+        history.dismiss_pair(self.db, row["id"])
+        rows, count = history.inbox(self.db)
+        self.assertEqual((count, [r["guess"] for r in rows]), (2, [180, 180]))
+        self.assertEqual(digest(self.path), sha)
+
     def test_two_turns_have_distinct_spine_rows_and_one_pair_action(self):
         self.book(names=("10", "2"), epub=True)
         sha = digest(self.path)
