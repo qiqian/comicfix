@@ -1,6 +1,7 @@
 """仅使用临时 CBZ，检查三页预览、同书连续确认及安全停止。"""
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from io import BytesIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -20,6 +21,17 @@ from comicfix.vision import digest
 
 
 class PreviewLockTest(TestCase):
+    def test_join_summary_matches_spacing_and_restored_black_edges(self):
+        base = dict(names=["a.png", "b.png"], positions=[1, 2], angles=[0, 0], vertical=False,
+                    retained="a.png", sizes=[[20, 30], [20, 30]])
+        cut = dict(join_info=json.dumps(dict(base, trim=[2, 1], output_size=[37, 30], black_edge=True)))
+        self.assertIn("接缝已去黑边 3 像素", desktop.join_summary(cut))
+        self.assertIn("补回黑色", desktop.join_summary(cut, detail=True))
+        for color, label in (("black", "黑"), ("white", "白")):
+            gap = dict(join_info=json.dumps(dict(base, gap=28, gap_color=color, output_size=[68, 30])))
+            self.assertIn(f"新增{label}色间距 28 像素", desktop.join_summary(gap))
+            self.assertIn("拆分预览时已移除", desktop.join_summary(gap, detail=True))
+
     def test_wait_for_busy_book_can_be_cancelled_on_page_change(self):
         with TemporaryDirectory() as base, ThreadPoolExecutor(max_workers=1) as pool:
             workspace = Workspace(Path(base))
@@ -167,6 +179,226 @@ class DeferredUI(TestCase):
         self.wait(lambda: not panel.busy and self.pages.pages and self.app.queued_jobs)
         self.assertEqual(panel.current["name"], "3.png")
         self.assertEqual(panel.total, 2)
+
+    def wait_for_preview(self):
+        self.wait(lambda: self.pages.confirm_button.instate(["!disabled"]) and not self.pages.redraw)
+
+    def set_spacing(self, text):
+        entry = self.pages.spacing_entry
+        entry.delete(0, "end")
+        entry.insert(0, str(text))
+
+    def test_spacing_switches_use_cached_images_and_submit_only_after_redraw(self):
+        window = self.pages
+        # 缩略图刻意与实际尺寸不同，避免误把显示尺寸作为原图裁量。
+        def compare(path, spec):
+            image = Image.new("RGB", (8, 6), "red")
+            image.info.update(prefer_trim=True, suggested_trim=[1, 2],
+                              adjusted=Image.new("RGB", (9, 6), "green"),
+                              untrimmed=Image.new("RGB", (10, 6), "blue"))
+            return image, (20, 53) if spec["vertical"] else (33, 30), [3, 4]
+
+        with patch.object(spread, "preview_join", side_effect=compare) as detect, \
+                patch.object(window, "submit") as submit:
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertIn("自动调距", window.trim_status["text"])
+            self.assertIn("37 × 30", window.preview_title["text"])
+            self.assertEqual(window.spec["trim"], [1, 2])
+            original = window.spread
+            self.assertEqual(original.size, (9, 6))
+            self.assertEqual(window.spacing_entry.get(), "-3")
+            window.spacing_minus.invoke()
+            self.assertEqual(window.spec["trim"], [2, 2])
+            self.assertIn("36 × 30", window.preview_title["text"])
+            self.set_spacing(0)
+            self.assertNotIn("trim", window.spec)
+            self.assertIn("40 × 30", window.preview_title["text"])
+            self.assertEqual(window.spread.size, (10, 6))
+            self.assertIn("裁 0 像素", window.trim_status["text"])
+            self.set_spacing(-7)
+            self.assertEqual(window.spec["trim"], [3, 4])
+            self.assertTrue(window.spacing_minus.instate(["disabled"]))
+            self.assertIn("33 × 30", window.preview_title["text"])
+            self.assertEqual(window.spread.size, (8, 6))
+            window.trim_auto.invoke()
+            self.assertIs(window.spread, original)
+            self.assertEqual(window.spec["trim"], [1, 2])
+            self.assertTrue(window.confirm_button.instate(["disabled"]))
+            window.confirm()
+            submit.assert_not_called()
+            self.wait_for_preview()
+            detect.assert_called_once()
+            window.axis_buttons[True].invoke()
+            self.wait_for_preview()
+            self.assertIn("20 × 57", window.preview_title["text"])
+            self.assertIn("上页 1 像素，下页 2 像素", window.trim_status["text"])
+            window.confirm_button.invoke()
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[1]["trim"], [1, 2])
+
+    def test_manual_border_choice_follows_preview_and_resets_on_new_join(self):
+        panel, window = self.app.review, self.pages
+        def compare(path, spec):
+            image = Image.new("RGB", (37, 30), "red")
+            image.info.update(prefer_trim=True, untrimmed=Image.new("RGB", (40, 30), "green"))
+            return image, image.size, [1, 2]
+
+        with patch.object(spread, "preview_join", side_effect=compare):
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertEqual(window.spec["trim"], [1, 2])
+            self.set_spacing(0)
+            self.wait_for_preview()
+            window.swap_button.invoke()
+            self.wait_for_preview()
+            self.assertNotIn("trim", window.spec)
+            panel.start_comparison(window, trial=window.snapshot())
+            self.wait_for_preview()
+            self.assertNotIn("trim", window.spec)
+            self.assertIn("手动保留", window.trim_status["text"])
+            window.discard_button.invoke()
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertIn("自动调距", window.trim_status["text"])
+            self.assertEqual(window.spec["trim"], [1, 2])
+
+    def test_gap_and_manual_spacing_use_original_pixel_units_and_no_rereads(self):
+        window = self.pages
+
+        def compare(path, spec):
+            # 横向没有可裁边，纵向同时有裁边上限与建议加缝。两种情况均应使用未裁原图加缝。
+            vertical = spec["vertical"]
+            image = Image.new("RGB", (10, 27) if vertical else (20, 15), "green")
+            if vertical:
+                image.info["untrimmed"] = Image.new("RGB", (10, 30), "red")
+            image.info.update(gap=28, gap_color="white", prefer_trim=vertical,
+                              spaced=Image.new("RGB", (10, 44) if vertical else (34, 15), "blue"))
+            return (image, (20, 54), [2, 4]) if vertical else (image, (40, 30), [0, 0])
+
+        with patch.object(spread, "preview_join", side_effect=compare) as detect, \
+                patch.object(window, "submit") as submit:
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertEqual(window.spacing_entry.get(), "28")
+            self.assertEqual(window.spec["gap"], 28)
+            self.assertEqual(window.spec["gap_color"], "white")
+            self.assertIn("新增白边 28 像素", window.trim_status["text"])
+            self.assertIn("68 × 30", window.preview_title["text"])
+            auto = window.spread
+            window.spacing_minus.invoke()
+            self.assertEqual(window.spec["gap"], 27)
+            self.assertEqual(window.spread.getpixel((10, 3)), (255, 255, 255))
+            window.spacing_plus.invoke()
+            self.assertIs(window.spread, auto)
+            self.set_spacing(0)
+            self.assertNotIn("gap", window.spec)
+            self.assertNotIn("gap_color", window.spec)
+            self.assertTrue(window.spacing_minus.instate(["disabled"]))
+            self.assertEqual(window.spread.size, (20, 15))
+            with patch.object(spread, "MAX_PIXELS", 40 * 30):
+                window.spacing_plus.invoke()
+                self.wait(lambda: not window.redraw)
+                self.assertIn("过大", window.trim_status["text"])
+                self.assertTrue(window.confirm_button.instate(["disabled"]))
+            self.set_spacing(96)
+            self.assertTrue(window.spacing_plus.instate(["disabled"]))
+            self.set_spacing(97)
+            self.wait(lambda: not window.redraw)
+            self.assertTrue(window.confirm_button.instate(["disabled"]))
+            window.confirm()
+            submit.assert_not_called()
+            window.trim_auto.invoke()
+            self.wait_for_preview()
+            self.assertIs(window.spread, auto)
+            detect.assert_called_once()
+            window.axis_buttons[True].invoke()
+            self.wait_for_preview()
+            self.assertIn("20 × 88", window.preview_title["text"])
+            self.assertNotIn("trim", window.spec)
+            self.set_spacing(-3)
+            self.assertEqual(window.spec["trim"], [1, 2])
+            self.assertNotIn("gap", window.spec)
+            self.assertNotIn("gap_color", window.spec)
+            self.set_spacing(12)
+            self.assertNotIn("trim", window.spec)
+            self.assertEqual(window.spread.size, (10, 36))
+            self.assertEqual(window.spread.getpixel((5, 14)), (255, 0, 0))
+            self.assertEqual(window.spread.getpixel((5, 15)), (255, 255, 255))
+            self.assertIn("20 × 72", window.preview_title["text"])
+            self.assertIn("手动增距", window.trim_status["text"])
+            self.wait_for_preview()
+            window.confirm_button.invoke()
+            self.assertEqual(detect.call_count, 2)
+            self.assertEqual(submit.call_args.args[1]["gap"], 12)
+            self.assertEqual(submit.call_args.args[1]["gap_color"], "white")
+
+    def test_partial_cut_skips_unsafe_sloped_widths(self):
+        window = self.pages
+        image = Image.new("RGB", (31, 30), "red")
+        image.info.update(prefer_trim=True, seam=[[0, 30, 4]],
+                          untrimmed=Image.new("RGB", (40, 30), "green"))
+        with patch.object(spread, "preview_join", return_value=(image, image.size, [2, 7])):
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertEqual(window.spacing_entry.get(), "-9")
+            window.spacing_plus.invoke()
+            self.assertEqual(window.spacing_entry.get(), "-5")
+            self.assertEqual(window.spec["trim"], [2, 3])
+            window.spacing_minus.invoke()
+            self.assertEqual(window.spec["trim"], [2, 7])
+            self.set_spacing(-7)
+            self.wait(lambda: not window.redraw)
+            self.assertTrue(window.confirm_button.instate(["disabled"]))
+            self.assertIn("斜裁 -9", window.trim_status["text"])
+            self.set_spacing(-4)
+            self.wait_for_preview()
+            self.assertEqual(window.spec["trim"], [2, 2])
+
+    def test_gap_joins_queue_and_writes_black_on_explicit_accept(self):
+        window = self.pages
+        window.join_buttons[2, False].invoke()
+        self.wait_for_preview()
+        self.set_spacing(28)
+        self.wait_for_preview()
+        self.assertIn("新增黑边 28 像素", window.trim_status["text"])
+        self.assertEqual(window.spread.size, (68, 30))
+        expected = window.spread.tobytes()
+        self.assertEqual(self.app.queued_jobs, 0)
+        window.confirm_button.invoke()
+        self.wait(lambda: self.app.queued_jobs == 1 and window.pages and not self.app.review.busy)
+        self.assertEqual(window.images[0].tobytes(), expected)
+        self.assertEqual(digest(self.book), self.original)
+        self.app.run.cancel.invoke()
+        self.wait(lambda: not self.app.stopping)
+        with self.app.workspace.use() as db:
+            self.assertEqual(jobs.status(db), (0, 0, ""))
+            self.assertEqual(history.count(db, "joined"), 1)
+        with ZipFile(self.book) as book, Image.open(BytesIO(book.read("0.png"))) as result:
+            self.assertEqual(result.size, (68, 30))
+            self.assertEqual(result.tobytes(), expected)
+            self.assertEqual(result.getpixel((20, 5)), (0, 0, 0))
+        panel = self.app.review
+        panel.mode.set("已拼接")
+        panel.load()
+        self.wait(lambda: not panel.busy and panel.total == 1 and panel.images)
+        self.assertIn("新增黑色间距 28 像素", panel.details.get())
+        self.assertTrue(panel.trim_button.instate(["disabled"]))
+        self.assertEqual([image.size for image in panel.images[0]], [(20, 30), (20, 30)])
+
+    def test_seam_error_can_only_submit_without_trim(self):
+        window = self.pages
+        with patch.object(spread, "preview_join", side_effect=ValueError("无法测量")), \
+                patch.object(window, "submit") as submit:
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertIn("检测失败", window.trim_status["text"])
+            self.assertIn("裁 0 像素", window.trim_status["text"])
+            self.assertEqual(window.spacing_entry.get(), "0")
+            self.assertTrue(window.spacing_entry.instate(["disabled"]))
+            self.assertTrue(window.trim_auto.instate(["disabled"]))
+            window.confirm_button.invoke()
+            self.assertNotIn("trim", submit.call_args.args[1])
 
     def test_preview_collapses_queued_pair_but_allows_next_pair(self):
         self.assertEqual(self.pages.pages.names, (None, "0.png", "1.png"))

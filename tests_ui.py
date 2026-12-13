@@ -747,10 +747,10 @@ def check(root, app_class):
                 app.close()
                 wait(lambda: app.closed)
 
-        # 拼接默认去掉内侧白边。取消勾选时模拟旧版拼接，再从已拼接记录二次预览和提交。
-        for automatic in (True, False):
-            trim_state = base / f"接缝白边{automatic}"
-            book = review / f"白边{automatic}.cbz"
+        # 红蓝纯色块没有跨缝延续证据，默认保留。手动选择即时预览，提交参数跟随最后选择。
+        for remove in (True, False):
+            trim_state = base / f"接缝白边{remove}"
+            book = review / f"白边{remove}.cbz"
             trim_report = Report(pages=2)
             with ZipFile(book, "w") as z:
                 for i, (color, bounds) in enumerate((("red", (0, 0, 6, 90)), ("blue", (96, 0, 100, 90)))):
@@ -778,18 +778,30 @@ def check(root, app_class):
                         return detect_join(*args)
 
                     with patch.object(spread, "preview_join", slow_detect):
-                        assert window.auto_trim.get()
                         window.join_buttons[2, False].invoke()
                         wait(lambda: started.is_set() and not window.redraw)
                         assert window.confirm_button.instate(["disabled"])
+                        assert window.spacing_entry.instate(["disabled"]) and window.spacing_plus.instate(["disabled"])
+                        previous = window.detection
                         window.swap_button.invoke()
                         # 切换至外侧无白边，新旧点击的结果不能混用。
                         allow_detection.set()
                         wait(lambda: window.confirm_button.instate(["!disabled"]))
+                        window.check_detection(previous)  # 旧回调迟到，不能把已换边的画面改回去。
                         assert "trim" not in window.spec and window.spread.size == (200, 90)
+                        assert "裁 0 像素" in window.trim_status["text"] and window.spacing_minus.instate(["disabled"])
+                        assert window.spacing_plus.instate(["!disabled"])
                     window.swap_button.invoke()
                     wait(lambda: window.confirm_button.instate(["!disabled"]))
+                    assert window.spacing_entry.get() == "0" and window.spacing_minus.instate(["!disabled"])
+                    assert "自动保留" in window.trim_status["text"] and "裁 0 像素" in window.trim_status["text"]
+                    assert "trim" not in window.spec and window.spread.size == (200, 90)
+                    window.spacing_entry.delete(0, "end")
+                    window.spacing_entry.insert(0, "-10")
+                    assert window.confirm_button.instate(["disabled"]) and not window.detection
+                    wait(lambda: window.confirm_button.instate(["!disabled"]))
                     assert window.spec["trim"] == [4, 6] and window.spread.size == (190, 90)
+                    assert "手动去边" in window.trim_status["text"]
                     assert "左页 4 像素" in window.trim_status["text"] and "右页 6 像素" in window.trim_status["text"]
                     expected = window.spread.tobytes()
                     rotated = window.spread
@@ -800,17 +812,19 @@ def check(root, app_class):
                         wait(lambda: window.confirm_button.instate(["!disabled"]))
                         assert window.spec["trim"] == ([6, 4] if step in (2, 3) else [4, 6])
                         assert window.spread.size == rotated.size and window.spread.tobytes() == rotated.tobytes()
-                    if not automatic:
-                        window.trim_check.invoke()
+                    if not remove:
+                        window.spacing_entry.delete(0, "end")
+                        window.spacing_entry.insert(0, "0")
                         wait(lambda: window.confirm_button.instate(["!disabled"]))
                         assert "trim" not in window.spec and window.spread.size == (200, 90)
+                        assert "手动保留" in window.trim_status["text"]
                     window.confirm_button.invoke()
                     wait(lambda: not panel.busy and panel.total == 0 and "后台写回完成" in app.job_text.get())
                     panel.mode.set("已拼接")
                     panel.search.set("0.png")
                     panel.load()
                     wait(lambda: not panel.busy and panel.images and panel.total == 1)
-                    if not automatic:
+                    if not remove:
                         previous_file = book.read_bytes()
                         assert panel.images[1].size == (200, 90)
                         for accept in (False, True):

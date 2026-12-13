@@ -101,7 +101,7 @@ class PopupControlTests(TestCase):
         self.assertLessEqual(x + self.win.winfo_width() + border, right)
         self.assertLessEqual(y + self.win.winfo_height() + border, bottom)
         for button in buttons:
-            with self.subTest(button=button["text"]):
+            with self.subTest(button=str(button)):
                 self.assertTrue(button.winfo_ismapped())
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
                 self.assertGreaterEqual(button.winfo_height(), button.winfo_reqheight())
@@ -113,9 +113,12 @@ class PopupControlTests(TestCase):
     def test_neighbors_both_axes_and_discard_under_large_scaling(self):
         names = ("上一页" * 40 + ".png", "2.png", "3.png")
         pages = neighbors.NeighborPages((self.image, self.image), names, (self.image.size,) * 3)
+        def detect(spec):
+            preview, size = neighbors.spread_preview([self.image] * 2, [self.image.size] * 2, spec["vertical"])
+            return ready((preview, size, [0, 0]))
+
         popup = desktop.NeighborWindow(self.root, Path("test.cbz"), "2.png", self.image,
-                                       0, "stamp", ready(pages), self.submit, Mock())
-        popup.auto_trim.set(False)
+                                       0, "stamp", ready(pages), self.submit, detect)
         self.show_invisible(popup)
         self.check_visible(*popup.join_buttons.values(), *popup.rotate_buttons)
         self.assertGreater(popup.canvases[1].winfo_height(), 1)
@@ -123,11 +126,12 @@ class PopupControlTests(TestCase):
             self.win.geometry("+590+385")
             self.win.update()
             button.invoke()
-            self.check_visible(*popup.axis_buttons.values(), popup.swap_button, popup.trim_check,
+            self.check_visible(*popup.axis_buttons.values(), popup.swap_button, popup.trim_auto,
+                               popup.spacing_minus, popup.spacing_entry, popup.spacing_plus,
                                popup.confirm_button, popup.discard_button)
             self.assertGreater(popup.join_canvas.winfo_height(), 1)
         self.assertTrue(popup.spec["vertical"])
-        self.root.after(100, self.root.quit)
+        self.root.after(180, self.root.quit)
         self.root.mainloop()
         self.assertTrue(popup.confirm_button.instate(["!disabled"]))
         popup.discard_button.invoke()

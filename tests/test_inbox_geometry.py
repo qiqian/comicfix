@@ -44,8 +44,12 @@ class InboxGeometryTests(TestCase):
         pages = Future()
         pages.set_result(expected)
         self.submit = Mock()
-        inline.show(current, 90, "stamp", pages, self.submit, Mock())
-        inline.auto_trim.set(False)
+        def detect(spec):
+            preview, size = neighbors.spread_preview([image, current], [image.size, current.size], spec["vertical"])
+            result = Future()
+            result.set_result((preview, size, [0, 0]))
+            return result
+        inline.show(current, 90, "stamp", pages, self.submit, detect)
         self.inline = inline
         root.deiconify()
         root.update()
@@ -54,7 +58,7 @@ class InboxGeometryTests(TestCase):
         self.root.update()
         self.assertFalse(self.errors)
         for button in controls:
-            with self.subTest(button=button["text"]):
+            with self.subTest(button=str(button)):
                 self.assertTrue(button.winfo_ismapped())
                 self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
                 self.assertGreaterEqual(button.winfo_height(), button.winfo_reqheight())
@@ -106,7 +110,8 @@ class InboxGeometryTests(TestCase):
             for size, vertical in (("779x404", False), ("1100x660", True), ("640x360", False)):
                 self.root.geometry(size)
                 pages.axis_buttons[vertical].invoke()
-                self.check_controls(*pages.axis_buttons.values(), pages.swap_button, pages.trim_check,
+                self.check_controls(*pages.axis_buttons.values(), pages.swap_button, pages.trim_auto,
+                                    pages.spacing_minus, pages.spacing_entry, pages.spacing_plus,
                                     pages.confirm_button, pages.discard_button)
                 self.assertGreater(pages.join_canvas.winfo_height(), 1)
                 self.assertEqual(pages.spec["vertical"], vertical)

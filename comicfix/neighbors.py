@@ -99,8 +99,9 @@ def _queued_image(z, member, plan):
     with ExitStack() as stack:
         images, _, _ = spread._read_pair(z, plan, stack)
         trim, vertical = plan.get("trim", [0, 0]), plan["vertical"]
-        bands = spread._plan(images, vertical)[1] if any(trim) else []
-        return spread._assemble(images, vertical, trim, bands)[0]
+        bands, _ = spread._checked_edges(images, vertical, trim)
+        return spread._assemble(images, vertical, trim, bands, gap=plan.get("gap", 0),
+                                gap_color=plan.get("gap_color", "black"))[0]
 
 
 def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False, version=None, queue=()):
@@ -157,3 +158,46 @@ def spread_preview(images, sizes, vertical, max_side=2200):
     for image, size, box in zip(images, scaled, boxes):
         out.paste(image.resize(size, Image.Resampling.LANCZOS), tuple(box))
     return out, (width, height)
+
+
+def _seam_preview(image, size, first_extent, vertical, trim, gap, color):
+    """始终从未调整的预览取两侧，按拼接轴换算缩略图位置，避免多次调节累积误差。"""
+    axis = int(vertical)
+    full, pixels = size[axis], image.size[axis]
+    if (type(first_extent) is not int or not 0 < first_extent < full or
+            trim[0] >= first_extent or trim[1] >= full - first_extent):
+        raise ValueError("预览接缝超出页面范围")
+    actual = list(size)
+    actual[axis] += gap - sum(trim)
+    scale = pixels / full
+    # 两个边界都从同一原点换算。小于一个缩略图像素的间距仍画一条线以便看清填色。
+    end = max(1, min(pixels - 1, round((first_extent - trim[0]) * scale)))
+    start = max(end, min(pixels - 1, round((first_extent + trim[1]) * scale)))
+    space = max(1, round(gap * scale)) if gap else 0
+    preview = list(image.size)
+    preview[axis] += end - start + space
+    out = Image.new(image.mode, tuple(preview), color)
+    first = [0, 0, *image.size]
+    second = first.copy()
+    first[axis + 2], second[axis] = end, start
+    with image.crop(first) as part:
+        out.paste(part, (0, 0))
+    with image.crop(second) as part:
+        out.paste(part, (0, end + space) if vertical else (end + space, 0))
+    return out, tuple(actual)
+
+
+def space_preview(image, size, first_extent, vertical, gap, gap_color):
+    """仅为缩略图插入黑色或白色间距。gap 和返回的画布尺寸均以原图像素计。"""
+    from .spread import MAX_GAP
+    if type(gap) is not int or not 1 <= gap <= MAX_GAP or gap_color not in ("black", "white"):
+        raise ValueError("拼接间距或填色无效")
+    return _seam_preview(image, size, first_extent, vertical, (0, 0), gap, gap_color)
+
+
+def clip_preview(image, size, first_extent, vertical, trim):
+    """从左、右页或上、下页各自靠近接缝的一边直裁，保留外缘和居中补白。"""
+    if (not isinstance(trim, (tuple, list)) or len(trim) != 2 or
+            any(type(n) is not int or n < 0 for n in trim)):
+        raise ValueError("接缝裁切参数无效")
+    return _seam_preview(image, size, first_extent, vertical, trim, 0, "white")

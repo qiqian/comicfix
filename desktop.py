@@ -95,6 +95,9 @@ def trim_widths(trim, seam=None):
 def join_summary(row, *, detail=False):
     spec = json.loads(row["join_info"])
     trim = spec.get("trim", [0, 0])
+    edge_color = "黑" if spec.get("black_edge") else "白"
+    gap_color = "白" if spec.get("gap_color") == "white" else "黑"
+    gap = spec.get("gap", 0)
     widths = trim_widths(trim, spec.get("seam"))
     positions = ("上", "下") if spec["vertical"] else ("左", "右")
     parts = []
@@ -115,10 +118,14 @@ def join_summary(row, *, detail=False):
         if spec.get("seam"):
             parts.append(f"沿斜边分段拼接，两页合计去除 {sum(trim)} 像素。")
         if any(trim):
-            parts.append("预览会在已去除的边缘补回白色，不能恢复原像素。")
+            parts.append(f"预览会在已去除的边缘补回{edge_color}色，不能恢复原像素。")
+        if gap:
+            parts.append(f"接缝新增{gap_color}色间距 {gap} 像素，拆分预览时已移除。")
         return "\n".join(parts)
-    removed = f"    ·    接缝已去白边 {sum(trim)} 像素" if any(trim) else ""
-    return "    |    ".join(parts) + f"    →    {w} × {h}" + removed
+    change = f"    ·    接缝已去{edge_color}边 {sum(trim)} 像素" if any(trim) else ""
+    if gap:
+        change = f"    ·    接缝新增{gap_color}色间距 {gap} 像素"
+    return "    |    ".join(parts) + f"    →    {w} × {h}" + change
 
 
 def page_number(row):
@@ -257,10 +264,10 @@ def load_neighbors(workspace, path, name, signature):
     return pages
 
 
-def trim_result(trim, vertical, seam=None):
+def trim_result(trim, vertical, seam=None, *, label="接缝去白边"):
     first, second = ("上", "下") if vertical else ("左", "右")
     a, b = trim_widths(trim, seam)
-    return f"接缝去白边   ·   {first}页 {a} 像素，{second}页 {b} 像素"
+    return f"{label}   ·   {first}页 {a} 像素，{second}页 {b} 像素"
 
 
 def _popup_workarea(parent):
@@ -331,6 +338,8 @@ class PageComparison:
         self.enabled = False
         self.future = self.submit = self.detect = None
         self.detection = self.detection_poll = None
+        self.spacing_choice = self.spacing_views = None
+        self.spacing_valid = True
         self.images = [None] * 3
         self.angles = [0] * 3
         self.messages = [""] * 3
@@ -420,7 +429,7 @@ class PageComparison:
         self.angles = [0] * 3
         self.messages = [""] * 3
         self.photos.clear()
-        self.auto_trim.set(True)
+        self.spacing_choice = None
         for canvas in (*self.canvases, self.join_canvas):
             canvas.delete("all")
         self.confirm_button.configure(state="disabled")
@@ -481,11 +490,21 @@ class PageComparison:
         self.swap_button.grid(row=0, column=2, padx=(0, 4))
         self.options = options = ttk.Frame(actions)
         options.grid(row=0, column=3, sticky="ew")
-        self.auto_trim = tk.BooleanVar(master=self.win, value=True)
-        self.trim_check = ttk.Checkbutton(options, text="去除接缝白边", variable=self.auto_trim,
-                                          command=self.compose)
-        self.trim_check.pack(side="left", padx=6)
-        self.trim_status = ttk.Label(options, width=24, anchor="e", foreground=theme.ACCENT)
+        ttk.Label(options, text="间距").pack(side="left", padx=4)
+        self.spacing_minus = ttk.Button(options, text="−", width=2, padding=padding,
+                                        command=lambda: self.adjust_spacing(-1))
+        self.spacing_minus.pack(side="left")
+        self.spacing_text = tk.StringVar(master=self.win)
+        self.spacing_entry = ttk.Entry(options, textvariable=self.spacing_text, width=5, justify="center")
+        self.spacing_entry.pack(side="left", padx=2)
+        self.spacing_entry.configure(validate="key",
+                                     validatecommand=(self.spacing_entry.register(self.edit_spacing), "%P"))
+        self.spacing_plus = ttk.Button(options, text="+", width=2, padding=padding,
+                                       command=lambda: self.adjust_spacing(1))
+        self.spacing_plus.pack(side="left")
+        self.trim_auto = ttk.Button(options, text="自动", width=0, padding=padding, command=self.reset_spacing)
+        self.trim_auto.pack(side="left", padx=(6, 0))
+        self.trim_status = ttk.Label(options, width=32, anchor="e", foreground=theme.ACCENT)
         self.trim_status.pack(side="left", fill="x", expand=True, padx=4)
         footer = ttk.Frame(frame, padding=(4, 2) if self.inline else (6, 3, 6, 7))
         self.confirm_button = ttk.Button(footer, text="接受拼接", width=0, style="Primary.TButton",
@@ -497,7 +516,7 @@ class PageComparison:
                                                command=self.rotate_spread)
         self.rotate_spread_button.pack(side="left", padx=(8, 0))
         ttk.Label(footer, width=1, anchor="center", foreground=theme.AMBER,
-                  text="放弃可返回三页对照。接受后书中只保留拼接页。").pack(
+                  text="负值裁边，0 保留原样，正值加缝。接受后书中只保留拼接页。").pack(
                       side="left", fill="x", expand=True, padx=4)
         # pack 先为操作区留位置，再让图像使用剩余高度。
         footer.pack(side="bottom", fill="x")
@@ -541,9 +560,16 @@ class PageComparison:
             button.configure(state="normal" if can_join else "disabled")
         for button in self.order_buttons.values():
             button.configure(state="normal" if available else "disabled")
-        for button in (*self.axis_buttons.values(), self.swap_button, self.trim_check,
+        for button in (*self.axis_buttons.values(), self.swap_button,
                        self.rotate_spread_button, self.discard_button):
             button.configure(state="normal" if self.enabled and self.spread else "disabled")
+        adjustable = self.enabled and self.spacing_views
+        self.spacing_entry.configure(state="normal" if adjustable else "disabled")
+        self.spacing_minus.configure(state="normal" if adjustable and self.spacing > self.spacing_min else "disabled")
+        self.spacing_plus.configure(state="normal" if adjustable and self.spacing < spread.MAX_GAP else "disabled")
+        auto = self.spacing_choice is None and self.spacing_valid
+        self.trim_auto.configure(state="normal" if adjustable and not auto else "disabled",
+                                 style="Primary.TButton" if auto else "TButton")
         if not self.enabled:
             self.confirm_button.configure(state="disabled")
 
@@ -572,12 +598,13 @@ class PageComparison:
             self.update_controls()
             self.draw_page(index)
 
-    def preview(self, partner, vertical, *, order=None, spread_angle=0):
+    def preview(self, partner, vertical, *, order=None, spread_angle=0, spacing_choice=None):
         if (not self.enabled or self.spread or not self.submit or not self.pages or not self.images[partner]
                 or self.reserved(1) or self.reserved(partner)):
             return
         self.panes.pack_forget()
         self.preview_pane.pack(fill="both", expand=True)
+        self.spacing_choice = spacing_choice  # None 按当前接缝自动判断，手动值仅跟随本次预览。
         self.spread_angle = spread_angle
         if order:
             self.pair, self.vertical = list(order), vertical
@@ -627,6 +654,7 @@ class PageComparison:
             image = self.images[i]
             images.append(image.rotate(-self.spread_angle, expand=True) if self.spread_angle else image)
         self.spec = dict(names=names, angles=angles, vertical=self.vertical, stamp=self.signature)
+        self.first_extent = sizes[0][int(self.vertical)]
         for active, button in self.axis_buttons.items():
             button.configure(style="Primary.TButton" if self.vertical == active else "TButton")
         self.swap_button.configure(text="交换上下" if self.vertical else "交换左右")
@@ -635,19 +663,28 @@ class PageComparison:
         # 先用现有缩略图响应换向、换位。后台只读选中两页，按实际旋转方向和原始尺寸计算接缝。
         image, size = neighbors.spread_preview(images, sizes, self.vertical)
         self.show_result(image, size)
-        if self.auto_trim.get():
-            self.trim_status.configure(text="正在检查接缝…", foreground=theme.SECONDARY)
+        self.spacing_text.set("")
+        self.trim_status.configure(text="正在比较接缝…", foreground=theme.SECONDARY)
+        try:
             self.detection = self.detect(self.spec)
-            self.detection_poll = self.win.after(40, self.check_detection)
-        else:
-            self.trim_status.configure(text="保留原有白边", foreground=theme.SECONDARY)
+        except Exception as error:
+            self.trim_failed(error)
+            return
+        self.detection_poll = self.win.after(40, self.check_detection, self.detection)
 
     def show_result(self, image, size):
+        # 重绘完成前仍可能看到上一张图，不允许按已切换的新参数确认。
+        self.confirm_button.configure(state="disabled")
+        self.spacing_valid = size[0] * size[1] <= spread.MAX_PIXELS
+        if not self.spacing_valid:
+            self.trim_status.configure(text="拼接图过大，请减小间距", foreground=theme.AMBER)
         self.spread = image
         self.preview_title.configure(text=f"{self.heading}    ·    {size[0]} × {size[1]} 像素")
         self.resize()
 
     def cancel_detection(self):
+        self.spacing_views = None
+        self.spacing_valid = True
         if self.detection_poll:
             self.win.after_cancel(self.detection_poll)
             self.detection_poll = None
@@ -655,26 +692,125 @@ class PageComparison:
             self.detection.cancel()
             self.detection = None
 
-    def check_detection(self):
-        if not self.detection.done():
-            self.detection_poll = self.win.after(50, self.check_detection)
+    def trim_failed(self, error):
+        # 保留已显示的未裁预览；原书的版本与相邻关系仍由提交路径核验。
+        self.spacing_text.set("0")
+        self.trim_status.configure(text="检测失败，保留原边（裁 0 像素）" if self.spacing_valid else "拼接图过大",
+                                   foreground=theme.AMBER)
+        self.preview_title.configure(text=f"无法检查接缝    ·    {error}")
+        self.resize()
+
+    def check_detection(self, future):
+        if future is not self.detection:
             return
-        # 改变轴向、调换页面、取消勾选和退出时均撤销旧的轮询，避免用另一条缝的参数提交。
-        future, self.detection = self.detection, None
-        self.detection_poll = None
+        if not future.done():
+            self.detection_poll = self.win.after(50, self.check_detection, future)
+            return
+        # 换向、交换、退出都会撤销旧轮询，只有当前组合可以更新预览和提交参数。
+        self.detection = self.detection_poll = None
         try:
             image, size, trim = future.result()
         except Exception as error:
-            self.spec = None
-            self.trim_status.configure(text="检测失败，可取消勾选保留白边", foreground=theme.AMBER)
-            self.preview_title.configure(text=f"无法检查接缝    ·    {error}")
+            self.trim_failed(error)
             return
+        # 间距按原图像素计，0 为原缝。只保留原样、全裁及自动推荐的缩略图，不缓存每次微调。
+        axis = int(self.vertical)
+        full_size = list(size)
+        full_size[axis] += sum(trim)
+        self.spacing_min = -sum(trim)
+        self.straight_limit = spread.straight_limit(trim, image.info.get("seam"))
+        self.straight_min = -sum(self.straight_limit)
+        original = image.info.pop("untrimmed", self.spread) if any(trim) else image
+        self.spacing_views = {0: (original, tuple(full_size), [0, 0])}
         if any(trim):
-            self.spec = dict(self.spec, trim=trim)
-            self.trim_status.configure(text=trim_result(trim, self.vertical, image.info.get("seam")),
-                                       foreground=theme.ACCENT)
+            self.spacing_views[self.spacing_min] = image, size, trim
+        self.recommended = self.spacing_min if image.info.get("prefer_trim") else 0
+        adjusted = image.info.pop("adjusted", None)
+        suggested = image.info.pop("suggested_trim", None)
+        spaced = image.info.pop("spaced", None)
+        gap = image.info.get("gap", 0)
+        self.gap_color = image.info.get("gap_color", "black")
+        if gap and spaced is not None:
+            self.recommended = gap
+            gap_size = full_size.copy()
+            gap_size[axis] += gap
+            self.spacing_views[gap] = spaced, tuple(gap_size), [0, 0]
+        elif self.recommended and adjusted is not None and suggested:
+            self.recommended = -sum(suggested)
+            adjusted_size = full_size.copy()
+            adjusted_size[axis] -= sum(suggested)
+            self.spacing_views[self.recommended] = adjusted, tuple(adjusted_size), list(suggested)
+        self.apply_spacing()
+
+    def edit_spacing(self, text):
+        # 允许清空输入框和单独输入负号，但未输入合法值时不能沿用旧预览提交。
+        if not self.enabled or not self.spacing_views:
+            return False
+        try:
+            value = int(text)
+        except ValueError:
+            value = None
+        if value != self.spacing_min and (value is None or not self.straight_min <= value <= spread.MAX_GAP):
+            self.spacing_valid = False
+            self.confirm_button.configure(state="disabled")
+            slope = f"，或斜裁 {self.spacing_min}" if self.spacing_min < self.straight_min else "，0 为原样"
+            self.trim_status.configure(text=f"请输入 {self.straight_min} 至 {spread.MAX_GAP}{slope}",
+                                       foreground=theme.AMBER)
+            self.update_controls()
         else:
-            self.trim_status.configure(text="未检测到可安全去除的白边", foreground=theme.SECONDARY)
+            self.spacing_choice = value
+            self.apply_spacing(editing=True)
+        return True
+
+    def adjust_spacing(self, step):
+        if self.enabled and self.spacing_views:
+            # 斜裁比直裁多出的像素不能直接压到第二页上，跳过会裁到正文的中间档位。
+            value = self.spacing + step
+            if self.spacing_min < value < self.straight_min:
+                value = self.spacing_min if step < 0 else self.straight_min
+            self.spacing_choice = value
+            self.apply_spacing()
+
+    def reset_spacing(self):
+        if self.enabled and self.spacing_views:
+            self.spacing_choice = None
+            self.apply_spacing()
+
+    def spacing_view(self, value):
+        if value in self.spacing_views:
+            return self.spacing_views[value]
+        original, full_size, _ = self.spacing_views[0]
+        args = original, full_size, self.first_extent, self.vertical
+        if value > 0:
+            return (*neighbors.space_preview(*args, value, self.gap_color), [0, 0])
+        # 在可裁范围内按两边的实际宽度分摊，确保两边之和等于输入的像素数。
+        first = round(value * self.straight_limit[0] / self.straight_min)
+        trim = [first, -value - first]
+        return (*neighbors.clip_preview(*args, trim), trim)
+
+    def apply_spacing(self, *, editing=False):
+        self.confirm_button.configure(state="disabled")
+        automatic = self.spacing_choice is None
+        # 交换、换轴、整图旋转后重算范围，不能将上一个接缝的裁量套到新画面上。
+        self.spacing = self.recommended if automatic else max(self.spacing_min, self.spacing_choice)
+        if self.spacing_min < self.spacing < self.straight_min:
+            self.spacing = self.straight_min
+        if not editing:
+            self.spacing_text.set(str(self.spacing))
+        image, size, trim = self.spacing_view(self.spacing)
+        mode = "自动" if automatic else "手动"
+        self.spec = {k: v for k, v in self.spec.items() if k not in ("trim", "gap", "gap_color")}
+        if any(trim):
+            self.spec["trim"] = trim
+            label = "自动调距" if automatic else "手动去边"
+            status = trim_result(trim, self.vertical, image.info.get("seam"), label=label)
+        elif self.spacing:
+            self.spec.update(gap=self.spacing, gap_color=self.gap_color)
+            color = "白" if self.gap_color == "white" else "黑"
+            status = f"{mode}增距 · 新增{color}边 {self.spacing} 像素"
+        else:
+            status = f"{mode}保留原边 · 裁 0 像素" if self.spacing_min else f"{mode} · 无可裁边（裁 0 像素）"
+        self.trim_status.configure(text=status, foreground=theme.ACCENT if self.spacing else theme.SECONDARY)
         self.show_result(image, size)
 
     def dismiss(self, event=None):
@@ -685,6 +821,7 @@ class PageComparison:
 
     def back(self):
         self.cancel_detection()
+        self.spacing_choice = None
         self.spread = self.spec = None
         self.spread_angle = 0
         if not self.inline:
@@ -697,7 +834,8 @@ class PageComparison:
             self.review.preview_labels()
 
     def confirm(self):
-        if self.enabled and self.spec and not self.detection and self.confirm_button.instate(["!disabled"]):
+        if (self.enabled and self.spec and self.spacing_valid and not self.detection
+                and self.confirm_button.instate(["!disabled"])):
             self.submit(self, self.spec)
 
     def draw(self):
@@ -706,7 +844,7 @@ class PageComparison:
         if self.spread:
             self.join_canvas.delete("all")
             self.photos["join"] = fit_picture(self.join_canvas, self.spread)
-            if self.enabled and self.spec and not self.detection:
+            if self.enabled and self.spec and not self.detection and self.spacing_valid:
                 self.confirm_button.configure(state="normal")
             return
         for i in range(3):
@@ -763,7 +901,7 @@ class PageTrial:
     angles: tuple
     pair: tuple
     vertical: bool
-    auto_trim: bool
+    spacing_choice: int | None
     spread_angle: int = 0
 
 
@@ -914,16 +1052,15 @@ class InlinePages(PageComparison):
         if self.shifted:
             # 整书版本改变时回到列表锚点，绝不能把浏览中的另一页当成原待办。
             return PageTrial(self.review.images[0], self.review.images[1], None,
-                             (0, self.review.book_delta(), 0), (), False, True)
+                             (0, self.review.book_delta(), 0), (), False, None)
         # 同书其它页写回会更新整本书的版本。仅暂存画面和试转，不复用旧拼接参数。
         return PageTrial(self.review.images[0], self.images[1], self.pages, tuple(self.angles),
                          tuple(self.pair) if self.spread else (), bool(self.spread and self.vertical),
-                         self.auto_trim.get(), self.spread_angle)
+                         self.spacing_choice, self.spread_angle)
 
     def restore_neighbors(self, trial):
         if not trial.pages:
             return
-        self.auto_trim.set(trial.auto_trim)
         for k, i in enumerate((0, 2)):
             if (self.reserved(i) or not self.images[i] or trial.pages.names[i] != self.pages.names[i]
                     or trial.pages.sizes[i] != self.pages.sizes[i]
@@ -933,8 +1070,9 @@ class InlinePages(PageComparison):
             if self.angles[i]:
                 self.images[i] = self.images[i].rotate(-self.angles[i], expand=True)
             if i in trial.pair and trial.current is self.images[1]:
-                # 只恢复仍相邻且画面未变的组合，按新书版本重新检测白边。
-                self.preview(i, trial.vertical, order=trial.pair, spread_angle=trial.spread_angle)
+                # 只恢复仍相邻且画面未变的组合，按新书版本重新检测接缝。
+                self.preview(i, trial.vertical, order=trial.pair, spread_angle=trial.spread_angle,
+                             spacing_choice=trial.spacing_choice)
 
     def suggested_order(self):
         """按书内完整路径匹配两个位置。平移或邻页变动时不套用旧建议。"""
@@ -1550,11 +1688,15 @@ class Review:
                 text = "AI 已确认收到缩略图，正在复核。你仍可直接操作，确认后以你的选择为准。"
             if row.get("join_info"):
                 self.arrange_originals(row)
+                joined = json.loads(row["join_info"])
                 text = "点击原页可分别放大。两张预览均由拼接结果按记录拆分还原。"
                 if row.get("trim_pending"):
                     text = "该页已有后台操作，写回后将刷新预览。"
-                elif any(json.loads(row["join_info"]).get("trim", [])):
-                    text = "接缝已去白边。左侧预览在裁切处补回白色，点击可放大。"
+                elif any(joined.get("trim", [])):
+                    color = "黑" if joined.get("black_edge") else "白"
+                    text = f"接缝已去{color}边。左侧预览在裁切处补回{color}色，点击可放大。"
+                elif joined.get("gap"):
+                    text = f"左侧预览已移除接缝新增的 {joined['gap']} 像素间距，点击可放大。"
         if self.inbox:
             if self.inline.shifted:
                 center = Path(self.inline.pages.names[1]).name
@@ -1628,6 +1770,9 @@ class Review:
             can_trim = (enabled and not self.app.closing and self.images and not self.preview_delta
                         and not row.get("trim_pending") and not row["absorbed"] and not row["other_book"]
                         and row["current_total"] in TURNS)
+            if can_trim:
+                details = json.loads(joined)
+                can_trim = not (details.get("gap") or details.get("black_edge"))
             self.trim_button.grid()
             self.trim_button.configure(state="normal" if can_trim else "disabled")
         else:
