@@ -809,7 +809,7 @@ class PageComparison:
             color = "白" if self.gap_color == "white" else "黑"
             status = f"{mode}增距 · 新增{color}边 {self.spacing} 像素"
         else:
-            status = f"{mode}保留原边 · 裁 0 像素" if self.spacing_min else f"{mode} · 无可裁边（裁 0 像素）"
+            status = f"{mode}保留原边 · 不加缝，裁 0 像素"
         self.trim_status.configure(text=status, foreground=theme.ACCENT if self.spacing else theme.SECONDARY)
         self.show_result(image, size)
 

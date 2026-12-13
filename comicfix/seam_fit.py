@@ -18,15 +18,17 @@ def _strip(page, vertical, first, cut, length, depth):
     return (rgb[::-1] if first else rgb) / 255
 
 
-def _tracks(strip):
+def _tracks(strip, span=1):
     """追踪由明到暗、由暗到明的边缘，沿页内数列拟合直线，剔除交叉和弯折。"""
     gray = strip.mean(axis=2)
-    grad = np.diff(gray, axis=1)
+    # 柔化的外轮廓常跨数个像素。跨较宽的区间测明暗差，不比较左右页底色。
+    grad = gray[:, span:] - gray[:, :-span]
+    threshold = .20 if span == 1 else .10
     tracks = []
     for sign in (-1, 1):
         peaks = []
         for column in grad * sign:
-            y = np.flatnonzero((column[1:-1] > .20) & (column[1:-1] > column[:-2])
+            y = np.flatnonzero((column[1:-1] > threshold) & (column[1:-1] > column[:-2])
                                & (column[1:-1] >= column[2:])) + 1
             if not y.size:
                 break
@@ -38,7 +40,12 @@ def _tracks(strip):
             continue
         points = [peaks[0]]
         for line in peaks[1:]:
-            prediction = points[-1] if len(points) == 1 else 2 * points[-1] - points[-2]
+            if len(points) == 1:
+                prediction = points[0]
+            elif span == 1:
+                prediction = 2 * points[-1] - points[-2]
+            else:
+                prediction = points[-1] + (points[-1] - points[0]) / (len(points)-1)
             idx = np.searchsorted(line, prediction)
             lo, hi = line[np.maximum(idx-1, 0)], line[np.minimum(idx, len(line)-1)]
             points.append(np.where(abs(lo-prediction) < abs(hi-prediction), lo, hi))
@@ -47,17 +54,17 @@ def _tracks(strip):
         slope = (x[:, None] * y).sum(axis=0) / (x*x).sum()
         origin = y.mean(axis=0) + slope * x[0]
         error = abs(y - (origin + np.arange(len(y))[:, None] * slope))
-        ok = (error.max(axis=0) < 1.05) & (abs(slope) < 3)
+        ok = (error.max(axis=0) < (1.05 if span == 1 else 1.5)) & (abs(slope) < 3)
         order = np.argsort(origin[ok])
         tracks.append((origin[ok][order], slope[ok][order]))
     return tracks
 
 
-def _alignment(left, right, gaps):
+def _alignment(left, right, gaps, span=1):
     """将两侧走向延伸到候选间距的中线，按同极性、近斜率、双向匹配计分。"""
     scores = np.zeros(len(gaps))
     total = 0
-    for (a, u), (b, v) in zip(_tracks(left), _tracks(right)):
+    for (a, u), (b, v) in zip(_tracks(left, span), _tracks(right, span)):
         total += max(len(a), len(b))
         if not len(a) or not len(b):
             continue
@@ -70,10 +77,39 @@ def _alignment(left, right, gaps):
                 k = k.clip(0, len(other)-1)
                 turn = abs(s + t[k])
                 miss = abs(y - other[k] - (s-t[k]) * (gaps+1) * .5)
+                if span > 1:
+                    # 近平行于拼接轴的轮廓没有足够的斜度来区分不同间距。
+                    direction = np.maximum(0, 1 - (turn/.38)**2) * (abs(s-t[k]) >= .50)
+                    return direction * np.maximum(0, 1 - (miss/4)**2)
                 return np.maximum(0, 1 - (turn/.5)**2) / (1 + (miss / 1.55)**2)
             return np.maximum(score(idx-1), score(idx)).sum(axis=0)
         scores += np.minimum(distance(a, u, b, v), distance(b, v, a, u))
     return scores / max(1, total), total
+
+
+def _contour_distance(a, b, gaps, baseline):
+    """稀疏图案单独检查轮廓。两种跨度、两种追踪长度需指向相近的缺口。"""
+    if len(a) < 15:
+        return None
+    votes = []
+    for span, depth in ((3, 12), (5, 15)):
+        score, count = _alignment(a[:depth], b[:depth], gaps, span)
+        peak = int(score.argmax())
+        # 一根线的两侧、重复纹理中碰巧对上的一两处都不足以决定宽度。
+        if score[peak] < .10 or score[peak] * count < 3:
+            return None
+        votes.append(score)
+    s, t = votes
+    if abs(int(gaps[s.argmax()] - gaps[t.argmax()])) > 3:
+        return None
+    combined = (s+t) / 2
+    peak = int(combined.argmax())
+    other = combined[abs(gaps-gaps[peak]) > 5]
+    if other.size and other.max() > .75 * combined[peak]:
+        return None
+    if combined[peak] - combined[baseline] < .02:
+        return int(gaps[baseline])
+    return int(gaps[peak])
 
 
 def _best_distance(a, b, gaps, original):
@@ -106,6 +142,9 @@ def _best_distance(a, b, gaps, original):
                     and value > combined[baseline] + .04
                     and all(abs(int(gaps[c.argmax()] - gaps[peak])) <= 9 for c in curves)):
                 return int(gaps[peak])
+    contour = _contour_distance(a, b, gaps, baseline)
+    if contour is not None:
+        return contour
     return original if (count >= 4 and scores[best] > scores[0] + .08) else None
 
 
@@ -125,7 +164,7 @@ def choose_spacing(pages, vertical, trim, bands=(), *, black=False, max_gap):
     a, b = [s[:, border:-border] for s in sides]
     for side in (a, b):
         light = side.mean(axis=2)
-        if (light[:3] < .25).mean(axis=1).max() > .93 or light[:3].mean(axis=0).std() < .045:
+        if (light[:3] < .25).mean(axis=1).max() > .93 or np.ptp(light[:3]) < .10:
             return keep
     gap = sum(trim)
     # 不对很宽的装订空白进行无限外推。保留原缝这个候选，便于比较改善程度。
@@ -148,6 +187,8 @@ def choose_spacing(pages, vertical, trim, bands=(), *, black=False, max_gap):
     if black or not gap:
         return keep
     x, y = a[:3].mean(axis=0), b[:3].mean(axis=0)
+    if min(x.mean(axis=1).std(), y.mean(axis=1).std()) < .045:
+        return keep
     dx, dy = x - x.mean(axis=0), y - y.mean(axis=0)
     similarity = 2 * (dx*dy).mean() / ((dx*dx + dy*dy).mean() + .001)
     after = abs(x-y).mean()
