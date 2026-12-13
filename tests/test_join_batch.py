@@ -137,9 +137,9 @@ class JoinBatch(TestCase):
             self.check_results(db)
 
     def test_epub_spine_wrapper_and_shared_nav(self):
-        from test_spread_epub import sources, OPF, FIRST, SECOND, KEPT, REMOVED
+        from test_spread_epub import cover_sources, OPF, FIRST, SECOND, KEPT, REMOVED
         path, out = self.path.with_suffix(".epub"), self.root / "out.epub"
-        files = sources()
+        files = cover_sources(removed=True)
         files[OPF] = files[OPF].replace("</manifest>", """
             <item id="c" href="text/c.xhtml" media-type="application/xhtml+xml"/>
             <item id="d" href="text/d.xhtml" media-type="application/xhtml+xml"/>
@@ -166,8 +166,12 @@ class JoinBatch(TestCase):
         self.assertEqual(page_names(out), [FIRST, third])
         with ZipFile(out) as z:
             self.assertFalse({SECOND, fourth, REMOVED, "OPS/text/d.xhtml"}.intersection(z.namelist()))
-            refs = ET.fromstring(z.read(OPF)).findall("./{*}spine/{*}itemref")
+            package = ET.fromstring(z.read(OPF))
+            refs = package.findall("./{*}spine/{*}itemref")
             self.assertEqual([r.get("idref") for r in refs], ["a", "n", "c"])
+            self.assertEqual(package.find(".//{*}meta[@name='cover']").get("content"), "im1")
+            self.assertEqual(package.find(".//{*}reference[@type='cover']").get("href"), "text/z%20page.xhtml?view=1")
+            self.assertEqual(package.find(".//{*}item[@properties='cover-image']").get("href"), "pics/90.png")
             nav = ET.fromstring(z.read("OPS/nav.xhtml"))
             self.assertEqual([a.get("href") for a in nav.findall(".//a")], ["text/z%20page.xhtml?use=1", "text/c.xhtml"])
             later = ET.fromstring(z.read("OPS/text/c.xhtml"))

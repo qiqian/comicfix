@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 from comicfix import spread
 from comicfix.ledger import stamp
 from comicfix.viewer import read_page
-from test_spread_epub import sources, FIRST, SECOND, KEPT, OPF
+from test_spread_epub import cover_sources, sources, FIRST, SECOND, KEPT, OPF
 
 
 def encode(image, fmt="PNG"):
@@ -295,8 +295,13 @@ class SeamTests(TestCase):
         self.assertFalse(saved.exists())
 
     def test_epub_resize_only_retained_page(self):
+        for label, files in (("普通", sources()), ("保留封面", cover_sources()),
+                             ("迁移封面", cover_sources(removed=True))):
+            with self.subTest(label=label):
+                self.check_epub_trim(files)
+
+    def check_epub_trim(self, files):
         path = self.root / "test.epub"
-        files = sources()
         files[FIRST], files[SECOND] = map(encode, pair())
         with ZipFile(path, "w") as z:
             z.writestr("mimetype", "application/epub+zip")

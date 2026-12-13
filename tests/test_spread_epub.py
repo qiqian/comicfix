@@ -55,6 +55,19 @@ def sources():
     }
 
 
+def cover_sources(*, removed=False, image_guide=False):
+    """同一封面分别在 EPUB 3 标记、EPUB 2 元数据和 guide 中声明。"""
+    files = sources()
+    image_id, image, wrapper = (("im2", "pics/01.png", "text/a.xhtml") if removed else
+                                ("im1", "pics/90.png", "text/z%20page.xhtml"))
+    guide = image if image_guide else wrapper
+    files[OPF] = (files[OPF]
+                  .replace(f'id="{image_id}"', f'id="{image_id}" properties="cover-image"')
+                  .replace("</metadata>", f'<meta name="cover" content="{image_id}"/></metadata>')
+                  .replace("<guide>", f'<guide><reference type="cover" title="封面" href="{guide}?view=1"/>'))
+    return files
+
+
 def archive(entries):
     mem = BytesIO()
     with ZipFile(mem, "w") as z:
@@ -69,6 +82,88 @@ def plan(entries, first=FIRST, second=SECOND):
 
 
 class SpreadEpub(TestCase):
+    def test_cover_and_navigation_always_resolve_to_surviving_resources(self):
+        for removed_cover in (False, True):
+            for image_guide in (False, True):
+                with self.subTest(removed_cover=removed_cover, image_guide=image_guide):
+                    files = cover_sources(removed=removed_cover, image_guide=image_guide)
+                    self.check_merged_cover(files, image_guide)
+
+    def check_merged_cover(self, files, image_guide):
+        files["OPS/nav.xhtml"] = """<html xmlns="http://www.w3.org/1999/xhtml"
+            xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol>
+            <li><a href="text/a.xhtml?use=1#old">第二页</a></li>
+            <li><a href="pics/01.png?zoom=1#old">查看插画</a></li>
+            <li><a href="text/z%20page.xhtml#stay">第一页</a></li>
+            </ol></nav></body></html>"""
+        files[KEPT] = HTML.replace("<div ", '<a id="stay" href="a.xhtml#old"/><div ')
+        edits, removed = plan(files)
+        self.assertEqual(removed, {SECOND, REMOVED})
+        contents = {k: v for k, v in (files | edits).items() if k not in removed}
+        with archive(contents) as book:
+            self.assertEqual(list(_spine(book, {FIRST}, strict=True)), [FIRST])
+            package = ET.fromstring(book.read(OPF))
+            manifest = {item.get("id"): item for item in package.find("./{*}manifest")}
+            self.assertEqual(set(manifest), {"im1", "a", "toc", "n"})
+            self.assertEqual(manifest["im1"].get("href"), "pics/90.png")
+            self.assertEqual(manifest["a"].get("href"), "text/z%20page.xhtml")
+            self.assertEqual(manifest["n"].get("properties"), "nav")
+            self.assertEqual([uid for uid, node in manifest.items()
+                              if "cover-image" in node.get("properties", "").split()], ["im1"])
+            self.assertEqual(package.find(".//{*}meta[@name='cover']").get("content"), "im1")
+            spine = package.find("./{*}spine")
+            self.assertEqual([i.get("idref") for i in spine], ["a", "n"])
+            self.assertEqual(spine.get("toc"), "toc")
+            self.assertEqual(spine.get("page-progression-direction"), "rtl")
+            cover, text = package.find("./{*}guide")
+            self.assertEqual(cover.get("type"), "cover")
+            self.assertEqual(cover.get("title"), "封面")
+            expected = "pics/90.png" if image_guide else "text/z%20page.xhtml"
+            self.assertEqual(cover.get("href"), expected + "?view=1")
+            self.assertEqual(text.get("href"), "text/z%20page.xhtml")
+            nav = ET.fromstring(book.read("OPS/nav.xhtml"))
+            self.assertEqual([a.get("href") for a in nav.findall(".//{*}a")],
+                             ["text/z%20page.xhtml?use=1", "pics/90.png?zoom=1",
+                              "text/z%20page.xhtml#stay"])
+            toc = ET.fromstring(book.read("OPS/toc.ncx"))
+            self.assertEqual(toc.find(".//{*}content").get("src"), "text/z%20page.xhtml")
+            body = ET.fromstring(book.read(KEPT))
+            self.assertEqual(body.find(".//{*}a").get("href"), "z%20page.xhtml")
+            self.assertEqual(body.find(".//{*}img").get("src"), "../pics/90.png")
+            self.assertEqual(set(resize_plan(book, FIRST, 1184, 900)), {KEPT})
+
+    def test_cover_markers_can_be_used_independently(self):
+        for opf in (
+            sources()[OPF].replace('id="im1"', 'id="im1" properties="cover-image"'),
+            sources()[OPF].replace("</metadata>", '<meta name="cover" content="im1"/></metadata>'),
+            sources()[OPF].replace('type="text" href="text/a.xhtml#here"',
+                                   'type="cover" href="text/z%20page.xhtml"'),
+        ):
+            files = sources() | {OPF: opf}
+            with self.subTest(opf=opf), archive(files) as book:
+                self.assertEqual(set(resize_plan(book, FIRST, 580, 900)), {KEPT})
+                self.assertEqual(plan(files)[1], {SECOND, REMOVED})
+
+    def test_cover_does_not_allow_merging_navigation_or_fallback_content(self):
+        files = cover_sources()
+        for uid, attribute, reason in [
+            ("a", 'properties="nav"', "导航"), ("b", 'properties="nav"', "导航"),
+            ("a", 'fallback="n"', "替代内容"), ("im2", 'fallback="im1"', "替代内容"),
+            ("b", 'fallback-style="n"', "替代内容"), ("toc", 'fallback="im2"', "替代内容"),
+            ("a", 'media-overlay="n"', "媒体叠加"), ("b", 'media-overlay="n"', "媒体叠加"),
+            ("im2", 'properties="cover-image"', "封面"),
+        ]:
+            opf = files[OPF].replace(f'id="{uid}"', f'id="{uid}" {attribute}')
+            with self.subTest(uid=uid, attribute=attribute), self.assertRaisesRegex(ValueError, reason):
+                plan(files | {OPF: opf})
+        with self.assertRaisesRegex(ValueError, "导航"):
+            plan(files | {KEPT: HTML.replace("</body>", "<nav/></body>")})
+        marked_wrapper = sources()[OPF].replace('id="b"', 'id="b" properties="cover-image"')
+        with self.assertRaisesRegex(ValueError, "封面"):
+            plan(sources() | {OPF: marked_wrapper})
+        with self.assertRaises(ValueError):
+            plan(files | {"OPS/nav.xhtml": '<html><body><img src="pics/01.png"/></body></html>'})
+
     def test_resize_existing_join_edits_dimensions_only(self):
         files = sources()
         joined, removed = plan(files)
@@ -103,9 +198,8 @@ class SpreadEpub(TestCase):
 
     def test_resize_checks_unsupported_layouts(self):
         for change in [
-            {OPF: sources()[OPF].replace("</metadata>", '<meta name="cover" content="im1"/></metadata>')},
-            {OPF: sources()[OPF].replace('type="text" href="text/a.xhtml#here"',
-                                          'type="cover" href="text/z%20page.xhtml"')},
+            {OPF: sources()[OPF].replace('id="a"', 'id="a" properties="nav"')},
+            {OPF: sources()[OPF].replace('id="im1"', 'id="im1" fallback="im2"')},
             {KEPT: HTML.replace("</body>", '<img src="../pics/01.png"/></body>')},
             {KEPT: HTML.replace("width:600px", "transform:rotate(90deg)")},
             {KEPT: "<html><broken>"},
@@ -233,7 +327,6 @@ class SpreadEpub(TestCase):
         for change in [
             {OPF: sources()[OPF].replace(' linear="no"', '')},
             {OPF: sources()[OPF].replace('</spine>', '<itemref idref="b"/></spine>')},
-            {OPF: sources()[OPF].replace('id="im1"', 'id="im1" properties="cover-image"')},
             {OPF: sources()[OPF].replace('id="im1"', 'id="im1" fallback="im2"')},
             {"OPS/extra.html": '<img src="pics/01.png"/>'},
             {"OPS/styles.css": 'div {background: url("pics/01.png")}'},

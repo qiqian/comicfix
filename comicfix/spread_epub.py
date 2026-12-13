@@ -136,13 +136,15 @@ def _chain(image, parents, items, refs, order):
             raise ValueError("EPUB 图片或页面不在清单中")
         item = items[name]
         media = item.getAttribute("media-type").lower()
+        if "nav" in item.getAttribute("properties").split() or media == "application/x-dtbncx+xml":
+            raise ValueError(f"不能将导航文档本身作为漫画页处理，{name}")
+        if item.hasAttribute("media-overlay"):
+            raise ValueError(f"页面带有媒体叠加（media-overlay），无法安全改写，{name}")
+        if item.hasAttribute("fallback") or item.hasAttribute("fallback-style"):
+            raise ValueError(f"页面含替代内容（fallback），无法安全改写，{name}")
         if name == image and (posixpath.splitext(name)[1].lower() in _XML or media in _MARKUP
                               or (media and not media.startswith("image/"))):
             raise ValueError("EPUB 选中的条目不是普通图片")
-        if ("cover-image" in item.getAttribute("properties").split()
-                or "nav" in item.getAttribute("properties").split()
-                or item.hasAttribute("media-overlay") or item.hasAttribute("fallback")):
-            raise ValueError("封面、导航或有替代内容的页面不支持合页")
         users = parents.get(name, [])
         if name in refs:
             if users or name not in order:
@@ -194,6 +196,8 @@ def _page(doc, name, target, width, height):
     content = _one(root, "body") if root.localName == "html" else root
     visuals = []
     for e in [content, *content.getElementsByTagName("*")]:
+        if e.localName == "nav":
+            raise ValueError(f"页面包含导航目录，不能作为单图页处理，{name}")
         if (e.localName not in {"body", "div", "p", "span", "section", "main", "figure", "center",
                                 "a", "br", "img", "svg", "image", "object", "g", "title", "desc"}
                 or (_content(e).strip() and e.localName not in {"title", "desc"})
@@ -229,15 +233,38 @@ def _redirect(doc, name, replacements):
     return changed
 
 
-def _check_cover(doc, opf, items, chain):
-    ids = {items[name].getAttribute("id") for name in chain}
+def _move_cover(doc, opf, items, pairs, replacements):
+    """保留侧封面沿用原标记。被移除的封面跨页合成后，封面身份随图片转移。"""
+    covers = [name for name, item in items.items() if "cover-image" in item.getAttribute("properties").split()]
+    names = {item.getAttribute("id"): name for name, item in items.items()}
+    markers = set(covers)
+    metadata = []
     for e in doc.getElementsByTagName("*"):
-        if (e.localName == "meta" and e.getAttribute("name") == "cover"
-                and e.getAttribute("content") in ids):
-            raise ValueError("EPUB 封面不支持合页")
-        if (e.localName == "reference" and e.getAttribute("type") == "cover"
-                and _target(opf, e.getAttribute("href")) in chain):
-            raise ValueError("EPUB 封面不支持合页")
+        if e.localName == "meta" and e.getAttribute("name").strip().lower() == "cover":
+            name = names.get(e.getAttribute("content").strip())
+            if name:
+                markers.add(name)
+                metadata.append((e, name))
+        if e.localName == "reference" and e.getAttribute("type").strip().lower() == "cover":
+            # guide 可以直接指向图片，也可以指向封面正文。链接统一交给 _redirect。
+            target = _target(opf, e.getAttribute("href").strip())
+            if target:
+                markers.add(target)
+    if not markers.intersection(replacements):
+        return
+    images = {name: before[0] for before, after, _, _ in pairs for name in before + after}
+    if len(covers) > 1 or len({images.get(name, name) for name in markers}) != 1:
+        raise ValueError("EPUB 存在互相冲突的封面标记，无法安全转移封面")
+    for name in covers:
+        if name in replacements:
+            if not any(name == after[0] for _, after, _, _ in pairs):
+                raise ValueError(f"待删除的封面标记不在图片上，无法安全转移，{name}")
+            retained = items[images[name]]
+            props = retained.getAttribute("properties").split()
+            retained.setAttribute("properties", " ".join([*props, "cover-image"]))
+    for meta, name in metadata:
+        if name in replacements:
+            meta.setAttribute("content", items[images[name]].getAttribute("id"))
 
 
 def _orient_ref(ref, width, height, *, center):
@@ -257,6 +284,7 @@ def _orient_ref(ref, width, height, *, center):
 
 
 def _edit_package(doc, opf, items, refs, pairs, replacements):
+    _move_cover(doc, opf, items, pairs, replacements)
     removed = []
     for left, right, width, height in pairs:
         removed.append(refs[right[-1]])
@@ -267,10 +295,15 @@ def _edit_package(doc, opf, items, refs, pairs, replacements):
         e.parentNode.removeChild(e)
     for e in doc.getElementsByTagName("*"):
         for attr in e.attributes.values():
-            if ((attr.localName in {"idref", "fallback", "media-overlay", "handler", "toc", "content"}
-                 and attr.value in deleted_ids)
-                    or (attr.localName in {"refines", "href"} and attr.value.startswith("#")
-                        and attr.value[1:] in deleted_ids)):
+            value = attr.value.strip()
+            if value in deleted_ids:
+                if attr.localName in {"fallback", "fallback-style"}:
+                    raise ValueError(f"其他资源将待删除的页面用作替代内容（fallback），{value}")
+                if attr.localName == "media-overlay":
+                    raise ValueError(f"媒体叠加（media-overlay）仍引用待删除的标识，{value}")
+                if attr.localName in {"idref", "handler", "toc", "content"}:
+                    raise ValueError("EPUB 的其他元数据仍引用待删除的标识")
+            if attr.localName in {"refines", "href"} and value.startswith("#") and value[1:] in deleted_ids:
                 raise ValueError("EPUB 的其他元数据仍引用待删除的标识")
     _redirect(doc, opf, replacements)
 
@@ -292,7 +325,6 @@ def resize_plan(z: ZipFile, name: str, w: int, h: int) -> dict[str, bytes]:
             items, refs, order = _manifest(opf, doc.documentElement)
             parents, _, styles = _index(z, items, opf)
             chain = _chain(name, parents, items, refs, order)
-            _check_cover(doc, opf, items, chain)
             if styles.intersection(chain):
                 raise ValueError("EPUB 样式表引用了待去白边的页面")
             edits = {}
@@ -340,7 +372,6 @@ def epub_join_plan(archive, joins):
                         _page(page, name, target, None, None)
                 for name, target in zip(before[1:], before):
                     kept[name] = (target, width, height)
-            _check_cover(doc, opf, items, used)
             _edit_package(doc, opf, items, refs, pairs, replacements)
             edits = {opf: doc.toxml(encoding="utf-8")}
             sources = set(kept).union(*(incoming[name] for name in replacements))
