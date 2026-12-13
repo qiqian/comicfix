@@ -132,7 +132,12 @@ class ReviewMCPTests(unittest.TestCase):
             self.assertIn("pair=horizontal", guide)
             self.assertIn("pair_clear=true", guide)
             self.assertIn("pair_checked=true", guide)
+            self.assertIn("single 和 half", guide)
+            self.assertIn("人物靠边", guide)
             self.assertIn("白色接缝", guide)
+        self.assertIn("pair_checked=true", mcp.ENTRY["properties"]["decision"]["description"])
+        self.assertTrue(invoke("submit", scan_id="a-1", decisions=[entry(layout="half", pair_checked=True)])["isError"])
+        self.request.assert_not_called()
         jpeg = base64.b64encode(b"\xff\xd8").decode()
         items = [dict(token="first", jpeg=jpeg, pair="horizontal", angles=[0, 90], split=459,
                       names=["secret.png", "book.jpg"], reason="secret"),

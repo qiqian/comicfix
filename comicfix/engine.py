@@ -228,7 +228,7 @@ class Engine:
 
             only = None
             if self.db.known(original):
-                # 以实际读到的哈希重新核对。只向新模型提交尚未人工确认的旧版疑难页。
+                # 以实际读到的哈希重新核对。只重查已登记重扫的页和模型升级后需要复核的旧版疑难页。
                 only = self.db.recheck(path, original)
                 if not only:
                     pairs = detect_pairs()
@@ -243,7 +243,7 @@ class Engine:
                 report = self.db.reused_report(original)
             reused = report is not None
             if report is None:
-                stage(f"正在复核旧模型留下的 {len(only)} 页" if only else "正在逐页核验朝向")
+                stage(f"正在重新核验 {len(only)} 个未确认页面的朝向" if only else "正在逐页核验朝向")
                 _check_stop(stop)
                 report = self._analyze(source, original, apply, progress, stop, only, cache)
                 if only and (report.pages != len(only) or report.rechecked != sorted(only)):
@@ -269,8 +269,10 @@ class Engine:
                 report.turned.clear()
             if not report.turned:
                 pairs = detect_pairs(report)
-                if pairs and not only and not report.manual:
-                    pairscan.reduce_weak(report, pairs)
+                if pairs and not report.manual:
+                    # 显式清空后重扫的页面按新书筛选。其余旧待办仍按原复核规则保留。
+                    fresh = self.db.rescan_pages(path, original) if only else None
+                    pairscan.reduce_weak(report, pairs, fresh)
                 _unchanged(path, signature)
                 self.db.finish(path, signature, original, "checked", report, pairs=pairs)
                 return Outcome("checked", report, reused, pairs)

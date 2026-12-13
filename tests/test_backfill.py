@@ -86,6 +86,70 @@ class BackfillTests(TestCase):
             return [list(map(tuple, db.conn.execute("SELECT * FROM " + table)))
                     for table in ("files", "edits", "history", "results", "questions WHERE pair_info IS NULL")]
 
+    def defer_open_pages(self):
+        with self.workspace.use() as db, db.conn:
+            db.conn.execute("""INSERT INTO rescan_pages SELECT path_key,name FROM questions
+                WHERE confirmed_at IS NULL AND pair_info IS NULL AND spread_edit IS NULL""")
+            db.conn.execute("""DELETE FROM questions WHERE confirmed_at IS NULL
+                AND pair_info IS NULL AND spread_edit IS NULL""")
+            self.assertEqual(history.count(db, "inbox"), 0)
+            return db.recheck(self.book, digest(self.book))
+
+    def test_deferred_questions_only_recheck_once_after_reopening(self):
+        self.assertEqual(self.defer_open_pages(), {"3.png"})
+        original = self.book.read_bytes()
+        with self.workspace.use() as db:
+            self.assertFalse(history.count(db, "inbox"))
+            self.assertEqual(history.count(db, "kept"), 1)
+            self.assertEqual(history.count(db, "accepted"), 1)
+            before = [tuple(r) for r in db.conn.execute("SELECT * FROM edits")]
+            seen = []
+            def classify(page):
+                seen.append(page.size)
+                return Decision(90, 90, .99)
+
+            engine = Engine(db, self.root, None, classify)
+            with patch.object(pairmodel, "match", return_value=None):
+                result = engine.process(self.book, apply=True)
+            self.assertEqual(result.report.rechecked, ["3.png"])
+            self.assertEqual(seen, [(203, 300)])
+            self.assertEqual(self.book.read_bytes(), original)
+            new, = history.records(db, "inbox")
+            self.assertEqual((new["name"], new["suggestion"], new["review_stage"]), ("3.png", 90, "waiting"))
+            self.assertNotEqual(new["id"], self.ids["3.png"])
+            self.assertEqual(history.records(db, "kept")[0]["id"], self.ids["1.png"])
+            self.assertEqual(before, [tuple(r) for r in db.conn.execute("SELECT * FROM edits")])
+            self.assertFalse(db.rescan_pages(self.book, digest(self.book)))
+        self.assertIn("已核验跳过 1", self.scan())
+
+    def test_deferred_pages_survive_stop_and_use_new_weak_filter(self):
+        self.defer_open_pages()
+        sha = digest(self.book)
+        stop = Event()
+        with self.workspace.use() as db:
+            def classify(page):
+                stop.set()
+                return Decision(0, 90, .41, True, regular=True, document=(.38, .22, .14, .26))
+            with self.assertRaises(PreviewStopped):
+                Engine(db, self.root, None, classify).process(self.book, apply=True, stop=stop)
+            self.assertEqual(db.recheck(self.book, sha), {"3.png"})
+            self.assertEqual(history.count(db, "inbox"), 0)
+        with self.workspace.use() as db, patch.object(pairmodel, "match", return_value=None):
+            result = Engine(db, self.root, None, None).process(self.book, apply=True)
+            self.assertEqual(result.pairs.quiet, 1)
+            self.assertFalse(db.recheck(self.book, sha))
+            self.assertEqual(history.count(db, "inbox"), 0)
+            self.assertEqual(history.count(db, "kept"), 1)
+
+    def test_new_user_join_cancels_deferred_recheck_of_removed_partner(self):
+        self.defer_open_pages()
+        with self.workspace.use() as db:
+            jobs.enqueue_neighbor_join(db, self.book, "2.png",
+                dict(names=["3.png", "2.png"], angles=[0, 0], vertical=False, stamp=stamp(self.book)))
+            self.drain(db)
+            self.assertFalse(db.recheck(self.book, digest(self.book)))
+            self.assertEqual(history.count(db, "joined"), 1)
+
     def test_restart_repeat_add_new_and_verify_never_redo_completed_book(self):
         before = self.original_records()
         original = self.book.read_bytes()

@@ -177,6 +177,9 @@ class Ledger:
                 sha256 TEXT NOT NULL, model TEXT NOT NULL, name TEXT NOT NULL, decision TEXT NOT NULL,
                 PRIMARY KEY(sha256, model, name)
             );
+            CREATE TABLE IF NOT EXISTS rescan_pages(
+                path_key TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(path_key,name)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS last_task(
                 id INTEGER PRIMARY KEY CHECK(id=1), targets TEXT NOT NULL
             );
@@ -301,8 +304,15 @@ class Ledger:
             (key(path), signature)).fetchone()
 
     @serialized
-    def recheck(self, path, sha):
+    def rescan_pages(self, path, sha):
+        # 只存本书中需重新检测的页名，不进入待办和 MCP。文件替换或手动写回时同步清理。
         return {r[0] for r in self.conn.execute("""
+            SELECT p.name FROM rescan_pages p JOIN files f USING(path_key)
+            WHERE p.path_key=? AND f.sha256=?""", (key(path), sha))}
+
+    @serialized
+    def recheck(self, path, sha):
+        return self.rescan_pages(path, sha) | {r[0] for r in self.conn.execute("""
             SELECT q.name FROM questions q JOIN files f USING(path_key)
             WHERE q.path_key=? AND f.sha256=? AND q.confirmed_at IS NULL AND q.model<>?
             AND q.spread_edit IS NULL AND q.pair_info IS NULL
@@ -401,6 +411,8 @@ class Ledger:
                             AND pair_info IS NULL""", (pk, item["name"], item["removed"]))]
                         if kept:
                             item["join_details"]["prior_kept"] = kept
+                    self.conn.execute("DELETE FROM rescan_pages WHERE path_key=? AND name IN (?,?)",
+                                      (pk, item["name"], item.get("removed")))
                     pairscan.invalidate_page(self.conn, pk, item["name"])
                     if item.get("removed"):
                         pairscan.invalidate_page(self.conn, pk, item["removed"])
@@ -436,6 +448,9 @@ class Ledger:
                 saved.manual = saved.rechecked = None
                 saved.model = report.model
                 saved.turned.update(report.turned)
+                # 与新结果在同一事务完成。中途停止或回滚会保留重扫清单。
+                self.conn.executemany("DELETE FROM rescan_pages WHERE path_key=? AND name=?",
+                                      ((pk, name) for name in report.rechecked))
                 for name in report.rechecked:
                     saved.review.pop(name, None)
                     self.conn.execute("DELETE FROM questions WHERE path_key=? AND name=?", (pk, name))
@@ -444,7 +459,7 @@ class Ledger:
                 self._questions(pk, report.review, report.model, time)
             elif not prior or prior[0] != sha:
                 self.conn.execute("DELETE FROM pair_scans WHERE path_key=?", (pk,))
-                for table in ("pair_rejections", "pair_alternatives", "pair_unchecked"):
+                for table in ("pair_rejections", "pair_alternatives", "pair_unchecked", "rescan_pages"):
                     self.conn.execute(f"DELETE FROM {table} WHERE path_key=?", (pk,))
                 self.conn.execute("DELETE FROM questions WHERE path_key=?", (pk,))
                 if report:

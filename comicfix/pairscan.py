@@ -415,11 +415,13 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
         return result
 
 
-def reduce_weak(report, result):
-    """只在新书完成邻页检查后收窄低把握单页。不删除已有待办或有转向依据的单页。"""
+def reduce_weak(report, result, fresh=None):
+    """邻页检查后过滤新生成的弱提示。已有待办和有转向依据的单页保留。"""
     if result.unavailable or not result.covered:
         return
     for name, d in list(report.review.items()):
+        if fresh is not None and name not in fresh:
+            continue
         if (name not in result.covered or not d.get("regular")
                 or d.get("swapped") or d.get("lettering") or "hint" in d or advice(d)[0]):
             continue

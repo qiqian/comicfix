@@ -382,10 +382,12 @@ def _validate_decisions(decisions):
 
 
 def _recommendation(d, layout_only, pair_checked=False):
-    # 两项独立检查。即使有分镜，任一方向可能与邻页相接也不能自动保留。
+    # 仅本页已完成邻页检测时，整页或半页大图本身才不再触发人工复核。
     layout = d.get("layout", "unclear")
     join = d.get("join", "unclear")
-    clear = layout in ("panels", "blank") or (pair_checked and not layout_only and layout == "single")
+    clear = layout in ("panels", "blank") or (
+        pair_checked and not layout_only and layout in ("single", "half")
+    )
     suspect = not clear or join != "none"
     keep = d["decision"] == "keep" and not suspect and not d.get("pair_clear")
     angle = 0 if layout_only else _ANGLE[d["decision"]]

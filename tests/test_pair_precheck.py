@@ -212,3 +212,42 @@ class PairPrecheckTest(unittest.TestCase):
         self.assertEqual(self.submit(pair, decision="right", layout="spread")["manual"], 1)
         self.assertEqual(self.book.read_bytes(), self.original)
         self.assertFalse(self.db.conn.execute("SELECT 1 FROM repair_queue").fetchone())
+
+    def test_half_allowed_only_for_covered_ordinary_page(self):
+        self.publish(review={"c.png": {"deferred_angle": 90, "score": .99}})
+        items = self.call("next")["items"]
+        single, = [item for item in items if item.get("pair_checked")]
+        pair, = [item for item in items if item.get("pair")]
+        self.assertEqual(self.submit(single, layout="half", reason="上半页大格完整，页码正立")["kept"], 1)
+        result = self.submit(pair, layout="half", pair_clear=True)
+        self.assertEqual((result["manual"], result["kept"]), (1, 1))
+        self.assertTrue(history.records(self.db, "inbox")[0]["pair"])
+        self.assertEqual(self.book.read_bytes(), self.original)
+
+    def test_half_coverage_is_per_page_and_never_overrides_join_or_rotation(self):
+        review = {name: {} for name in ("a.png", "b.png", "c.png")}
+        pairs = pairscan.Result(self.sha, True, "default", [], covered={"a.png", "b.png"})
+        self.db.finish(self.book, stamp(self.book), self.sha, "checked", Report(pages=3, review=review), pairs=pairs)
+        items = self.call("next", limit=3)["items"]
+        first, second = [item for item in items if item.get("pair_checked")]
+        other, = [item for item in items if not item.get("pair_checked")]
+        with self.assertRaises(ValueError):
+            self.submit(other, layout="half", pair_checked=True)
+        self.submit(other, layout="half")
+        self.submit(first, layout="half", join="horizontal", reason="对白被右边缘截断")
+        result = self.submit(second, layout="half", decision="right", reason="页码需右转")
+        self.assertEqual((result["manual"], result["kept"]), (3, 0))
+        rows = history.records(self.db, "inbox")
+        self.assertEqual(sorted(r["guess"] for r in rows), [0, 0, 90])
+        self.assertTrue(any("可能横拼" in r["review_reason"] for r in rows))
+        self.assertEqual(self.book.read_bytes(), self.original)
+        self.assertFalse(self.db.conn.execute("SELECT 1 FROM repair_queue").fetchone())
+
+    def test_checked_big_panels_still_require_a_clear_direction_and_no_join(self):
+        for layout in ("half", "single"):
+            d = dict(layout=layout, join="none", decision="keep", reason="对白正立")
+            self.assertFalse(precheck._recommendation(d, layout_only=True, pair_checked=True)[0])
+            for change in (dict(decision="manual"), dict(join="vertical"), dict(join="both"),
+                           dict(join="unclear"), dict(layout="spread"), dict(layout="unclear")):
+                with self.subTest(layout=layout, change=change):
+                    self.assertFalse(precheck._recommendation(d | change, layout_only=False, pair_checked=True)[0])
