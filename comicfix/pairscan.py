@@ -1,0 +1,396 @@
+"""整书定向和邻页检查。配对任务与方向任务分开保存，确认拼接才影响书中内容。"""
+
+from collections import Counter
+from dataclasses import dataclass
+import json
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+
+from . import pairmodel
+from .pages import PACKAGES
+from .vision import advice
+
+
+VERSION = "pairs-1"
+
+
+@dataclass
+class Result:
+    sha256: str
+    rtl: bool
+    source: str
+    matches: list
+    checked: int = 0
+    unavailable: bool = False
+    covered: set | None = None
+    quiet: int = 0
+    published: int = 0
+    combined: int = 0
+
+
+def install(conn):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)")}
+    with conn:
+        for name in ("pair_info", "pair_anchor", "partner"):
+            if name not in cols:
+                conn.execute(f"ALTER TABLE questions ADD COLUMN {name} TEXT")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS reading_preferences(path_key TEXT PRIMARY KEY, rtl INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS pair_scans(
+            path_key TEXT PRIMARY KEY, sha256 TEXT NOT NULL, version TEXT NOT NULL,
+            rtl INTEGER NOT NULL, source TEXT NOT NULL, available INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pair_unchecked(
+            path_key TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(path_key,name)
+        );
+        CREATE TABLE IF NOT EXISTS pair_alternatives(
+            path_key TEXT NOT NULL, first TEXT NOT NULL, second TEXT NOT NULL, info TEXT NOT NULL,
+            PRIMARY KEY(path_key,first,second)
+        );
+        CREATE TABLE IF NOT EXISTS pair_rejections(
+            path_key TEXT NOT NULL, first TEXT NOT NULL, second TEXT NOT NULL,
+            PRIMARY KEY(path_key,first,second)
+        );
+        CREATE INDEX IF NOT EXISTS pair_first ON questions(path_key,pair_anchor) WHERE pair_anchor IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS pair_second ON questions(path_key,partner) WHERE partner IS NOT NULL;
+    """)
+    # 压缩包成员严禁 NUL。配对任务用独立内部键，保留两个原方向任务的 ID、人工决定和审阅理由。
+    conn.execute(f"""CREATE TEMP VIEW review_candidates AS SELECT coalesce(q.pair_anchor,q.name) AS name, q.*,
+        EXISTS(SELECT 1 FROM pair_scans s JOIN files f USING(path_key)
+               WHERE s.path_key=q.path_key AND s.sha256=f.sha256
+               AND s.version='{VERSION}' AND s.available=1)
+        AND NOT EXISTS(SELECT 1 FROM pair_unchecked u WHERE u.path_key=q.path_key AND u.name=q.name)
+        AS pair_checked
+        FROM questions q WHERE q.confirmed_at IS NOT NULL OR q.pair_info IS NOT NULL OR (
+          NOT EXISTS(SELECT 1 FROM questions p WHERE p.path_key=q.path_key AND p.pair_anchor=q.name)
+          AND NOT EXISTS(SELECT 1 FROM questions p WHERE p.path_key=q.path_key AND p.partner=q.name))""")
+
+
+def needed(db, path, sha):
+    from .ledger import key
+    if not db.precheck_enabled or path.suffix.lower() not in PACKAGES:
+        return False
+    with db.guard:
+        return not db.conn.execute("""SELECT 1 FROM pair_scans WHERE path_key=? AND sha256=?
+            AND version=?""", (key(path), sha, VERSION)).fetchone()
+
+
+def invalidate_page(conn, pk, name):
+    conn.execute("DELETE FROM questions WHERE path_key=? AND (pair_anchor=? OR partner=?)", (pk, name, name))
+    for table in ("pair_alternatives", "pair_rejections"):
+        conn.execute(f"DELETE FROM {table} WHERE path_key=? AND (first=? OR second=?)", (pk, name, name))
+
+
+def publish(db, pk, result):
+    """在与 files 同一个事务提交。扫描期间新的人工决定或入队页优先。"""
+    conn = db.conn
+    pinned = conn.execute("SELECT rtl FROM reading_preferences WHERE path_key=?", (pk,)).fetchone()
+    if pinned and pinned[0] != result.rtl:
+        return 0  # 检测过程中用户切换方向，下次补查。
+    if not conn.execute("SELECT 1 FROM files WHERE path_key=? AND sha256=?", (pk, result.sha256)).fetchone():
+        raise ValueError("拼接检测时原书版本已变化")
+    if conn.execute("SELECT 1 FROM pair_scans WHERE path_key=? AND rtl<>?", (pk, result.rtl)).fetchone():
+        conn.execute("DELETE FROM pair_rejections WHERE path_key=?", (pk,))
+    conn.execute("INSERT OR REPLACE INTO pair_scans VALUES(?,?,?,?,?,?)",
+                 (pk, result.sha256, VERSION, result.rtl, result.source, not result.unavailable))
+    if result.covered is not None:
+        # 仅对真实正文中完成了相邻检查的单页放宽 AI 的保留条件。
+        unchecked = [r[0] for r in conn.execute(
+            "SELECT name FROM questions WHERE path_key=? AND pair_info IS NULL", (pk,)) if r[0] not in result.covered]
+        conn.execute("DELETE FROM pair_unchecked WHERE path_key=?", (pk,))
+        conn.executemany("INSERT INTO pair_unchecked VALUES(?,?)", ((pk, n) for n in unchecked))
+    if result.unavailable:
+        return 0
+    # 只刷新本书的配对建议。过期的取图令牌不能提交给其他建议。
+    conn.execute("""DELETE FROM questions WHERE path_key=? AND pair_info IS NOT NULL
+        AND precheck='waiting' AND review_until<=unixepoch() AND review_sending=0""", (pk,))
+    result.published = _activate(db, pk, result.matches)
+    result.combined = conn.execute('''SELECT count(*) FROM questions q WHERE q.path_key=?
+        AND q.pair_info IS NULL AND q.confirmed_at IS NULL AND EXISTS(
+            SELECT 1 FROM questions p WHERE p.path_key=q.path_key AND q.name IN (p.pair_anchor,p.partner))
+        ''', (pk,)).fetchone()[0]
+    return result.published
+
+
+def _activate(db, pk, matches):
+    """同一页只出现一次。保留被其他组合占用的相邻边，用户否决时可立即递补。"""
+    from .ledger import now
+    conn = db.conn
+    conn.execute("DELETE FROM pair_alternatives WHERE path_key=?", (pk,))
+    occupied = {name for row in conn.execute("SELECT name,partner FROM repair_queue WHERE path_key=?", (pk,))
+                for name in row if name}
+    active = set(map(tuple, conn.execute("""SELECT pair_anchor,partner FROM questions
+        WHERE path_key=? AND pair_info IS NOT NULL""", (pk,))))
+    reserved = {name for pair in active for name in pair}
+    occupied.update(r[0] for r in conn.execute("""SELECT name FROM questions WHERE path_key=?
+        AND spread_edit>0""", (pk,)))
+    occupied.update(r[0] for r in conn.execute("""SELECT name FROM edits WHERE path_key=?
+        AND replaced_by IS NULL AND accepted_at IS NULL""", (pk,)))
+    rejected = set(map(tuple, conn.execute("SELECT first,second FROM pair_rejections WHERE path_key=?", (pk,))))
+    rows = []
+    for item in sorted(matches, key=lambda m: -m["score"]):
+        a, b = item["first"], item["second"]
+        if a in occupied or b in occupied or (a, b) in rejected or (a, b) in active:
+            continue
+        if a in reserved or b in reserved:
+            conn.execute("INSERT OR IGNORE INTO pair_alternatives VALUES(?,?,?,?)",
+                         (pk, a, b, json.dumps(item, ensure_ascii=False)))
+            continue
+        reserved.update((a, b))
+        conn.execute("""UPDATE questions SET review_token=NULL,review_until=0,review_sending=0
+            WHERE path_key=? AND name IN (?,?) AND review_token IS NOT NULL""", (pk, a, b))
+        rows.append((pk, "\0pair:" + a, float(item["score"]), VERSION, now(),
+                     "waiting" if db.precheck_enabled else "manual", a, b, json.dumps(item, ensure_ascii=False)))
+    conn.executemany("""INSERT INTO questions
+        (path_key,name,guess,score,model,opened_at,priority,precheck,pair_anchor,partner,pair_info)
+        VALUES(?,?,0,?,?,?,1,?,?,?,?)""", reversed(rows))
+    return len(rows)
+
+
+def dismiss(db, qid, *, ai=False):
+    """只否决这两页的组合。方向建议仍要由用户确认。调用方持锁和事务。"""
+    from .ledger import now
+    conn = db.conn
+    row = conn.execute("""SELECT path_key,pair_anchor,partner,pair_info FROM questions
+        WHERE id=? AND pair_info IS NOT NULL AND confirmed_at IS NULL""", (qid,)).fetchone()
+    if not row:
+        raise ValueError("配对任务已变化，请刷新")
+    pk, a, b, info = row
+    if conn.execute("""SELECT 1 FROM repair_queue WHERE path_key=?
+            AND (name IN (?,?) OR partner IN (?,?))""", (pk, a, b, a, b)).fetchone():
+        raise ValueError("所选页面已排队，请等待写回")
+    if ai and any(json.loads(info)["angles"]):
+        raise ValueError("配对涉及旋转，请人工判断")
+    conn.execute("INSERT OR IGNORE INTO pair_rejections VALUES(?,?,?)", (pk, a, b))
+    conn.execute("DELETE FROM questions WHERE id=?", (qid,))
+    alternatives = [json.loads(r[0]) for r in conn.execute(
+        "SELECT info FROM pair_alternatives WHERE path_key=?", (pk,))]
+    if alternatives:
+        _activate(db, pk, alternatives)
+    if ai:
+        conn.execute("""UPDATE questions SET confirmed_at=?, precheck='kept', review_token=NULL,
+            review_until=0,review_sending=0,review_reason='AI 复核两页正立，无需拼接'
+            WHERE path_key=? AND name IN (?,?) AND confirmed_at IS NULL AND priority=0 AND suggestion=0
+              AND spread_edit IS NULL AND precheck='waiting' AND review_reason=''""", (now(), pk, a, b))
+
+
+
+def _comic_direction(z):
+    names = [n for n in z.namelist() if n.casefold() == "comicinfo.xml"]
+    if len(names) != 1 or z.getinfo(names[0]).file_size > 1024**2:
+        return None
+    data = z.read(names[0])
+    if b"<!DOCTYPE" in data.upper():
+        return None
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return None
+    fields = {el.tag.split("}")[-1].lower(): (el.text or "").strip().lower() for el in root}
+    direction = fields.get("readingdirection", "").replace("-", "").replace(" ", "")
+    if direction in ("rtl", "righttoleft", "ltr", "lefttoright"):
+        return direction in ("rtl", "righttoleft")
+    if fields.get("manga") == "yesandrighttoleft":
+        return True
+    return None
+
+
+def _context(db, pk, sha):
+    from .history import _SELECT
+    with db.guard:
+        conn = db.conn
+        pin = conn.execute("SELECT rtl FROM reading_preferences WHERE path_key=?", (pk,)).fetchone()
+        pinned = None if not pin else bool(pin[0])
+        saved = conn.execute("SELECT report FROM results WHERE sha256=?", (sha,)).fetchone()
+        evidence = json.loads(saved["report"])["review"] if saved else {}
+        if not conn.execute("SELECT 1 FROM files WHERE path_key=? AND sha256=?", (pk, sha)).fetchone():
+            return pinned, {n: advice(d)[1] for n, d in evidence.items()}, set(), [], evidence
+        angles = dict(conn.execute("""SELECT name,suggestion FROM questions WHERE path_key=?
+                      AND pair_info IS NULL AND confirmed_at IS NULL AND suggestion<>0""", (pk,)))
+        joined, previous = set(), []
+        for row in conn.execute(_SELECT + " WHERE e.path_key=? AND e.join_info IS NOT NULL", (pk,)):
+            if not row["other_book"]:
+                joined.add(row["name"])
+                detail = json.loads(row["join_info"])
+                if not detail["vertical"] and row["accepted_at"]:
+                    a, b = detail["positions"]
+                    previous.append(a > b)
+        return pinned, angles, joined, previous, evidence
+
+
+def _direction(pinned, declared, previous, edges, compare):
+    """只在没有声明也没有本书拼接先例时抽样一次。竖拼不投票。"""
+    if pinned is not None:
+        return pinned, "手动指定"
+    if declared is not None:
+        return declared, "书内标记"
+    if previous and len(set(previous)) == 1:
+        return previous[0], "本书拼接记录"
+    votes = Counter()
+    samples = min(32, len(edges))
+    for i in range(samples):
+        edge = edges[(2*i+1) * len(edges) // (2*samples)]
+        match = compare(edge, None)
+        if match and not match["vertical"] and match["score"] >= .85:
+            votes[bool(match["reverse"])] += 1
+    if votes:
+        winner, count = votes.most_common(1)[0]
+        if count >= 2 and count >= 3 * votes[not winner]:
+            return winner, "整书抽样"
+    return True, "默认"
+
+
+def capture(cache, name, image):
+    # 上限约 96 MiB。超长合订本未缓存部分直接从本地临时副本逐页读。
+    if cache is not None and image is not None and len(cache) < 1536:
+        cache[name] = pairmodel.features(image)
+
+
+def _upright(z, a, b, match, evidence, detect):
+    """接缝不能区分原向横拼和整体转正后的竖拼。用合成后的完整画面再核对侧画。"""
+    from contextlib import ExitStack
+    from .neighbors import spread_preview
+    from .viewer import _package_image
+
+    if match["vertical"] or not detect:
+        return match
+    angles = match["angles"]
+    hints = [evidence.get(n, {}) for n in (a, b)]
+    # 一侧有明确侧向证据，或两侧都像横放，才值得多跑一次整图推理。
+    votes = [(int(d.get("guess", 0)) - angle) % 360 for d, angle in zip(hints, angles)]
+    sideways = [v for v in votes if v in (90, 270)]
+    if not sideways or (len(sideways) < 2 and not any(angles)
+                        and not any(advice(d)[1] in (90, 270) for d in hints)):
+        return match
+    with ExitStack() as stack:
+        images = []
+        for name, angle in zip((a, b), angles):
+            with _package_image(z, name) as page:
+                page.thumbnail((1550, 1550))
+                images.append(stack.enter_context(page.rotate(-angle, expand=True)))
+        if match["reverse"]:
+            images.reverse()
+        trial, _ = spread_preview(images, [im.size for im in images], False, max_side=1550)
+        with trial:
+            result = detect(trial)
+    turn = result.angle or result.guess
+    if turn not in (90, 270):
+        return match
+    text = result.lettering or {}
+    if text and text.get("angle") == 0:
+        return match
+    doc = result.document or (0, 0, 0, 0)
+    consensus = (votes == [turn, turn] and min(d.get("score", 0) for d in hints) >= .70
+                 and result.score >= .50 and doc[0] < .30)
+    supported = (result.angle or consensus or (text.get("angle") == turn and doc[(-turn // 90) % 4] >= .40)
+                 or (result.score >= .78 and turn in sideways and doc[0] < .38))
+    if not supported:
+        return match
+    return dict(match, angles=[(angle + turn) % 360 for angle in angles], vertical=True,
+                reverse=bool(match["reverse"]) ^ (turn == 270),
+                reason="邻页拼合后画面横放，建议整体转正并纵向拼接")
+
+
+def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None):
+    """扫描所有有效相邻边，不要求任一页先被方向检测器选中。"""
+    from .ledger import key
+    from .rotation import prepare_image
+    from .spread import _order
+
+    pinned, angles, joined, previous, evidence = _context(db, key(path), sha)
+    if report:
+        for name in report.rechecked or ():
+            evidence.pop(name, None)
+            angles.pop(name, None)
+        evidence.update(report.review)
+        angles.update({n: advice(d)[1] for n, d in report.review.items()})
+    with ZipFile(source) as z:
+        epub = path.suffix.lower() == ".epub"
+        metadata = {}
+        stage("正在确定整本书的阅读顺序和方向")
+        checkpoint()
+        try:
+            order = _order(z, epub, metadata=metadata)
+        except (ET.ParseError, UnicodeError, ValueError) as exc:
+            stage(f"无法核实正文页序，跳过拼接检测，保留方向候选。{exc}")
+            return Result(sha, True if pinned is None else pinned, "页序不可用", [], unavailable=True)
+        declared = ({"rtl": True, "ltr": False}.get(metadata.get("direction")) if epub
+                    else _comic_direction(z))
+        counts = Counter(order)
+        valid = {n for n, count in counts.items() if count == 1 and n not in joined}
+        edges = [(a, b) for a, b in zip(order, order[1:]) if a in valid and b in valid]
+        # 定向抽样和遍历共享小图。超长书使用额外的小型滑动窗口，不在文件系统落图。
+        from functools import lru_cache
+
+        @lru_cache(maxsize=72)
+        def feature(name):
+            if name in cache:
+                return cache[name]
+            with prepare_image(z.read(name)) as page:
+                return pairmodel.features(page)
+
+        unscored = set()
+
+        def compare(edge, rtl):
+            checkpoint()
+            a, b = edge
+            x, y = feature(a), feature(b)
+            if x is None or y is None:
+                unscored.update(edge)
+                return None
+            turns = angles.get(a, 0), angles.get(b, 0)
+            # 两页均有侧画线索，且已有可靠角度时，另一个半页也按该方向试拼。
+            # 一横一竖的拼接仍由模型独立尝试只转其中一页。
+            if ((x.shape[0] > x.shape[1]) == (y.shape[0] > y.shape[1])
+                    and all(evidence.get(n, {}).get("guess") == sum(turns) for n in edge)
+                    and 0 in turns and sum(turns) in (90, 270)):
+                turns = (sum(turns),) * 2
+            return pairmodel.match(x, y, turns, rtl=rtl)
+
+        rtl, why = _direction(pinned, declared, previous, edges, compare)
+        label = "从右往左" if rtl else "从左往右"
+        result = Result(sha, rtl, why, [], unavailable=not order)
+        result.covered = {n for i, n in enumerate(order) if n in valid and len(order) >= 2
+                          and (i == 0 or order[i-1] in valid)
+                          and (i+1 == len(order) or order[i+1] in valid)}
+        stage(f"整本{label}（{why}），正在检查 {len(edges)} 组邻页")
+        try:
+            for a, b in edges:
+                match = compare((a, b), rtl)
+                result.checked += 1
+                # 方向完全明确的两页也检查。没有任何单页疑点时，要求更强的连续证据。
+                if match and a not in evidence and b not in evidence and match["score"] < .65:
+                    match = None
+                if match:
+                    match = _upright(z, a, b, match, evidence, detect)
+                    names, turns = [a, b], list(match["angles"])
+                    if match["reverse"]:
+                        names.reverse()
+                        turns.reverse()
+                    result.matches.append(dict(first=a, second=b, names=names, angles=turns,
+                                               vertical=bool(match["vertical"]), score=float(match["score"]),
+                                               reason=match["reason"]))
+                if result.checked % 100 == 0:
+                    stage(f"整本{label}，已检查相邻页 {result.checked}/{len(edges)}")
+            result.covered.difference_update(unscored)
+            checkpoint()
+        finally:
+            feature.cache_clear()
+            cache.clear()
+        return result
+
+
+def reduce_weak(report, result):
+    """只在新书完成邻页检查后收窄低把握单页。不删除已有待办或有转向依据的单页。"""
+    if result.unavailable or not result.covered:
+        return
+    for name, d in list(report.review.items()):
+        if (name not in result.covered or not d.get("regular")
+                or d.get("swapped") or d.get("lettering") or "hint" in d or advice(d)[0]):
+            continue
+        doc = d.get("document")
+        if not doc or max(doc[1:]) >= .48:
+            continue
+        if d["guess"] == 0 or d["score"] < .68 or doc[0] > .50:
+            del report.review[name]
+            result.quiet += 1

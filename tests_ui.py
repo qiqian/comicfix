@@ -16,7 +16,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from comicfix import history, jobs, neighbors, spread
+from comicfix import history, jobs, neighbors, pairscan, spread
 from comicfix.engine import Engine
 from comicfix.ledger import Ledger, stamp
 from comicfix.pages import Report
@@ -202,6 +202,98 @@ def check(root, app_class):
             windows.append(instance)
             instance.review.open_edits()
             return instance
+
+        # 预览必须照用这两张现书页的绝对角度与顺序，不叠加试转，也不能暗中确认单页。
+        for vertical in (False, True):
+            pair_state = base / f"配对{vertical}"
+            pair_book = review / f"配对{vertical}.cbz"
+            with ZipFile(pair_book, "w") as archive:
+                for n in range(3):
+                    archive.writestr(f"{n}.png", originals[n % 2])
+            unchanged = pair_book.read_bytes()
+            sha = digest(pair_book)
+            match = dict(first="1.png", second="2.png", names=["2.png", "1.png"], angles=[270, 90],
+                         vertical=vertical, score=.95, reason="两页构图连续")
+            with closing(Ledger(pair_state / "records.sqlite3")) as db:
+                db.finish(pair_book, stamp(pair_book), sha, "checked",
+                          Report(pages=3, review={"1.png": dict(deferred_angle=180)}),
+                          pairs=pairscan.Result(sha, True, "default", [match]))
+            with patch("comicfix.history.repair_batch", repair_batch):
+                app = open_test(pair_state)
+                panel, window = app.review, app.review.inline
+                try:
+                    wait(lambda: not panel.busy and window.pages and app.worker.is_alive())
+                    assert panel.total == 1 and panel.current["pair"] == match
+                    assert window.rtl and window.suggested_order() == (2, 1)
+                    assert ("建议纵拼" if vertical else "建议横拼") in panel.headline.get()
+                    assert "两页构图连续" in panel.notice.get() and "建议" in window.labels[2]
+                    assert "建议" not in window.labels[0]
+                    assert window.accept.instate(["disabled"]) and not window.accept.winfo_manager()
+                    assert window.dismiss_button.winfo_manager() and window.suggested_button.winfo_manager()
+                    rotate(2)
+                    window.rotate_buttons[0].invoke()
+                    window.rotate_buttons[2].invoke()
+                    assert window.angles == [90, 180, 90]
+                    window.accept_page()
+                    assert not panel.busy
+                    window.order_buttons[False].invoke()
+                    assert not window.rtl and "下次扫描" in panel.notice.get()
+                    window.join_buttons[2, False].invoke()
+                    assert window.spec["names"] == ["1.png", "2.png"] and window.spec["angles"] == [180, 90]
+                    window.discard_button.invoke()
+                    window.suggested_button.invoke()
+                    wait(lambda: window.confirm_button.instate(["!disabled"]) and not panel.order_saves)
+                    for key in ("names", "angles", "vertical"):
+                        assert window.spec[key] == match[key]
+                    assert window.angles == [90, 90, 270]
+                    window.rotate_spread_button.invoke()
+                    assert window.spec["vertical"] != vertical
+                    assert window.spec["names"] == (["1.png", "2.png"] if vertical else ["2.png", "1.png"])
+                    assert window.spec["angles"] == ([180, 0] if vertical else [0, 180])
+                    window.discard_button.invoke()
+                    assert window.spread_angle == 0 and window.angles == [90, 90, 270]
+                    assert pair_book.read_bytes() == unchanged
+                    with app.workspace.use() as db:
+                        assert jobs.status(db) == (0, 0, "")
+                        assert history.records(db, "inbox")[0]["reading_rtl"] == 0
+                    if not vertical:
+                        window.dismiss_button.invoke()
+                        wait(lambda: not panel.busy and window.pages and not panel.current.get("pair"))
+                        assert panel.total == 1 and panel.current["name"] == "1.png"
+                        assert not compare().rtl and window.angles == [0, 180, 0]
+                        assert pair_book.read_bytes() == unchanged
+                        with app.workspace.use() as db:
+                            assert history.count(db, "kept") == history.count(db, "joined") == 0
+                    else:
+                        window.suggested_button.invoke()
+                        assert window.spec["angles"] == match["angles"]
+                        window.rotate_spread_button.invoke()
+                        wait(lambda: window.confirm_button.instate(["!disabled"]))
+                        preview = window.spread.tobytes()
+                        window.confirm_button.invoke()
+                        wait(lambda: not panel.busy and panel.total == 0 and "后台写回完成" in app.job_text.get())
+                        with ZipFile(pair_book) as archive:
+                            assert archive.namelist() == ["0.png", "1.png"]
+                            assert archive.read("0.png") == originals[0]
+                            assert Image.open(BytesIO(archive.read("1.png"))).tobytes() == preview
+                        panel.mode.set("已拼接")
+                        panel.reset_filter()
+                        wait(lambda: not panel.busy and panel.images and panel.total == 1)
+                        details = json.loads(panel.current["join_info"])
+                        assert not details["vertical"] and details["names"] == ["1.png", "2.png"]
+                        assert details["angles"] == [180, 0]
+                        assert "从左往右" in panel.captions[0].get()
+                        panel.neighbor_button.invoke()
+                        popup = panel.neighbor_window
+                        popup.win.withdraw()
+                        assert not popup.rtl
+                        popup.order_buttons[True].invoke()
+                        assert "从右往左" in panel.captions[0].get()
+                finally:
+                    app.close()
+                    wait(lambda: app.closed)
+            with closing(Ledger(pair_state / "records.sqlite3")) as db:
+                assert history.records(db, "joined" if vertical else "inbox")[0]["reading_rtl"] == int(vertical)
 
         # 左右按钮始终选择屏幕上的对应一侧。EPUB 正文顺序故意与文件名排序不同。
         browse_state = base / "翻页测试"
@@ -519,6 +611,7 @@ def check(root, app_class):
                 # 模拟同书其他页完成后台操作，当前两图没变。重验后必须恢复交换顺序和角度。
                 old = window.spec["stamp"]
                 window.swap_button.invoke()
+                window.rotate_spread_button.invoke()
                 stat = right_book.stat()
                 os.utime(right_book, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
                 latest = stamp(right_book)
@@ -528,8 +621,12 @@ def check(root, app_class):
                 panel.refresh_live()
                 wait(lambda: not panel.live_running and not panel.busy and window.spec
                      and window.spec["stamp"] == latest and window.confirm_button.instate(["!disabled"]))
-                assert window.angles == [270, 180, 90] and window.spec["angles"] == [270, 180]
+                assert window.angles == [270, 180, 90] and window.spec["angles"] == [0, 270]
+                assert window.spread_angle == 90 and window.spec["vertical"]
                 assert window.spec["names"] == ["0.png", "1.png"]
+                for _ in range(3):
+                    window.rotate_spread_button.invoke()
+                assert window.spec["angles"] == [270, 180] and not window.spec["vertical"]
                 window.swap_button.invoke()
                 wait(lambda: window.confirm_button.instate(["!disabled"]))
                 assert window.spread.tobytes() == preview_pixels
@@ -592,6 +689,14 @@ def check(root, app_class):
                     assert window.spec["trim"] == [4, 6] and window.spread.size == (190, 90)
                     assert "左页 4 像素" in window.trim_status["text"] and "右页 6 像素" in window.trim_status["text"]
                     expected = window.spread.tobytes()
+                    rotated = window.spread
+                    for step in range(1, 5):
+                        rotated = rotated.transpose(Image.Transpose.ROTATE_270)
+                        window.rotate_spread_button.invoke()
+                        assert window.confirm_button.instate(["disabled"])
+                        wait(lambda: window.confirm_button.instate(["!disabled"]))
+                        assert window.spec["trim"] == ([6, 4] if step in (2, 3) else [4, 6])
+                        assert window.spread.size == rotated.size and window.spread.tobytes() == rotated.tobytes()
                     if not automatic:
                         window.trim_check.invoke()
                         wait(lambda: window.confirm_button.instate(["!disabled"]))

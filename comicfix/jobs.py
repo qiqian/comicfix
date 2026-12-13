@@ -57,6 +57,10 @@ def enqueue_join(db, edit_id, join_spec):
     if type(edit_id) is not int or not 0 < abs(edit_id) < 2**63:
         raise ValueError("拼接页面记录无效")
     row = history._repair_record(db, edit_id, 0, joining=True)
+    if edit_id < 0 and row["pair_info"]:
+        # 配对基于书中当前图，沿用邻页拼接的累计方向与校验机制。
+        row = history._neighbor_record(db, Path(row["path"]), row["name"])
+        edit_id = None
     return _queue_pair(db, edit_id, row, join_spec)
 
 
@@ -92,7 +96,8 @@ def _queue_pair(db, edit_id, row, join_spec):
             VALUES(?,?,?,?,0,?,1,?,?)""",
             (edit_id, pk, row["path"], row["name"], now(), partner, json.dumps(join_spec, ensure_ascii=False)))
         db.conn.execute("""UPDATE questions SET precheck='manual',review_token=NULL,review_until=0,review_sending=0
-                           WHERE path_key=? AND name IN (?,?)""", (pk, *names))
+                           WHERE path_key=? AND (name IN (?,?) OR pair_anchor IN (?,?) OR partner IN (?,?))""",
+                        (pk, *names, *names, *names))
         return saved.lastrowid
 
 

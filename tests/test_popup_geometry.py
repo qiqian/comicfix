@@ -151,3 +151,9 @@ class PopupControlTests(TestCase):
             popup.compare_button.invoke()
         popup.discard_button.invoke()
         self.submit.assert_not_called()
+
+
+def tearDownModule():
+    # 在主线程回收 Tk 回调的循环引用，避免之后的并发复核测试在线程池中释放 Tcl。
+    import gc
+    gc.collect()

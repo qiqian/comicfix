@@ -127,6 +127,39 @@ class ReviewMCPTests(unittest.TestCase):
         self.assertFalse(invoke("submit", scan_id="a-1", decisions=cases)["isError"])
         self.request.assert_called_once_with("submit", {"scan_id": "a-1", "decisions": cases})
 
+    def test_pair_guidance_and_flags_distinguish_trial_from_already_stitched(self):
+        for guide in (mcp.GUIDE, mcp.TOOLS[1]["description"], mcp.TOOLS[2]["description"]):
+            self.assertIn("pair=horizontal", guide)
+            self.assertIn("pair_clear=true", guide)
+            self.assertIn("pair_checked=true", guide)
+            self.assertIn("白色接缝", guide)
+        jpeg = base64.b64encode(b"\xff\xd8").decode()
+        items = [dict(token="first", jpeg=jpeg, pair="horizontal", angles=[0, 90], split=459,
+                      names=["secret.png", "book.jpg"], reason="secret"),
+                 dict(token="second", jpeg=jpeg, pair="vertical", angles=[0, 0], split=321),
+                 dict(token="third", jpeg=jpeg, pair_checked=True)]
+        self.request.return_value = status(items=items, in_flight=3)
+        result = invoke("next", scan_id="a-1")["content"]
+        self.assertEqual([c["type"] for c in result], ["text"] + ["text", "image"]*3)
+        self.assertNotIn("secret", str(result))
+        self.assertIn("pair=horizontal angles=0,90 split=x459", result[1]["text"])
+        self.assertTrue(result[1]["text"].endswith("\ntoken=first"))
+        self.assertIn("pair=vertical angles=0,0 split=y321", result[3]["text"])
+        self.assertEqual(result[5]["text"], "pair_checked=true\ntoken=third")
+        items[0]["angles"] = [0, "secret"]
+        invalid = invoke("next", scan_id="a-1")
+        self.assertTrue(invalid["isError"])
+        self.assertNotIn("secret", str(invalid))
+
+    def test_pair_confirmation_is_a_strict_boolean(self):
+        for invalid in (1, None, "true"):
+            self.assertTrue(invoke("submit", scan_id="a-1", decisions=[entry(pair_clear=invalid)])["isError"])
+        self.request.assert_not_called()
+        self.request.return_value = status()
+        cases = [entry(pair_clear=True)]
+        self.assertFalse(invoke("submit", scan_id="a-1", decisions=cases)["isError"])
+        self.request.assert_called_once_with("submit", {"scan_id": "a-1", "decisions": cases})
+
     def test_bad_stream_resynchronizes_and_notifications_never_act(self):
         notice = tool("submit", scan_id="a-1", decisions=[entry()])
         del notice["id"]

@@ -11,7 +11,7 @@ import sqlite3
 import sys
 
 sys.dont_write_bytecode = True
-from comicfix import HOME, PROJECT, LIBRARY, history
+from comicfix import HOME, PROJECT, LIBRARY, history, pairscan
 from comicfix.engine import Engine, selection, PreviewStopped
 from comicfix.ledger import Workspace, stamp
 from comicfix.vision import Detector
@@ -24,7 +24,7 @@ LABELS = {
 
 
 def arguments(argv=None):
-    parser = argparse.ArgumentParser(description="在指定的漫画目录中核验朝向，新的旋转建议在窗口中接受后写回")
+    parser = argparse.ArgumentParser(description="在指定的漫画目录中核验朝向和相邻拼接，新的旋转建议在窗口中接受后写回")
     parser.add_argument("action", choices=("status", "apply", "review"),
                         help="status 查进度，apply 执行，review 导出待复核页")
     parser.add_argument("targets", nargs="+", help="完整路径或相对漫画库的目录、文件，可指定多个")
@@ -47,7 +47,7 @@ def _log(fp, payload):
 
 def run(args, db, paths, log, home, backups, workspace, stop, progress, say, factory):
     counts = Counter()
-    pages = turns = review = 0
+    pages = turns = review = supplemented = 0
     applying = args.action == "apply"
     engine = Engine(db, home, backups, None)
     model = None
@@ -89,7 +89,7 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
                 signature = stamp(path)
                 pending = db.pending(path)
                 if not applying:
-                    row = db.details(path, signature)
+                    row = db.details(path, signature, visible=True)
                     if pending:
                         counts["pending"] += 1
                     elif row:
@@ -104,7 +104,8 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
                         counts["new"] += 1
                     continue
                 current = db.current(path, signature)
-                if not args.verify and not pending and current and not db.recheck(path, current["sha256"]):
+                if (not args.verify and not pending and current and not db.recheck(path, current["sha256"])
+                        and not pairscan.needed(db, path, current["sha256"])):
                     counts["skipped"] += 1
                     continue
                 if not args.quiet:
@@ -112,18 +113,34 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
                 result = engine.process(path, apply=True, verify=args.verify, progress=progress, stop=stop)
             counts[result.action] += 1
             data = {"path": str(path), "action": result.action, "reused": result.reused}
+            pairs = result.pairs
+            paired = 0
+            if pairs is not None:
+                paired = pairs.published
+                data["pair_scan"] = dict(rtl=pairs.rtl, source=pairs.source, checked=pairs.checked,
+                                         published=paired, quiet=pairs.quiet, unavailable=pairs.unavailable)
+                if not args.quiet:
+                    direction = "从右往左" if pairs.rtl else "从左往右"
+                    if pairs.unavailable:
+                        say("  未能核实正文页序，仅检查方向")
+                    else:
+                        say(f"  整本{direction}（{pairs.source}），检查 {pairs.checked} 组邻页，"
+                            f"新增拼接候选 {paired} 组，过滤弱提示 {pairs.quiet} 页")
             if result.report:
                 r = result.report
                 pages += r.pages
                 turns += len(r.turned)
-                review += len(r.review)
-                if r.turned or r.review or r.rechecked is not None:
+                candidates = len(r.review) + paired
+                if pairs and r.rechecked is None:
+                    candidates -= pairs.combined
+                review += candidates
+                if r.turned or r.review or paired or r.rechecked is not None:
                     committed(path, len(r.turned))
                 data.update(asdict(r))
                 if not args.quiet:
                     summary = f"旋转 {len(r.turned)} 页，待处理 {len(r.turned)+len(r.review)} 页"
                     if workspace.precheck:
-                        summary = f"本次候选 {len(r.review)} 页，已写回 {len(r.turned)} 页"
+                        summary = f"本次候选 {candidates} 条，已写回 {len(r.turned)} 页"
                     if r.rechecked is not None:
                         kept = r.pages - len(r.turned) - len(r.review)
                         say(f"  复核 {r.pages} 页，确认原向 {kept}，{summary}")
@@ -134,6 +151,8 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
             elif not args.quiet:
                 say("  " + LABELS[result.action])
             if result.action == "matched":
+                supplemented += int(pairs is not None)
+                review += paired
                 committed(path, 0)
             _log(log, data)
         except (sqlite3.Error, PreviewStopped):
@@ -147,7 +166,7 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
                 db.error(path, message)
             if model_failed:
                 raise
-        if args.limit and sum(counts.values()) - counts["skipped"] - counts["matched"] >= args.limit:
+        if args.limit and sum(counts.values()) - counts["skipped"] - counts["matched"] + supplemented >= args.limit:
             break
     say("，".join(f"{LABELS[k]} {v}" for k, v in sorted(counts.items())))
     extra = ""
@@ -155,7 +174,7 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
         from comicfix.precheck import waiting
         extra = f"，等 AI 复核 {waiting(db)} 页"
     say(f"共 {pages} 页，{'实际旋转' if applying else '记录内旋转'} {turns} 页，"
-        f"本次候选 {review} 页，全库待处理 {history.count(db, 'inbox')} 页{extra}")
+        f"本次候选 {review} 条，全库待处理 {history.count(db, 'inbox')} 页{extra}")
     return 1 if counts["error"] else 0
 
 

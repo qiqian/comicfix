@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import time
 
+from . import pairscan
 from .ledger import Ledger, key, stamp
 from .pages import SUPPORTED, Report, analyze, render
 from .vision import digest
@@ -146,6 +147,7 @@ class Outcome:
     action: str
     report: Report | None = None
     reused: bool = False
+    pairs: pairscan.Result | None = None
 
 
 class Engine:
@@ -155,7 +157,7 @@ class Engine:
         self.backups = backups
         self.detector = detector
 
-    def _analyze(self, source, original, apply, progress, stop, only=None):
+    def _analyze(self, source, original, apply, progress, stop, only=None, cache=None):
         previous = self.db.partial(original) if apply else {}
         pending = {}
 
@@ -174,7 +176,8 @@ class Engine:
             earlier = self.db.earlier_turns(original) if only and source.suffix.lower() == ".epub" else ()
             return analyze(source, self.detector, only=only, progress=progress, earlier=earlier,
                            checkpoint=lambda: _check_stop(stop), previous=previous,
-                           remember=remember if apply else None)
+                           remember=remember if apply else None,
+                           capture=(lambda n, im: pairscan.capture(cache, n, im)) if cache is not None else None)
         finally:
             # 用户停止或后续页损坏时，已核验的尾批也要保留。
             flush()
@@ -197,7 +200,8 @@ class Engine:
         pending = self.db.pending(path)
         if not pending and not verify:
             current = self.db.current(path, signature)
-            if current and not self.db.recheck(path, current["sha256"]):
+            if (current and not self.db.recheck(path, current["sha256"])
+                    and not (apply and pairscan.needed(self.db, path, current["sha256"]))):
                 return Outcome("skipped")
         self.work.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
@@ -211,14 +215,26 @@ class Engine:
                     self.db.finish(path, signature, original, "recovered", report,
                                    pending["original"], pending["backup"])
                 return Outcome("recovered" if apply else "pending", report)
+            cache = {} if apply and pairscan.needed(self.db, path, original) else None
+
+            def detect_pairs(report=None):
+                if cache is None:
+                    return None
+                result = pairscan.scan(self.db, path, source, original, report, cache, stage,
+                                       lambda: _check_stop(stop), detect=self.detector)
+                _check_stop(stop)
+                _unchanged(path, signature)
+                return result
+
             only = None
             if self.db.known(original):
                 # 以实际读到的哈希重新核对。只向新模型提交尚未人工确认的旧版疑难页。
                 only = self.db.recheck(path, original)
                 if not only:
+                    pairs = detect_pairs()
                     if apply:
-                        self.db.finish(path, signature, original, "matched")
-                    return Outcome("matched")
+                        self.db.finish(path, signature, original, "matched", pairs=pairs)
+                    return Outcome("matched", pairs=pairs)
                 report = None
             elif pending and pending["original"] == original:
                 # 旧原件若刚好在替换前被中断，沿用已核验的逐页决策。
@@ -229,7 +245,7 @@ class Engine:
             if report is None:
                 stage(f"正在复核旧模型留下的 {len(only)} 页" if only else "正在逐页核验朝向")
                 _check_stop(stop)
-                report = self._analyze(source, original, apply, progress, stop, only)
+                report = self._analyze(source, original, apply, progress, stop, only, cache)
                 if only and (report.pages != len(only) or report.rechecked != sorted(only)):
                     raise ValueError("待复核页与当前文件不一致，保留原书")
                 if only and apply:
@@ -252,9 +268,12 @@ class Engine:
                 report.review = suggested | report.review
                 report.turned.clear()
             if not report.turned:
+                pairs = detect_pairs(report)
+                if pairs and not only and not report.manual:
+                    pairscan.reduce_weak(report, pairs)
                 _unchanged(path, signature)
-                self.db.finish(path, signature, original, "checked", report)
-                return Outcome("checked", report, reused)
+                self.db.finish(path, signature, original, "checked", report, pairs=pairs)
+                return Outcome("checked", report, reused, pairs)
 
             # 开始写出后，继续完成整本校验、替换和数据库提交。
             output = Path(folder) / ("output" + path.suffix)

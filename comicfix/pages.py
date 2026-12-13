@@ -158,7 +158,7 @@ def _combine_hints(report, candidates, earlier=0):
 
 
 def analyze(source: Path, detector, *, progress=None, checkpoint=None, previous=None, remember=None,
-            only=None, earlier=()) -> Report:
+            only=None, earlier=(), capture=None) -> Report:
     report = Report(rechecked=sorted(only) if only is not None else None)
     previous = previous or {}
     hints, candidates = {}, {}
@@ -223,6 +223,8 @@ def analyze(source: Path, detector, *, progress=None, checkpoint=None, previous=
             # 只传递分析提示，原始字节及写回尺寸不变。
             image.info["_comic_swapped"] = swapped_size(image.size, typical)
             image.info["_comic_regular"] = regular_size(image.size, typical)
+            if capture is not None:
+                capture(name, image)
             classify(name, image)
 
     suffix = source.suffix.lower()

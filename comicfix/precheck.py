@@ -1,4 +1,4 @@
-"""聊天按需复核。只允许读候选单页、确认原向或把建议转给人，不能写漫画。"""
+"""聊天按需复核。只读候选单页或相邻页对，确认原向或把建议转给人，不能写漫画。"""
 
 import base64
 from contextlib import ExitStack
@@ -8,14 +8,16 @@ import json
 from pathlib import Path
 import re
 import secrets
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
+
+from PIL import Image
 
 from comic_review_mcp import JOINS, LAYOUTS
 from . import history
 from .engine import selection
 from .ledger import now, serialized
 from .pages import PACKAGES
-from .viewer import read_page
+from .viewer import _package_image, _preview_members, read_page
 
 
 _ANGLE = {"keep": 0, "manual": 0, "right": 90, "left": 270, "flip": 180}
@@ -24,14 +26,16 @@ LEASE_SECONDS = 600
 # 以实际 Base64 字节数计，给 1 MiB 的客户端留足 JSON、工具响应和令牌空间。
 MAX_IMAGE_BYTES = 900 * 1024
 _ELIGIBLE = """
-    FROM questions q JOIN files f USING(path_key)
+    FROM review_candidates q JOIN files f USING(path_key)
     WHERE q.confirmed_at IS NULL AND q.precheck='waiting'
       AND lower(substr(f.path,-4))<>'.pdf' AND lower(substr(q.name,-4))<>'.pdf'
+      AND (q.partner IS NULL OR lower(substr(q.partner,-4))<>'.pdf')
       AND NOT EXISTS(SELECT 1 FROM repair_queue j WHERE j.path_key=q.path_key
-                     AND q.name IN (j.name,j.partner))
+                     AND (q.name IN (j.name,j.partner) OR q.partner IN (j.name,j.partner)))
 """
 _CANDIDATES = """
-    SELECT q.id,q.name,q.path_key,q.review_token,q.spread_edit,f.path,f.stamp AS current_stamp,
+    SELECT q.id,q.name,q.path_key,q.review_token,q.spread_edit,q.partner,q.pair_info,q.pair_checked,
+           f.path,f.stamp AS current_stamp,
            f.sha256 AS current_sha
 """ + _ELIGIBLE
 
@@ -51,6 +55,10 @@ def reopen_spreads_once(db):
                 joined.update((row["path_key"], name) for name in json.loads(row["join_info"])["names"])
         queued = {(r["path_key"], name) for r in con.execute("SELECT path_key,name,partner FROM repair_queue")
                   for name in (r["name"], r["partner"]) if name}
+        # 同一页若已有相邻页试拼任务，不再把旧决定拆回单页回查。
+        queued.update((r["path_key"], name) for r in con.execute(
+            "SELECT path_key,pair_anchor,partner FROM questions WHERE pair_info IS NOT NULL")
+            for name in (r["pair_anchor"], r["partner"]))
         pending = {r[0] for r in con.execute("SELECT path_key FROM pending")}
 
         def eligible(row):
@@ -59,7 +67,8 @@ def reopen_spreads_once(db):
                     and page not in joined and page not in queued and row["path_key"] not in pending)
 
         kept = [(r["id"],) for r in con.execute("""SELECT q.id,q.path_key,q.name,f.path
-            FROM questions q JOIN files f USING(path_key) WHERE q.confirmed_at IS NOT NULL""") if eligible(r)]
+            FROM questions q JOIN files f USING(path_key)
+            WHERE q.confirmed_at IS NOT NULL AND q.pair_info IS NULL""") if eligible(r)]
         con.executemany("""UPDATE questions SET confirmed_at=NULL,precheck='waiting',spread_edit=0,
             priority=0,suggestion=0,review_token=NULL,review_until=0,review_sending=0,review_reason=''
             WHERE id=?""", kept)
@@ -128,6 +137,9 @@ def _token(row, scan_id, nonce):
     # 更换书或重判本页会删除旧的自增 ID。同卷其他页写回保留本页 ID。
     # 验证文件时仍须在书锁内比对最新登记的签名，不能凭令牌跳过。
     fields = (nonce, scan_id, row["id"], row["path_key"], row["name"])
+    # 配对、拼法或单页回查规则改变，旧图的答复不能套用。未改版单页保留原令牌算法。
+    if row["pair_info"] is not None or row["pair_checked"]:
+        fields += (row["partner"], row["pair_info"], row["pair_checked"])
     return nonce + sha256(json.dumps(fields).encode()).hexdigest()[:32]
 
 
@@ -140,7 +152,12 @@ def _source(row, library):
 
 def _thumbnail(path, name):
     # read_page 使用 ZIP 目录定位唯一成员，不枚举/解码其他图片。内存副本重编码，移除元数据。
-    with read_page(path, name, max_side=960) as image, BytesIO() as buf:
+    with read_page(path, name, max_side=960) as image:
+        return _jpeg(image)
+
+
+def _jpeg(image):
+    with BytesIO() as buf:
         image.info.clear()
         for quality in (86, 80, 72, 60, 45, 30):
             buf.seek(0)
@@ -148,7 +165,50 @@ def _thumbnail(path, name):
             image.save(buf, "JPEG", quality=quality)
             if 4 * ((buf.tell() + 2) // 3) <= MAX_IMAGE_BYTES:
                 return base64.b64encode(buf.getvalue()).decode("ascii")
-        raise ValueError("单页缩略图超出传输上限")
+        raise ValueError("缩略图超出传输上限")
+
+
+def _pair_spec(row):
+    from .spread import validate
+
+    pair = json.loads(row["pair_info"])
+    if not isinstance(pair, dict):
+        raise ValueError("配对记录异常")
+    spec = {key: pair[key] for key in ("names", "angles", "vertical")}
+    validate(dict(spec, stamp=row["current_stamp"]))
+    if set(spec["names"]) != {row["name"], row["partner"]}:
+        raise ValueError("配对页与记录不一致")
+    return spec
+
+
+def _pair_thumbnail(path, row):
+    """按原图比例和预览顺序缩小两页，保留接缝两侧全部内容，不缓存合成图。"""
+    from .spread import layout
+
+    spec = _pair_spec(row)
+    vertical = spec["vertical"]
+    if path.suffix.lower() not in PACKAGES:
+        raise ValueError("配对必须来自同一卷")
+    with ZipFile(path) as z, ExitStack() as stack:
+        _preview_members(z, path.suffix.lower())
+        sizes, pages = [], []
+        for name, angle in zip(spec["names"], spec["angles"]):
+            with _package_image(z, name) as image:
+                sizes.append(image.size)
+                image.thumbnail((960, 960), Image.Resampling.LANCZOS)
+                pages.append(stack.enter_context(image.rotate(-angle, expand=True)))
+        size, boxes = layout(sizes, spec["angles"], vertical)
+        scale = min(1, 960 / max(size))
+        width, height = (round(v * scale) for v in size)
+        boxes = [tuple(round(v * scale) for v in box) for box in boxes]
+        with Image.new("RGB", (width, height), "white") as preview:
+            for page, (x, y, end_x, end_y) in zip(pages, boxes):
+                if end_x <= x or end_y <= y:
+                    raise ValueError("试拼图尺寸异常")
+                with page.resize((end_x-x, end_y-y), Image.Resampling.LANCZOS) as part:
+                    preview.paste(part, (x, y))
+            return {"jpeg": _jpeg(preview), "pair": "vertical" if vertical else "horizontal",
+                    "angles": spec["angles"], "split": boxes[1][int(vertical)]}
 
 
 def _candidate(db, row_id, token):
@@ -230,17 +290,24 @@ def _deliver(db, workspace, library, scan_id, batch, *, busy):
             if pending_write:
                 raise ValueError("书有未完成的写回")
             path = _source(row, library)
-            jpeg = _thumbnail(path, row["name"])
+            if row["pair_info"] is not None:
+                item = _pair_thumbnail(path, row)
+            else:
+                item = {"jpeg": _thumbnail(path, row["name"])}
+                if row["spread_edit"] is not None:
+                    item["layout_only"] = True
+                elif row["pair_checked"]:
+                    item["pair_checked"] = True
             history._question_file(row)
-            if len(jpeg) > MAX_IMAGE_BYTES:
-                raise ValueError("单页缩略图超出传输上限")
+            if len(item["jpeg"]) > MAX_IMAGE_BYTES:
+                raise ValueError("缩略图超出传输上限")
         except (ValueError, KeyError, OSError, BadZipFile, RuntimeError, EOFError):
             # 无法取图也必须让人看见。绝不能因为这里失败而自动保留或跳过。
             with db.guard, db.conn:
                 _check_scan(db, scan_id)
                 if _same_page(row, _candidate(db, row["id"], token)):
                     db.conn.execute("""UPDATE questions SET precheck='manual',review_token=NULL,review_until=0,review_sending=0,
-                        review_reason='无法核验原书或读取缩略图，请检查文件。',suggestion=0
+                        review_reason='无法核验原书或读取缩略图，请检查文件。'
                         WHERE id=?""", (row["id"],))
                     forwarded += 1
             continue
@@ -248,23 +315,33 @@ def _deliver(db, workspace, library, scan_id, batch, *, busy):
             _check_scan(db, scan_id)
             if not _same_page(row, _candidate(db, row["id"], token)):
                 continue
-            if used + len(jpeg) > MAX_IMAGE_BYTES:
+            if used + len(item["jpeg"]) > MAX_IMAGE_BYTES:
                 _release_unsent(db, batch[index:])
                 break
-            used += len(jpeg)
-            item = {"token": token, "jpeg": jpeg}
-            if row["spread_edit"] is not None:
-                item["layout_only"] = True
-            items.append(item)
+            used += len(item["jpeg"])
+            items.append(dict(item, token=token))
     with db.guard:
         _check_scan(db, scan_id)
         items = [item for item in items if db.conn.execute(_CANDIDATES +
                  " AND q.review_token=? AND q.review_until>unixepoch()", (item["token"],)).fetchone()]
-        return dict(_status(db, workspace), items=items, forwarded=forwarded, busy=busy)
+        status = _status(db, workspace)
+        # 读图途中令牌可能过期，或用户已接管本批。让客户端稍后重查剩余候选。
+        if not items and not forwarded and status["pending"]:
+            busy = True
+        return dict(status, items=items, forwarded=forwarded, busy=busy)
 
 
 def _valid_token(token):
     return type(token) is str and re.fullmatch(r"[a-f0-9]{64}", token) is not None
+
+
+def _matches_lease(db, row, scan_id, token):
+    if token == _token(row, scan_id, token[:32]):
+        return True
+    # 数据库中的同一领取已不对应原试拼图，让新方案可立即复核。绝不释放后来领取的新令牌。
+    db.conn.execute("""UPDATE questions SET review_token=NULL,review_until=0,review_sending=0
+                       WHERE id=? AND review_token=?""", (row["id"], token))
+    return False
 
 
 def _received(db, workspace, scan_id, tokens):
@@ -278,7 +355,7 @@ def _received(db, workspace, scan_id, tokens):
         for token in tokens:
             row = db.conn.execute(_CANDIDATES + """ AND q.review_token=? AND q.review_sending=1
                 AND q.review_until>unixepoch()""", (token,)).fetchone()
-            if row and token == _token(row, scan_id, token[:32]):
+            if row and _matches_lease(db, row, scan_id, token):
                 received += db.conn.execute("""UPDATE questions SET review_sending=0,review_until=unixepoch()+?
                     WHERE review_token=? AND review_sending=1 AND review_until>unixepoch()""",
                     (LEASE_SECONDS, token)).rowcount
@@ -290,7 +367,8 @@ def _validate_decisions(decisions):
         raise ValueError("每批只能提交 1 至 6 页")
     seen = set()
     for d in decisions:
-        if (not isinstance(d, dict) or d.keys() - {"layout", "join"} != {"token", "decision", "reason"}
+        if (not isinstance(d, dict) or d.keys() - {"layout", "join", "pair_clear"} != {"token", "decision", "reason"}
+                or ("pair_clear" in d and type(d["pair_clear"]) is not bool)
                 or ("layout" in d and (type(d["layout"]) is not str or d["layout"] not in LAYOUTS))
                 or ("join" in d and (type(d["join"]) is not str or d["join"] not in JOINS))):
             raise ValueError("无效的复核字段")
@@ -303,20 +381,38 @@ def _validate_decisions(decisions):
         seen.add(token)
 
 
-def _recommendation(d, layout_only):
+def _recommendation(d, layout_only, pair_checked=False):
     # 两项独立检查。即使有分镜，任一方向可能与邻页相接也不能自动保留。
     layout = d.get("layout", "unclear")
     join = d.get("join", "unclear")
-    suspect = layout not in ("panels", "blank") or join != "none"
-    keep = d["decision"] == "keep" and not suspect
+    clear = layout in ("panels", "blank") or (pair_checked and not layout_only and layout == "single")
+    suspect = not clear or join != "none"
+    keep = d["decision"] == "keep" and not suspect and not d.get("pair_clear")
     angle = 0 if layout_only else _ANGLE[d["decision"]]
     reason = d["reason"]
     if suspect and ("layout" in d or "join" in d or d["decision"] == "keep" or layout_only):
         details = [JOINS[join]] if join != "none" else []
-        if layout not in ("panels", "blank"):
+        if not clear:
             details.append(LAYOUTS[layout])
         reason = ("检查拼接 · " + "，".join([*details, reason]))[:100].rstrip()
     return keep, angle, reason
+
+
+def _submit_pair(db, row, d):
+    from .pairscan import dismiss
+
+    # 旧客户端可能把临时合成预览误认作已拼好的单页，必须显式确认两张原图均正确。
+    if (d.get("pair_clear") is True and d["decision"] == "keep" and d.get("join") == "none"
+            and d.get("layout") in ("panels", "single", "blank")
+            and _pair_spec(row)["angles"] == [0, 0]):
+        dismiss(db, row["id"], ai=True)
+        return
+    # 一条配对没有唯一的旋转目标，保留本地预览角度和独立的单页转向建议。
+    join = d.get("join", "unclear")
+    hint = JOINS[join] + "，" if join != "none" else ""
+    reason = ("检查拼接 · " + hint + d["reason"])[:100].rstrip()
+    db.conn.execute("""UPDATE questions SET precheck='manual',review_token=NULL,review_until=0,
+                       review_sending=0,review_reason=? WHERE id=?""", (reason, row["id"]))
 
 
 def _submit(db, workspace, library, scan_id, decisions):
@@ -349,10 +445,15 @@ def _submit(db, workspace, library, scan_id, decisions):
                 fresh = _candidate(db, row["id"], token) if row else None
                 if not fresh:
                     continue  # 人工操作或其他客户端已先提交，旧答复不再生效。
-                if (not _same_page(row, fresh) or token != _token(fresh, scan_id, token[:32])
-                        or db.pending(Path(row["path"]))):
+                if not _matches_lease(db, fresh, scan_id, token):
+                    continue
+                if not _same_page(row, fresh) or db.pending(Path(row["path"])):
                     raise ValueError("原书或复核状态已经变化")
-                keep, angle, reason = _recommendation(d, row["spread_edit"] is not None)
+                if row["pair_info"] is not None:
+                    _submit_pair(db, row, d)
+                    submitted += 1
+                    continue
+                keep, angle, reason = _recommendation(d, row["spread_edit"] is not None, row["pair_checked"])
                 if keep and row["spread_edit"]:
                     # 恢复原已接受记录，既不重新写回，也不把已转正页算作「已保留原图」。
                     db.conn.execute("DELETE FROM questions WHERE id=?", (row["id"],))

@@ -1,0 +1,220 @@
+"""临时书与程序绘制的图形。覆盖扫描、补查、整书定向、侧画和确认边界。"""
+
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest import TestCase
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from PIL import Image, ImageDraw
+
+from comicfix import history, jobs, pairscan, pairmodel
+from comicfix.engine import Engine, PreviewStopped
+from comicfix.ledger import Ledger, key, stamp
+from comicfix.pages import Report
+from comicfix.vision import Decision, digest
+
+
+NORMAL = Decision(0, 0, .99)
+
+
+def hint(reverse=True, score=.94):
+    return dict(score=score, angles=[0, 0], vertical=False, reverse=reverse, reason="跨页")
+
+
+class BookScanTests(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "日漫").mkdir()
+        self.path = self.root / "日漫" / "book.cbz"
+        self.db = Ledger(self.root / "record.sqlite3")
+        self.db.precheck_enabled = True
+        self.addCleanup(self.db.close)
+        self.engine = Engine(self.db, self.root, None, lambda im: NORMAL)
+
+    def book(self, direction="rtl", names=("1", "2", "10"), *, epub=False):
+        if epub:
+            self.path = self.path.with_suffix(".epub")
+        with ZipFile(self.path, "w") as z:
+            if epub:
+                z.writestr("mimetype", "application/epub+zip")
+                files = ''.join(f'<item id="a{n}" href="{n}.png" media-type="image/png"/>' for n in names)
+                refs = ''.join(f'<itemref idref="a{n}"/>' for n in names)
+                z.writestr("content.opf", f'<package><manifest>{files}</manifest>'
+                           f'<spine page-progression-direction="{direction}">{refs}</spine></package>')
+            elif direction:
+                tag = ("<Manga>YesAndRightToLeft</Manga>" if direction == "rtl" else
+                       "<ReadingDirection>LeftToRight</ReadingDirection>")
+                z.writestr("ComicInfo.xml", f"<ComicInfo>{tag}</ComicInfo>")
+            for n in reversed(dict.fromkeys(names)):
+                with Image.new("RGB", (200+int(n), 300), "white") as page:
+                    ImageDraw.Draw(page).rectangle((10, 10, 110, 100), fill="black")
+                    buf = BytesIO()
+                    page.save(buf, "PNG")
+                    z.writestr(n+".png", buf.getvalue())
+
+    def scan(self):
+        return self.engine.process(self.path, apply=True)
+
+    def test_spine_first_both_normal_and_manual_override_persists(self):
+        self.book("ltr", ("10", "1", "2"), epub=True)
+        before = digest(self.path)
+        seen = []
+
+        def check(x, y, turns, *, rtl):
+            seen.append((x.shape[0], y.shape[0], rtl))
+            return hint(rtl) if x.shape[0] == 210 else None
+
+        with patch.object(pairmodel, "match", side_effect=check):
+            res = self.scan()
+            self.assertEqual(seen, [(210, 201, False), (201, 202, False)])
+            self.assertEqual((res.pairs.published, res.pairs.checked), (1, 2))
+            row, = history.records(self.db, "inbox", search="1.png")
+            self.assertEqual(row["pair"]["names"], ["10.png", "1.png"])
+            self.assertEqual(row["reading_rtl"], 0)
+            self.assertEqual(self.scan().action, "skipped")
+            history.set_reading_direction(self.db, key(self.path), True)
+            self.assertEqual(self.scan().action, "matched")
+            self.assertEqual(seen[2:], [(210, 201, True), (201, 202, True)])
+            fresh, = history.records(self.db, "inbox")
+            self.assertEqual(fresh["pair"]["names"], ["1.png", "10.png"])
+            self.assertEqual(fresh["reading_rtl"], 1)
+            self.assertEqual(self.scan().action, "skipped")
+            self.assertEqual(digest(self.path), before)
+
+    def test_cbz_no_metadata_sample_once_fixed_across_order(self):
+        self.book(None, tuple(str(i) for i in range(1, 42)))
+        calls = []
+
+        def vote(x, y, turns, *, rtl):
+            calls.append(rtl)
+            return hint(False) if rtl is None else None
+
+        with patch.object(pairmodel, "match", side_effect=vote):
+            result = self.scan().pairs
+        self.assertEqual(calls, [None]*32 + [False]*40)
+        self.assertFalse(result.rtl)
+        self.assertEqual(result.source, "整书抽样")
+        self.assertEqual(pairscan._direction(None, None, [], [], vote), (True, "默认"))
+        self.assertEqual(pairscan._direction(None, None, [False], [], vote), (False, "本书拼接记录"))
+
+    def test_weak_single_removed_after_pair_pass_only(self):
+        self.book()
+        plain = Decision(0, 90, .41, True, regular=True, document=(.38, .22, .14, .26))
+        strong = Decision(270, 270, .98)
+        self.engine.detector = lambda im: strong if im.width == 201 else plain
+        with patch.object(pairmodel, "match", return_value=None):
+            result = self.scan()
+        self.assertEqual(result.pairs.quiet, 2)
+        item, = history.records(self.db, "inbox")
+        self.assertEqual((item["name"], item["suggestion"]), ("1.png", 270))
+        self.assertFalse(result.report.turned)
+
+    def test_uncertain_spine_never_falls_back_or_filters(self):
+        self.book("ltr", ("1", "10", "1"), epub=True)
+        self.engine.detector = lambda im: Decision(0, 0, .5, True, regular=True, document=(.4, .2, .2, .2))
+        with patch.object(pairmodel, "match") as check:
+            result = self.scan()
+        check.assert_not_called()
+        self.assertEqual(result.pairs.quiet, 0)
+        self.assertEqual(history.count(self.db, "inbox"), 2)
+        self.assertFalse(self.db.conn.execute("SELECT max(pair_checked) FROM review_candidates").fetchone()[0])
+
+    def test_supplement_existing_book_preserves_earlier_choice_and_suggestion(self):
+        self.book()
+        self.db.finish(self.path, stamp(self.path), digest(self.path), "checked",
+                       Report(pages=3, review={"1.png": {}, "2.png": {"deferred_angle": 90}}))
+        rows = {r["name"]: r["id"] for r in history.records(self.db, "inbox")}
+        history.accept(self.db, rows["1.png"])
+        self.engine.detector = None
+        with patch.object(pairmodel, "match", side_effect=[hint(), hint(score=.85)]):
+            result = self.scan()
+        self.assertEqual(result.action, "matched")
+        self.assertEqual(result.pairs.published, 1)
+        item, = history.records(self.db, "inbox")
+        self.assertEqual(history.count(self.db, "kept"), 1)
+        with self.assertRaises(ValueError):
+            history.accept(self.db, item["id"])
+        with self.assertRaises(ValueError):
+            jobs.enqueue(self.db, item["id"], 90)
+        self.assertEqual(self.db.details(self.path, stamp(self.path), visible=True)["review"], 1)
+        history.dismiss_pair(self.db, item["id"])
+        other, = history.records(self.db, "inbox")
+        self.assertEqual(other["name"], "2.png")
+        self.assertEqual(other["partner"], "10.png")
+        history.dismiss_pair(self.db, other["id"])
+        after, = history.records(self.db, "inbox")
+        self.assertEqual((after["id"], after["suggestion"]), (rows["2.png"], 90))
+        self.assertEqual(self.scan().action, "skipped")
+
+    def test_joint_orientation_compensates_wrong_individual_guess(self):
+        self.book(names=("1", "2"))
+        self.engine.detector = lambda im: (Decision(0, 90, .74, True, regular=True) if im.width < im.height
+                          else Decision(0, 270, .59, True, document=(.15,.52,.20,.13),
+                                        lettering={"kind": "snippet", "angle": 270}))
+        with patch.object(pairmodel, "match", return_value=hint()):
+            self.scan()
+        row, = history.records(self.db, "inbox")
+        self.assertTrue(row["pair"]["vertical"])
+        self.assertEqual(row["pair"]["names"], ["1.png", "2.png"])
+        self.assertEqual(row["pair"]["angles"], [270, 270])
+        self.assertTrue(row["reading_rtl"])
+
+    def test_stop_during_pairs_keeps_previous_book_unmarked(self):
+        self.book()
+        stop = Event()
+        before = digest(self.path)
+        with patch.object(pairmodel, "match", side_effect=lambda *a, **k: stop.set()):
+            with self.assertRaises(PreviewStopped):
+                self.engine.process(self.path, apply=True, stop=stop)
+        self.assertFalse(self.db.current(self.path, stamp(self.path)))
+        self.assertTrue(pairscan.needed(self.db, self.path, before))
+        self.assertEqual(digest(self.path), before)
+        with patch.object(pairmodel, "match", return_value=None):
+            self.assertEqual(self.scan().pairs.checked, 2)
+        self.assertFalse(pairscan.needed(self.db, self.path, before))
+
+
+    def test_same_content_new_path_reuses_evidence_without_copying_decisions(self):
+        self.book()
+        self.db.finish(self.path, stamp(self.path), digest(self.path), "checked",
+                       Report(pages=3, review={"2.png": {"deferred_angle": 90}}))
+        history.set_reading_direction(self.db, key(self.path), False)
+        new = self.path.with_name("copy.cbz")
+        new.write_bytes(self.path.read_bytes())
+        with patch.object(pairmodel, "match", side_effect=[hint(score=.56), None]) as model:
+            self.engine.process(new, apply=True)
+        self.assertEqual(model.call_args_list[0].args[2], (0, 90))
+        row, = history.records(self.db, "inbox", search="copy.cbz")
+        self.assertTrue(row["pair"])
+        self.assertTrue(row["reading_rtl"])
+
+    def test_direction_change_reopens_rejected_seam_and_rotation_invalidates_scan(self):
+        self.book(names=("1", "2"))
+        self.engine.detector = lambda im: Decision(90, 90, .99)
+        with patch.object(pairmodel, "match", side_effect=[hint(), hint(False)]):
+            self.scan()
+            first, = history.records(self.db, "inbox")
+            history.dismiss_pair(self.db, first["id"])
+            self.assertEqual(self.scan().action, "skipped")
+            history.set_reading_direction(self.db, key(self.path), False)
+            self.scan()
+        second, = history.records(self.db, "inbox")
+        self.assertEqual(second["pair"]["names"], ["1.png", "2.png"])
+        history.dismiss_pair(self.db, second["id"])
+        row = history.records(self.db, "inbox")[0]
+        history.repair(self.engine, self.root, row["id"], 90)
+        self.assertTrue(pairscan.needed(self.db, self.path, digest(self.path)))
+        self.assertFalse(self.db.conn.execute("SELECT 1 FROM pair_rejections").fetchone())
+
+    def test_moderate_score_requires_other_evidence(self):
+        self.book()
+        with patch.object(pairmodel, "match", side_effect=[hint(score=.58), hint(score=.88)]):
+            result = self.scan()
+        self.assertEqual(result.pairs.checked, 2)
+        row, = history.records(self.db, "inbox")
+        self.assertEqual((row["name"], row["partner"]), ("2.png", "10.png"))

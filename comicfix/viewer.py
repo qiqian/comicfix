@@ -43,7 +43,7 @@ class _Images(HTMLParser):
                 break
 
 
-def _spine(z: ZipFile, pictures: set[str], *, strict=False):
+def _spine(z: ZipFile, pictures: set[str], *, strict=False, metadata=None):
     """按正文出现次序列图。保留跨页重复引用，方便相邻页查询识别歧义。"""
     remaining = _SPINE_BYTES
     documents_left = 4096
@@ -91,6 +91,10 @@ def _spine(z: ZipFile, pictures: set[str], *, strict=False):
         if entry is not None:
             opf = _target("", entry.get("full-path", ""))
     package = ET.fromstring(document(opf))
+    if metadata is not None:
+        spine = package.find("./{*}spine")
+        if spine is not None:
+            metadata["direction"] = spine.get("page-progression-direction", "").strip().lower()
     manifest = {}
     for item in package.findall("./{*}manifest/{*}item"):
         key = item.get("id")

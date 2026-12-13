@@ -16,7 +16,7 @@ _QUESTION_MODES = {"review", "kept", "important", "optional"}
 _INBOX_MODES = {"inbox", "focus"}  # 兼容旧版调用，所有未确认页均进入同一待处理列表。
 _EDITS = """ FROM edits e JOIN history h ON h.id=e.event
     LEFT JOIN questions link ON link.spread_edit=e.id AND link.spread_edit>0 """
-_QUESTIONS = " FROM questions e JOIN files h ON h.path_key=e.path_key "
+_QUESTIONS = " FROM review_candidates e JOIN files h ON h.path_key=e.path_key "
 
 
 def _filter(mode, search):
@@ -38,10 +38,16 @@ def _filter(mode, search):
         clause += " AND lower(substr(h.path,-4)) <> '.pdf'"
         clause += (" AND NOT EXISTS (SELECT 1 FROM repair_queue q WHERE q.path_key=e.path_key "
                    "AND (q.partner=e.name OR (q.join_info IS NOT NULL AND q.name=e.name)))")
+    if mode == "review":
+        clause += """ AND NOT EXISTS (SELECT 1 FROM repair_queue j WHERE j.path_key=e.path_key
+                   AND (e.name IN (j.name,j.partner) OR e.partner IN (j.name,j.partner)))"""
     values = ()
     if search.strip():
         clause += " AND (instr(lower(h.path),lower(?)) OR instr(lower(e.name),lower(?))"
         values = (search.strip(), search.strip())
+        if mode == "review":
+            clause += " OR instr(lower(e.partner),lower(?))"
+            values += (search.strip(),)
         if mode in ("accepted", "joined", "all"):
             clause += (" OR instr(lower(json_extract(e.join_info,'$.names[0]')),lower(?))"
                        " OR instr(lower(json_extract(e.join_info,'$.names[1]')),lower(?))")
@@ -84,8 +90,10 @@ def _review_fields(alias):
 
 
 # 回查只暂时改变显示状态。既有修改仍用正 ID、原始角度和同一条操作历史。
+_DIRECTION = """COALESCE((SELECT rtl FROM reading_preferences WHERE path_key=e.path_key),
+                       (SELECT rtl FROM pair_scans WHERE path_key=e.path_key)) AS reading_rtl"""
 _SELECT = f"""
-    SELECT e.id,e.event,e.path_key,e.name,e.angle,e.total,e.basis,e.basis_sha,e.score,
+    SELECT {_DIRECTION},e.id,e.event,e.path_key,e.name,e.angle,e.total,e.basis,e.basis_sha,e.score,
            CASE WHEN link.id IS NULL THEN e.accepted_at END AS accepted_at,
            e.replaced_by,e.join_info,{_review_fields("link")},
            h.path,h.action,h.original,h.output,h.backup,h.recorded_at,
@@ -107,7 +115,7 @@ _SELECT = f"""
 
 # 负数 ID 与已发生的修改区分。待复核页还未写回，页码和对照图都取自当前文件。
 _QUESTION_SELECT = f"""
-    SELECT -e.id AS id, NULL AS event, e.path_key, e.name, e.guess, e.score, e.model,
+    SELECT {_DIRECTION},e.pair_info,e.partner,-e.id AS id, NULL AS event, e.path_key, e.name, e.guess, e.score, e.model,
            e.guess AS raw_guess, e.priority, e.suggestion, {_review_fields("e")},
            0 AS angle, 0 AS total, e.confirmed_at AS accepted_at, NULL AS replaced_by,
            h.path, 'question' AS action, e.opened_at AS recorded_at, h.path AS backup,
@@ -145,6 +153,7 @@ def records(db: Ledger, mode="pending", search="", limit=100, offset=0) -> list[
     result = []
     for record in db.conn.execute(query, (*values, limit, offset)):
         row = dict(record)
+        row["pair"] = json.loads(row["pair_info"]) if row.get("pair_info") else None
         if mode in ("important", "optional", "kept"):
             row["guess"] = row["suggestion"]
         row["time"] = datetime.fromisoformat(row["recorded_at"]).astimezone().strftime("%Y-%m-%d %H:%M")
@@ -217,6 +226,8 @@ def accept(db, edit_id, accepted=True):
             row = db.conn.execute(_QUESTION_SELECT + " WHERE e.id=?", (-edit_id,)).fetchone()
             if not row:
                 raise ValueError("此页已修复，请刷新列表")
+            if row["pair_info"]:
+                raise ValueError("请预览拼接，或选择不拼接后再处理单页")
             if Path(row["path"]).suffix.lower() == ".pdf":
                 raise ValueError("PDF 仅保留历史记录")
             pending = db.pending(Path(row["path"]))
@@ -292,6 +303,8 @@ def _repair_record(db, edit_id, clockwise, *, joining=False):
     row = db.conn.execute(query + " WHERE e.id=?", (abs(edit_id),)).fetchone()
     if not row or row["replaced_by"]:
         raise ValueError("该页已有后续修改，请刷新记录")
+    if question and row["pair_info"] and not joining:
+        raise ValueError("请先处理配对建议，再旋转单页")
     if Path(row["path"]).suffix.lower() == ".pdf":
         raise ValueError("已跳过 PDF，不再写回此文件")
     if not clockwise and not row["total"] and not joining:
@@ -537,3 +550,24 @@ def repair(engine: Engine, library: Path, edit_id: int, clockwise: int) -> int:
     with db.guard:
         return db.conn.execute("SELECT id FROM edits WHERE path_key=? AND name=? ORDER BY id DESC LIMIT 1",
                                (pk, items[0]["name"])).fetchone()[0]
+
+
+@serialized
+def dismiss_pair(db, edit_id):
+    from . import pairscan
+    with db.conn:
+        row = db.conn.execute(_QUESTION_SELECT + " WHERE e.id=? AND e.pair_info IS NOT NULL",
+                              (-edit_id,)).fetchone()
+        if not row:
+            raise ValueError("配对已变化，请刷新")
+        path = _question_file(row)
+        if db.pending(path):
+            raise ValueError("这本书正在写回，请稍后再试")
+        pairscan.dismiss(db, -edit_id)
+
+
+@serialized
+def set_reading_direction(db, path_key, rtl):
+    with db.conn:
+        db.conn.execute("INSERT OR REPLACE INTO reading_preferences VALUES(?,?)", (path_key, int(bool(rtl))))
+        db.conn.execute("UPDATE pair_scans SET version='' WHERE path_key=? AND rtl<>?", (path_key, int(bool(rtl))))

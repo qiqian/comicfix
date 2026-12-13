@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 from datetime import datetime, timezone
 
+from . import pairscan
 from .pages import Report
 from .vision import MODEL_VERSION, Decision, advice
 
@@ -261,6 +262,8 @@ class Ledger:
                                     row["finished_at"])
                 self.conn.execute("PRAGMA user_version=1")
 
+        pairscan.install(self.conn)
+
     def close(self):
         self.conn.close()
 
@@ -302,7 +305,7 @@ class Ledger:
         return {r[0] for r in self.conn.execute("""
             SELECT q.name FROM questions q JOIN files f USING(path_key)
             WHERE q.path_key=? AND f.sha256=? AND q.confirmed_at IS NULL AND q.model<>?
-            AND q.spread_edit IS NULL
+            AND q.spread_edit IS NULL AND q.pair_info IS NULL
             AND q.review_reason='' AND (?=0 OR (q.precheck='waiting'
                 AND q.review_until<=unixepoch()))
             AND NOT EXISTS(SELECT 1 FROM repair_queue j WHERE j.edit_id=-q.id
@@ -369,7 +372,7 @@ class Ledger:
             raise ValueError("本书复核期间收到手动操作，先完成手动写回，再重查其余页")
 
     @serialized
-    def finish(self, path, signature, sha, action, report=None, original=None, backup=None):
+    def finish(self, path, signature, sha, action, report=None, original=None, backup=None, *, pairs=None):
         time = now()
         pk = key(path)
         with self.conn:
@@ -386,6 +389,9 @@ class Ledger:
                     # 拼接参数只在操作记录保存一份，去重报告不保留已删除的两页或队列明细。
                     saved = replace(report, manual=None)
                 for item in items:
+                    pairscan.invalidate_page(self.conn, pk, item["name"])
+                    if item.get("removed"):
+                        pairscan.invalidate_page(self.conn, pk, item["removed"])
                     if "trim_edit" not in item:
                         self.conn.execute("DELETE FROM questions WHERE path_key=? AND name=?", (pk, item["name"]))
                         if item.get("join_info"):
@@ -425,6 +431,9 @@ class Ledger:
                                      for name, entry in report.review.items()})
                 self._questions(pk, report.review, report.model, time)
             elif not prior or prior[0] != sha:
+                self.conn.execute("DELETE FROM pair_scans WHERE path_key=?", (pk,))
+                for table in ("pair_rejections", "pair_alternatives", "pair_unchecked"):
+                    self.conn.execute(f"DELETE FROM {table} WHERE path_key=?", (pk,))
                 self.conn.execute("DELETE FROM questions WHERE path_key=?", (pk,))
                 if report:
                     self._questions(pk, report.review, report.model, time)
@@ -443,6 +452,14 @@ class Ledger:
                                       (sha, saved.pages, len(saved.turned), len(saved.review), payload, time))
             self.conn.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?)",
                               (key(path), str(path), signature, sha, time))
+            if manual:
+                self.conn.execute("UPDATE pair_scans SET sha256=? WHERE path_key=? AND sha256=?",
+                                  (sha, pk, original))
+                if any(not item.get("join_info") and "trim_edit" not in item for item in items):
+                    # 单页旋转会改变实际接边，下次选中这本书时补查。
+                    self.conn.execute("UPDATE pair_scans SET version='' WHERE path_key=?", (pk,))
+            if pairs is not None:
+                pairscan.publish(self, pk, pairs)
             event = self.conn.execute("INSERT INTO history(path,action,original,output,backup,recorded_at) "
                                       "VALUES (?,?,?,?,?,?)",
                                       (str(path), "manual" if manual else action, original or sha, sha,
@@ -487,7 +504,7 @@ class Ledger:
                               (str(path), "error", message, now()))
 
     @serialized
-    def details(self, path, signature):
+    def details(self, path, signature, *, visible=False):
         row = self.conn.execute("""
             SELECT f.path, f.sha256, r.report, r.pages, r.turned, r.review
             FROM files f JOIN results r USING(sha256) WHERE f.path_key=? AND f.stamp=?""",
@@ -498,7 +515,7 @@ class Ledger:
         report = json.loads(row["report"])
         active = {}
         for item in self.conn.execute("""SELECT name,guess,score,model,priority,suggestion FROM questions
-                WHERE path_key=? AND confirmed_at IS NULL AND COALESCE(spread_edit,0)=0 AND NOT EXISTS
+                WHERE path_key=? AND pair_info IS NULL AND confirmed_at IS NULL AND COALESCE(spread_edit,0)=0 AND NOT EXISTS
                 (SELECT 1 FROM repair_queue j WHERE j.edit_id=-questions.id
                  OR (j.path_key=questions.path_key AND questions.name IN (j.name,j.partner)))""", (key(path),)):
             name = item["name"]
@@ -508,6 +525,18 @@ class Ledger:
             active[name] = dict(entry, raw_guess=item["guess"], guess=item["suggestion"],
                                 suggestion=item["suggestion"], priority=bool(item["priority"]),
                                 score=item["score"], review=True, angle=0, model=item["model"])
+        if visible:
+            # 对外导出按待办计数。内部写回仍需保留被配对临时覆盖的单页详情。
+            shown = {}
+            for q in self.conn.execute("""SELECT name,pair_info FROM review_candidates e
+                    WHERE path_key=? AND confirmed_at IS NULL AND COALESCE(spread_edit,0)=0
+                    AND NOT EXISTS(SELECT 1 FROM repair_queue j WHERE j.path_key=e.path_key
+                        AND (e.name IN (j.name,j.partner) OR e.partner IN (j.name,j.partner)))""", (key(path),)):
+                if q["pair_info"]:
+                    shown[q["name"]] = {"pair": json.loads(q["pair_info"])}
+                elif q["name"] in active:
+                    shown[q["name"]] = active[q["name"]]
+            active = shown
         report["review"] = active
         details.update(review=len(active), report=json.dumps(report, ensure_ascii=False))
         return details

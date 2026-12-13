@@ -1,0 +1,100 @@
+import unittest
+from random import Random
+
+from comicfix import pairmodel
+from PIL import Image, ImageDraw
+
+
+def spread():
+    """只用程序绘制的弯折线稿，不依赖任何用户图片或操作记录。"""
+    canvas = Image.new("L", (600, 450), 255)
+    rng = Random(45)
+    draw = ImageDraw.Draw(canvas)
+    for _ in range(42):
+        y = rng.randint(40, 410)
+        draw.line((rng.randint(0, 200), y, rng.randint(400, 600), y + rng.randint(-80, 80)),
+                  fill=rng.randint(0, 70), width=rng.randint(1, 12))
+    return canvas.crop((300, 0, 600, 450)), canvas.crop((0, 0, 300, 450))
+
+
+def compare(first, second, **options):
+    return pairmodel.match(pairmodel.features(first), pairmodel.features(second), **options)
+
+
+class PairModelTests(unittest.TestCase):
+    def test_horizontal_order_and_vote(self):
+        a, b = spread()
+        self.assertEqual(a.size, (300, 450))
+        for first, second, reverse in ((a, b, True), (b, a, False)):
+            for rtl in (reverse, None):
+                result = compare(first, second, rtl=rtl)
+                self.assertFalse(result["vertical"])
+                self.assertEqual(result["reverse"], reverse)
+                self.assertGreater(result["score"], .8)
+                self.assertEqual(result["angles"], [0, 0])
+        self.assertEqual(a.size, (300, 450))
+        self.assertLess(pairmodel.features(a).image.nbytes, 100 * 1024)
+
+    def test_vertical_both_orders(self):
+        a, b = (p.transpose(Image.Transpose.TRANSPOSE) for p in spread())
+        for first, second, reverse in ((a, b, True), (b, a, False)):
+            result = compare(first, second, rtl=not reverse)
+            self.assertTrue(result["vertical"])
+            self.assertEqual(result["reverse"], reverse)
+
+    def test_rotation_hint_in_page_order(self):
+        a, b = spread()
+        b = b.transpose(Image.Transpose.ROTATE_90)
+        result = compare(a, b, angles=(0, 90))
+        self.assertEqual(result["angles"], [0, 90])
+        self.assertTrue(result["reverse"])
+        self.assertFalse(result["vertical"])
+        self.assertIsNotNone(compare(a, b))
+        with self.assertRaises(ValueError):
+            compare(a, b, angles=(0, 37))
+
+    def test_both_sideways_pages_keep_orientation_hint(self):
+        a, b = spread()
+        for first, second, rtl in ((a, b, True), (b, a, False)):
+            for angle in (90, 270):
+                result = compare(first, second, angles=(angle, angle), rtl=rtl)
+                self.assertEqual(result["angles"], [angle, angle])
+                self.assertTrue(result["vertical"])
+                self.assertEqual(result["reverse"], rtl if angle == 90 else not rtl)
+
+    def test_missing_seam_and_shift(self):
+        a, b = spread()
+        a, b = a.crop((9, 0, 300, 450)), b.crop((0, 12, 289, 450))
+        self.assertFalse(compare(a, b)["vertical"])
+
+    def test_half_panel_and_white_margin(self):
+        a, b = spread()
+        for p in a, b:
+            ImageDraw.Draw(p).rectangle((0, 193, 300, 450), fill=255)
+        self.assertFalse(compare(a, b)["vertical"])
+        a, b = spread()
+        ImageDraw.Draw(a).rectangle((0, 0, 14, 450), fill=255)
+        ImageDraw.Draw(b).rectangle((286, 0, 300, 450), fill=255)
+        self.assertFalse(compare(a, b)["vertical"])
+
+    def test_frame_blank_and_duplicate(self):
+        a, b = spread()
+        self.assertIsNone(compare(a, a.copy()))
+        for color in (0, 255):
+            self.assertIsNone(compare(a, Image.new("L", a.size, color)))
+        for p in a, b:
+            d = ImageDraw.Draw(p)
+            d.rectangle((0, 0, 299, 449), outline=255, width=19)
+            d.rectangle((20, 20, 280, 430), outline=0, width=4)
+        self.assertIsNone(compare(a, b))
+
+    def test_noise_does_not_pair(self):
+        rng = Random(77)
+        pages = [pairmodel.features(Image.frombytes("L", (610, 850), rng.randbytes(610 * 850)))
+                 for _ in range(4)]
+        for first, second in zip(pages, pages[1:]):
+            self.assertIsNone(pairmodel.match(first, second, rtl=None))
+
+
+if __name__ == "__main__":
+    unittest.main()

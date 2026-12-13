@@ -29,11 +29,11 @@ def validate(spec):
         raise ValueError("拼接页名、方向或预览版本无效")
 
 
-def _order(z, epub):
+def _order(z, epub, *, metadata=None):
     pictures = list(_picture_names(z, _members(z, epub)))
     if epub:
         # 与「看前后页」共用同一阅读顺序，写回时不能回退到文件名推断。
-        return [name for name, _ in groupby(_spine(z, set(pictures), strict=True))]
+        return [name for name, _ in groupby(_spine(z, set(pictures), strict=True, metadata=metadata))]
     return sorted(pictures, key=_natural)
 
 
