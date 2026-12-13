@@ -241,6 +241,7 @@ class DeferredUI(TestCase):
             window.confirm_button.invoke()
             submit.assert_called_once()
             self.assertEqual(submit.call_args.args[1]["trim"], [1, 2])
+            self.assertEqual(submit.call_args.args[1]["tuning"]["spacing"], dict(auto=-3, final=-3, manual=False))
 
     def test_manual_border_choice_follows_preview_and_resets_on_new_join(self):
         panel, window = self.app.review, self.pages
@@ -337,6 +338,7 @@ class DeferredUI(TestCase):
             self.assertEqual(detect.call_count, 2)
             self.assertEqual(submit.call_args.args[1]["gap"], 12)
             self.assertEqual(submit.call_args.args[1]["gap_color"], "white")
+            self.assertEqual(submit.call_args.args[1]["tuning"]["spacing"], dict(auto=28, final=12, manual=True))
 
     def test_white_trim_precedes_auto_and_manual_gap(self):
         window = self.pages

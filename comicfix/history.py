@@ -254,6 +254,28 @@ def records(db: Ledger, mode="pending", search="", limit=100, offset=0) -> list[
     return [_decode(record, mode) for record in db.conn.execute(query, (*values, limit, offset))]
 
 
+@serialized
+def manual_tuning_samples(db: Ledger) -> list[dict]:
+    """只读已确认的拼接。targets 只含手调过的轴，显式选择的 0 也是有效样本。"""
+    from .spread import check_details
+
+    samples = []
+    for row in db.conn.execute("""
+            SELECT e.id, e.name, e.join_info, h.path, h.original, h.recorded_at
+            FROM edits e JOIN history h ON h.id=e.event
+            WHERE e.join_info IS NOT NULL AND e.accepted_at IS NOT NULL
+              AND (json_extract(e.join_info,'$.tuning.spacing.manual')=1
+                OR json_extract(e.join_info,'$.tuning.offset.manual')=1)
+            ORDER BY e.id"""):
+        details = json.loads(row["join_info"])
+        check_details(details, row["name"])
+        tuning = details["tuning"]
+        targets = {k: tuning[k]["final"] for k in ("spacing", "offset") if tuning[k]["manual"]}
+        samples.append(dict(edit_id=row["id"], path=row["path"], original=row["original"],
+                            recorded_at=row["recorded_at"], details=details, targets=targets))
+    return samples
+
+
 def _question_file(row):
     path = Path(row["path"])
     if (key(path) != row["path_key"] or _link(path) or not path.is_file()

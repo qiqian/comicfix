@@ -62,6 +62,21 @@ class SpreadGapTests(TestCase):
             with self.subTest(gap=gap), self.assertRaises(ValueError):
                 spread._assemble([Image.new("RGB", (20, 30))] * 2, True, [0, 0], [[0, 5, 1]], gap=gap)
 
+    def test_signed_tuning_matches_confirmed_geometry(self):
+        spacing = dict(auto=-7, final=-3, manual=True)
+        offset = dict(auto=2, final=2, manual=False)
+        tuning = dict(model=spread.SEAM_VERSION, spacing=spacing, offset=offset)
+        spec = dict(names=["1.png", "2.png"], angles=[0, 0], vertical=False, stamp="stamp",
+                    trim=[1, 2], offset=2)
+        spread.validate(dict(spec, tuning=tuning))
+        for bad in (None, {}, dict(tuning, spacing=dict(spacing, manual=1)),
+                    dict(tuning, spacing=dict(spacing, final=-4)), dict(tuning, spacing=dict(spacing, final=1)),
+                    dict(tuning, offset=dict(offset, auto=1)), dict(tuning, offset=dict(offset, auto=False)),
+                    dict(tuning, offset=dict(offset, auto=-49, manual=True)),
+                    dict(tuning, offset=dict(offset, final=3, manual=True))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                spread.validate(dict(spec, tuning=bad))
+
     def test_trim_then_space_straight_and_sloping_edges(self):
         from test_seam import complementary, encode, pair
         path, dest = self.root / "book.cbz", self.root / "out.cbz"
@@ -106,6 +121,34 @@ class SpreadGapTests(TestCase):
                 with self.subTest(sloping=sloping, vertical=vertical), self.assertRaisesRegex(ValueError, "裁量"):
                     spread.render_join(path, dest, dict(base, trim=unsafe, gap=9, gap_color="black"))
 
+    def test_only_explicitly_adjusted_axes_become_targets(self):
+        workspace = Workspace(self.root / "state")
+        path = self.root / "日漫" / "微调.cbz"
+        path.parent.mkdir()
+        with ZipFile(path, "w") as book:
+            for i in range(1, 7):
+                book.writestr(f"{i}.png", picture(i))
+        version = stamp(path)
+        with workspace.use() as db:
+            db.finish(path, version, digest(path), "checked", Report(pages=6))
+            for i in (1, 3, 5):
+                tuning = dict(model=spread.SEAM_VERSION,
+                              spacing=dict(auto=6, final=0 if i == 1 else 6, manual=i == 1),
+                              offset=dict(auto=2, final=-3 if i == 3 else 2, manual=i == 3))
+                spec = dict(names=[f"{i}.png", f"{i+1}.png"], angles=[0, 0], vertical=i == 3,
+                            stamp=version, offset=tuning["offset"]["final"], tuning=tuning)
+                if i != 1:
+                    spec.update(gap=6, gap_color="black")
+                jobs.enqueue_neighbor_join(db, path, spec["names"][0], spec)
+            worker = jobs.RepairWorker(workspace, self.root, self.root, lambda: None)
+            worker._first = None
+            worker._drain(db)
+            self.assertEqual(jobs.status(db), (0, 0, ""))
+        with workspace.use() as db:
+            self.assertEqual(len(history.records(db, "joined")), 3)
+            targets = {s["details"]["retained"]: s["targets"] for s in history.manual_tuning_samples(db)}
+            self.assertEqual(targets, {"1.png": {"spacing": 0}, "3.png": {"offset": -3}})
+
     def test_queue_restart_both_axes_history_rotation_and_trim_guard(self):
         workspace = Workspace(self.root / "state")
         path = self.root / "日漫" / "合页.cbz"
@@ -117,7 +160,9 @@ class SpreadGapTests(TestCase):
         version = stamp(path)
         specs = [
             dict(names=["2.png", "1.png"], angles=[90, 180], vertical=False,
-                 stamp=version, gap=9, gap_color="black"),
+                 stamp=version, gap=9, gap_color="black",
+                 tuning=dict(model=spread.SEAM_VERSION, spacing=dict(auto=2, final=9, manual=True),
+                             offset=dict(auto=-5, final=0, manual=True))),
             dict(names=["5.png", "4.png"], angles=[0, 270], vertical=True,
                  stamp=version, gap=13, gap_color="white"),
         ]
@@ -126,6 +171,7 @@ class SpreadGapTests(TestCase):
             row, = history.records(db, "inbox")
             jobs.enqueue_join(db, row["id"], specs[0])
             jobs.enqueue_neighbor_join(db, path, "4.png", specs[1])
+            self.assertEqual(history.manual_tuning_samples(db), [])
         with workspace.use() as db:
             queue = db.conn.execute("SELECT * FROM repair_queue").fetchall()
             projected = neighbors.read_neighbors(path, "3.png", version=version, queue=queue, details=True)
@@ -155,6 +201,11 @@ class SpreadGapTests(TestCase):
                         spread.check_details(dict(details, **bad), row["name"])
             history.repair(Engine(db, self.root, None, None), self.root, joined["1.png"]["id"], 90)
         with workspace.use() as db:
+            sample, = history.manual_tuning_samples(db)
+            self.assertEqual(sample["targets"], {"spacing": 9, "offset": 0})
+            self.assertEqual(sample["details"]["tuning"], specs[0]["tuning"])
+            self.assertEqual(sample["details"]["names"], specs[0]["names"])
+            self.assertEqual(sample["path"], str(path))
             for row in history.records(db, "joined"):
                 first = int(Path(row["name"]).stem)
                 self.assertEqual(row["current_total"], 90 if first == 1 else 0)

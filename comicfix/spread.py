@@ -24,6 +24,10 @@ from .viewer import _natural, _picture_names, _spine
 
 
 MAX_GAP = 96
+# 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
+SEAM_VERSION = "seam-1"
+_REQUIRED = {"names", "angles", "vertical", "stamp"}
+_OPTIONAL = {"trim", "gap", "gap_color", "offset", "tuning"}
 
 
 def _check_gap(gap):
@@ -36,9 +40,30 @@ def _check_offset(offset):
         raise ValueError("拼接偏移量无效")
 
 
+def _check_tuning(spec):
+    tuning = spec["tuning"]
+    if (type(tuning) is not dict or tuning.keys() != {"model", "spacing", "offset"}
+            or type(tuning["model"]) is not str or not tuning["model"]):
+        raise ValueError("拼接微调记录不完整")
+    for key in ("spacing", "offset"):
+        item = tuning[key]
+        if (type(item) is not dict or item.keys() != {"auto", "final", "manual"}
+                or type(item["manual"]) is not bool
+                or type(item["auto"]) is not int or type(item["final"]) is not int
+                or (not item["manual"] and item["auto"] != item["final"])):
+            raise ValueError("拼接微调数值或来源无效")
+    _check_offset(tuning["offset"]["auto"])
+    spacing = tuning["spacing"]
+    # 先去白边再加缝时裁量与间距并存，历史上还可能追加去白边。
+    if (not -MAX_PIXELS <= spacing["auto"] <= MAX_GAP
+            or max(0, spacing["final"]) != spec.get("gap", 0)
+            or -spacing["final"] > sum(spec.get("trim", ()))
+            or tuning["offset"]["final"] != spec.get("offset", 0)):
+        raise ValueError("拼接微调记录与确认的预览不一致")
+
+
 def validate(spec):
-    if (not isinstance(spec, dict) or
-            spec.keys() - {"trim", "gap", "gap_color", "offset"} != {"names", "angles", "vertical", "stamp"}):
+    if not isinstance(spec, dict) or spec.keys() - _OPTIONAL != _REQUIRED:
         raise ValueError("拼接参数不完整")
     _trim_pair(spec.get("trim", [0, 0]))
     _check_offset(spec.get("offset", 0))
@@ -46,6 +71,8 @@ def validate(spec):
         if not spec.get("gap") or spec.get("gap_color") not in ("black", "white"):
             raise ValueError("拼接间距或填色无效")
         _check_gap(spec["gap"])
+    if "tuning" in spec:
+        _check_tuning(spec)
     names, angles = spec["names"], spec["angles"]
     if (type(names) is not list or len(names) != 2 or names[0] == names[1]
             or any(type(n) is not str or not n or "\0" in n for n in names)
@@ -316,8 +343,7 @@ def layout(sizes, angles, vertical, trim=(0, 0), *, gap=0, offset=0):
 
 def check_details(details, first):
     """从操作记录恢复前核对像素边界，拒绝损坏的记录。"""
-    validate({k: details[k] for k in ("names", "angles", "vertical", "stamp", "trim", "gap", "gap_color", "offset")
-              if k in details})
+    validate({k: details[k] for k in _REQUIRED | _OPTIONAL if k in details})
     sizes = details.get("sizes")
     positions = details.get("positions")
     if (not isinstance(sizes, list) or len(sizes) != 2

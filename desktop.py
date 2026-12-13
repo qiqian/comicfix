@@ -122,8 +122,15 @@ def join_summary(row, *, detail=False):
         parts.append(item)
     w, h = spec["output_size"]
     if detail:
-        parts.extend(("", f"拼接结果    {spec['retained']}  ({w} × {h})", "",
-                      "两个原页预览由合并图拆分并反向旋转，仅在窗口内显示。"))
+        parts.extend(("", f"拼接结果    {spec['retained']}  ({w} × {h})"))
+        if "tuning" in spec:
+            for key, label in (("spacing", "间距"), ("offset", "位移")):
+                item = spec["tuning"][key]
+                value = f"自动建议 {item['auto']} 像素"
+                if item["manual"]:
+                    value += f" → 手调 {item['final']} 像素"
+                parts.append(f"{label}    {value}")
+        parts.extend(("", "两个原页预览由合并图拆分并反向旋转，仅在窗口内显示。"))
         if spec.get("seam"):
             parts.append(f"沿斜边分段拼接，两页合计去除 {sum(trim)} 像素。")
         if any(trim):
@@ -932,7 +939,15 @@ class PageComparison:
     def confirm(self):
         if (self.enabled and self.spec and self.spacing_valid and not self.detection
                 and self.confirm_button.instate(["!disabled"])):
-            self.submit(self, self.spec)
+            # 只在接受时记录当前预览。零值在实际合图参数中可以省略，在手调记录中必须保留。
+            spec = self.spec.copy()
+            if self.spacing_views:
+                spec["tuning"] = dict(
+                    model=spread.SEAM_VERSION,
+                    spacing=dict(auto=self.recommended, final=self.spacing, manual=self.spacing_choice is not None),
+                    offset=dict(auto=self.auto_offset, final=self.offset, manual=self.offset_choice is not None),
+                )
+            self.submit(self, spec)
 
     def draw(self):
         self.redraw = None

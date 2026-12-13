@@ -39,6 +39,13 @@ class OffsetPreviewTests(TestCase):
         row = dict(join_info=json.dumps(details))
         for detail in (False, True):
             self.assertIn("右页上移 5 像素", desktop.join_summary(row, detail=detail))
+        self.assertNotIn("自动建议", desktop.join_summary(row, detail=True))
+        details["tuning"] = dict(model="seam-1", spacing=dict(auto=6, final=0, manual=True),
+                                 offset=dict(auto=-5, final=-5, manual=False))
+        summary = desktop.join_summary(dict(join_info=json.dumps(details)), detail=True)
+        self.assertIn("间距    自动建议 6 像素 → 手调 0 像素", summary)
+        self.assertIn("位移    自动建议 -5 像素", summary)
+        self.assertEqual(summary.count("手调"), 1)
 
 
 class OffsetControlsTests(TestCase):
@@ -115,6 +122,48 @@ class OffsetControlsTests(TestCase):
         w.draw()
         w.confirm()
         self.assertEqual(self.submit.call_args.args[1]["offset"], 3)
+        tuning = self.submit.call_args.args[1]["tuning"]
+        self.assertEqual(tuning["offset"], dict(auto=4, final=3, manual=True))
+        self.assertEqual(tuning["spacing"], dict(auto=6, final=6, manual=False))
+
+    def test_explicit_zero_survives_trim_and_reset_clears_manual_flags(self):
+        w = self.window
+        w.preview(2, False)
+        self.finish()
+        w.spacing_plus.invoke()
+        w.edit_spacing("0")
+        w.edit_offset("0")
+        w.win.after_cancel(w.redraw)
+        w.draw()
+        self.submit.assert_not_called()
+        w.confirm()
+        spec = self.submit.call_args.args[1]
+        spread.validate(spec)
+        self.assertEqual(spec["trim"], [2, 2])
+        self.assertNotIn("gap", spec)
+        self.assertNotIn("offset", spec)
+        self.assertEqual(spec["tuning"], dict(model=spread.SEAM_VERSION,
+                         spacing=dict(auto=6, final=0, manual=True), offset=dict(auto=-8, final=0, manual=True)))
+        w.trim_auto.invoke()
+        w.win.after_cancel(w.redraw)
+        w.draw()
+        w.confirm()
+        restored = self.submit.call_args.args[1]
+        spread.validate(restored)
+        self.assertEqual(restored["tuning"]["spacing"], dict(auto=6, final=6, manual=False))
+        self.assertEqual(restored["tuning"]["offset"], dict(auto=-8, final=-8, manual=False))
+        self.assertEqual(spec["tuning"]["offset"]["final"], 0)
+
+    def test_abandon_discards_adjustments(self):
+        w = self.window
+        w.preview(2, False)
+        self.finish()
+        w.offset_minus.invoke()
+        w.spacing_minus.invoke()
+        w.back()
+        self.submit.assert_not_called()
+        self.assertIsNone(w.spacing_choice)
+        self.assertIsNone(w.offset_choice)
 
     def test_sloping_seam_disables_offset_but_keeps_gap_adjustable(self):
         w = self.window

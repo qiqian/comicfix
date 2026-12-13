@@ -96,10 +96,13 @@ class SpreadOffsetTests(TestCase):
             self.assertTrue(preview.info["seam"])
         with self.assertRaisesRegex(ValueError, "偏移"):
             spread.render_join(self.src, self.dst, dict(spec, trim=trim, offset=17))
-        first, _, details = spread.render_join(self.src, self.dst, dict(spec, offset=17, trim=[4, 3]))
+        tuning = dict(model=spread.SEAM_VERSION, spacing=dict(auto=0, final=0, manual=False),
+                      offset=dict(auto=0, final=17, manual=True))
+        first, _, details = spread.render_join(self.src, self.dst, dict(spec, offset=17, trim=[4, 3], tuning=tuning))
         target = self.dst.with_name("trimmed.cbz")
         updated = spread.render_trim(self.dst, target, details, 0, [10, 12])
         self.assertEqual(updated["offset"], 17)
+        self.assertEqual(updated["tuning"], tuning)
         self.assertNotIn("seam", updated)
         with read_page(target, first) as written:
             self.assertEqual(written.size, (588, 617))
