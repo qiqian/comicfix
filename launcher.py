@@ -78,11 +78,12 @@ class Window:
         self.poll_id = root.after(100, self.poll)
 
     def refresh(self):
+        blocked = self.busy or self.app.closing or self.app.stopping
         for button in self.controls:
-            button.configure(state="disabled" if self.busy or self.app.closing else "normal")
-        self.start_button.configure(state="normal" if self.targets and not self.busy and not self.app.closing
-                                    else "disabled")
-        self.cancel.configure(state="normal" if self.busy and not self.stop.is_set() else "disabled")
+            button.configure(state="disabled" if blocked else "normal")
+        self.start_button.configure(state="normal" if self.targets and not blocked else "disabled")
+        can_stop = (self.busy or self.app.queued_jobs) and not self.app.stopping and not self.app.closing
+        self.cancel.configure(state="normal" if can_stop else "disabled")
 
     def add(self, paths):
         self.touched = True
@@ -127,7 +128,7 @@ class Window:
         self.add([])
 
     def start(self):
-        if self.busy or self.app.closing or not self.targets:
+        if self.busy or self.app.closing or self.app.stopping or not self.targets:
             return
         self.busy = True
         self.finished = False
@@ -190,8 +191,12 @@ class Window:
             self.refresh()
             self.page_bar.stop()
             self.page_bar.configure(mode="determinate", maximum=1, value=0)
-            result = "有错误，请查看明细" if e["code"] else ("已停止，可继续" if self.stop.is_set() else "已完成")
-            self.phase = f"校正{result}  ·  本次修改 {self.changed} 页"
+            if self.app.stopping:
+                self.phase = "正在完成已确认的写回…"
+                self.app.scan_error = bool(e["code"])
+            else:
+                result = "有错误，请查看明细" if e["code"] else ("已停止，可继续" if self.stop.is_set() else "已完成")
+                self.phase = f"校正{result}  ·  本次修改 {self.changed} 页"
             self.finished = True
             self.status.set(self.phase + self.review_summary)
             self.live.set(self.status.get())
@@ -236,7 +241,8 @@ class Window:
             if isinstance(item, dict):
                 self.event(item)
             else:
-                lines.append(item)
+                # 命令行仅报告扫描阶段。窗口还需等待用户已确认的写回。
+                lines.append("扫描进度已保存。" if self.app.stopping and item.startswith("已安全停止") else item)
         if lines:
             self.log.configure(state="normal")
             tail = self.log.yview()[1] > .995
@@ -255,6 +261,10 @@ class Window:
         self.poll_id = self.root.after(80, self.poll)
 
     def request_stop(self):
-        self.stop.set()
-        self.status.set("正在保存进度…")
+        if self.app.stopping:
+            return
+        if self.busy:
+            self.stop.set()
+        if not self.app.closing:
+            self.app.begin_stop()
         self.refresh()

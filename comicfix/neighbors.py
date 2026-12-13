@@ -1,8 +1,11 @@
 """窗口按需查看现书的前后页。仅在本机打开，不加入聊天复核。"""
 
+from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
+import json
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -29,6 +32,7 @@ class NeighborPages:
     images: tuple[Image.Image | None, Image.Image | None]
     names: tuple[str | None, str, str | None]
     sizes: tuple[tuple[int, int] | None, tuple[int, int], tuple[int, int] | None]
+    reserved: tuple[str, str, str] = ("", "", "")
 
 
 def _body(z):
@@ -45,7 +49,61 @@ def _body_by_version(path, version):
         return _body(z)
 
 
-def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False, version=None):
+def _project_queue(pages, center, queue, version):
+    """只合并当前版本中唯一、相邻的两页，沿用真正写回时保留的较早页名。"""
+    from . import spread
+    reserved, previews, removed = {}, {}, set()
+    if not queue:
+        return pages, reserved, previews
+    positions = {page: i for i, page in enumerate(pages)}
+    counts = Counter(pages)
+    for job in queue:
+        name, partner = job["name"], job["partner"]
+        for member in (name, partner):
+            if member:
+                reserved[member] = "写回失败" if job["error"] else "已排队"
+        if job["error"]:
+            continue
+        if not partner:
+            if job["delta"] and not job["join_info"]:
+                previews[name] = job["delta"]
+                reserved[name] = "已排队旋转"
+            continue
+        if (counts[name] != 1 or counts[partner] != 1
+                or abs(positions[name] - positions[partner]) != 1):
+            continue
+        first, second = sorted((name, partner), key=positions.get)
+        if center == second:  # 从旧操作记录查看原始页时保留原书位置。
+            continue
+        try:
+            spec = json.loads(job["join_info"])
+            spread.validate(spec)
+        except (TypeError, ValueError):
+            continue
+        if spec["stamp"] == version and set(spec["names"]) == {first, second}:
+            removed.add(second)
+            reserved[first] = "已排队拼接"
+            previews[first] = spec
+    return [p for p in pages if p not in removed], reserved, previews
+
+
+def _queued_image(z, member, plan):
+    if not isinstance(plan, dict):
+        image = _package_image(z, member)
+        if not plan:
+            return image
+        with image:
+            return image.rotate(-plan, expand=True)
+    # 只合成落到两侧的已确认页，不缓存整卷或向登记库写入图片。
+    from . import spread
+    with ExitStack() as stack:
+        images, _, _ = spread._read_pair(z, plan, stack)
+        trim, vertical = plan.get("trim", [0, 0]), plan["vertical"]
+        bands = spread._plan(images, vertical)[1] if any(trim) else []
+        return spread._assemble(images, vertical, trim, bands)[0]
+
+
+def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False, version=None, queue=()):
     """返回前后两张 RGB 预览副本。首尾留空，散页和 PDF 不跨文件查找。"""
     path = Path(path)
     suffix = path.suffix.lower()
@@ -57,19 +115,21 @@ def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False
         if suffix == ".epub":
             try:
                 pages = _body_by_version(path, version) if version else _body(z)
+                pages, reserved, previews = _project_queue(pages, name, queue, version)
                 before, after = _adjacent(pages, name)
             except (ET.ParseError, ValueError, LookupError, AssertionError) as exc:
                 raise ValueError(f"无法确定 EPUB 的相邻页，{exc}") from exc
         else:
             pictures = _picture_names(z, _preview_members(z, suffix))
-            before, after = _adjacent(sorted(pictures, key=_natural), name)
+            pages, reserved, previews = _project_queue(sorted(pictures, key=_natural), name, queue, version)
+            before, after = _adjacent(pages, name)
 
         sizes = {}
 
         def preview(member):
             if member is None:
                 return None
-            image = _package_image(z, member)
+            image = _queued_image(z, member, previews.get(member))
             sizes[member] = image.size
             image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             return image
@@ -80,7 +140,9 @@ def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False
         # 中图复用主窗口的预览，只需读尺寸和 EXIF。三个缩略图的缩放比例可能不同。
         with z.open(name) as fp, Image.open(fp, formats=FORMATS) as page:
             size = page.size[::-1] if page.getexif().get(ORIENTATION, 1) >= 5 else page.size
-        return NeighborPages(images, (before, name, after), (sizes.get(before), size, sizes.get(after)))
+        names = (before, name, after)
+        return NeighborPages(images, names, (sizes.get(before), size, sizes.get(after)),
+                             tuple(reserved.get(n, "") for n in names))
 
 
 def spread_preview(images, sizes, vertical, max_side=2200):

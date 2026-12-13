@@ -1,6 +1,6 @@
 """漫画校正桌面程序。本机扫描和按需复核共用待处理列表，用户接受后才写回旋转。"""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 import ctypes
 from dataclasses import dataclass
@@ -16,7 +16,7 @@ from tkinter import messagebox, ttk
 
 from comicfix import HOME, LIBRARY, PROJECT
 from comicfix import history, jobs, neighbors, precheck, spread, theme
-from comicfix.ledger import Workspace, stamp
+from comicfix.ledger import Workspace, key, stamp
 from comicfix.pages import PACKAGES
 from comicfix.review_bridge import Bridge
 from comicfix.viewer import page_names
@@ -130,11 +130,12 @@ def page_number(row):
 
 
 def job_counts(db):
-    return (*jobs.status(db), jobs.failed_joins(db))
+    queued, failed, error = jobs.status(db)
+    return queued, failed, error, jobs.failed_joins(db), jobs.deferred_count(db) if queued else 0
 
 
 def history_task(workspace, mode, search, limit, action=None,
-                 edit_id=None, angle=None, focus=None, wake=None, *, join_spec=None, neighbor=None):
+                 edit_id=None, angle=None, focus=None, wake=None, *, join_spec=None, neighbor=None, turn_row=None):
     # 保存操作只需短暂持有数据库锁。耗时的整本复制和校验交给写回线程。
     with workspace.use() as db, db.guard:
         if action in ("join", "trim"):
@@ -144,6 +145,9 @@ def history_task(workspace, mode, search, limit, action=None,
             else:
                 enqueue = jobs.enqueue_trim if action == "trim" else jobs.enqueue_join
                 enqueue(db, edit_id, join_spec)
+            wake()
+        elif action == "pair_turn":
+            jobs.enqueue_pair_turn(db, turn_row, angle)
             wake()
         elif action in ("repair", "confirm"):
             jobs.enqueue(db, edit_id, angle, accept_after=action == "confirm")
@@ -208,21 +212,41 @@ def fit_picture(canvas, image):
     return photo
 
 
-def book_preview(workspace, path, read, *args):
-    # 仅读现书，不借用登记库或占用待处理列表的工作线程。
+def book_preview(pool, workspace, path, read, *args):
+    """在独立预览线程等书锁。换页、放弃预览和关闭窗口都可以取消等待。"""
+    result = Future()
     lock = workspace.book(path)
-    if not lock.acquire(timeout=.3):
-        raise ValueError("本书正在处理，请稍后重试")
-    try:
-        return read(*args)
-    finally:
-        lock.release()
+
+    def run():
+        while not result.cancelled():
+            if not lock.acquire(timeout=.15):
+                continue
+            try:
+                if result.set_running_or_notify_cancel():
+                    result.set_result(read(*args))
+            except Exception as exc:
+                result.set_exception(exc)
+            finally:
+                lock.release()
+            return
+
+    pool.submit(run)
+    return result
 
 
-def load_neighbors(path, name, signature):
+def load_neighbors(workspace, path, name, signature):
     if stamp(path) != signature:
         raise ValueError("书已变更，请刷新后重新打开前后页")
-    options = {"version": signature} if path.suffix.lower() == ".epub" else {}
+    # 在书锁内只短暂读取本书队列。解码相邻页期间不能占用登记库。
+    with workspace.use() as db, db.guard:
+        queue = db.conn.execute("""
+            SELECT q.name, q.partner, q.join_info, q.error,
+                   CASE WHEN q.angle=0 THEN (360-e.total)%360 ELSE q.angle END AS delta
+            FROM repair_queue q LEFT JOIN edits e ON e.id=q.edit_id WHERE q.path_key=?""",
+                                (key(path),)).fetchall()
+    options = {"version": signature} if path.suffix.lower() == ".epub" or queue else {}
+    if queue:
+        options["queue"] = queue
     pages = neighbors.read_neighbors(path, name, details=True, **options)
     if stamp(path) != signature:
         raise ValueError("书已变更，请刷新后重新打开前后页")
@@ -493,18 +517,23 @@ class PageComparison:
     def page_title(self, i):
         return self.PAGES[i] + "  ·  " + clockwise_label(self.angles[i])
 
+    def reserved(self, i):
+        return self.pages and self.pages.reserved[i]
+
     def update_controls(self):
         available = self.enabled and self.spread is None
         for i, title in enumerate(self.PAGES):
             if self.images[i]:
-                title = self.page_title(i)
+                title = f"{title}  ·  {self.reserved(i)}" if self.reserved(i) else self.page_title(i)
                 if self.pages:
                     title += "  ·  " + Path(self.pages.names[i]).name
             self.labels[i] = title
             self.headers[i].configure(text=title)
-            self.rotate_buttons[i].configure(state="normal" if available and self.images[i] else "disabled")
+            rotate = available and self.images[i] and not self.reserved(i)
+            self.rotate_buttons[i].configure(state="normal" if rotate else "disabled")
         for (i, _), button in self.join_buttons.items():
-            button.configure(state="normal" if available and self.images[i] and self.submit else "disabled")
+            can_join = available and self.images[i] and self.submit and not (self.reserved(1) or self.reserved(i))
+            button.configure(state="normal" if can_join else "disabled")
         for button in self.order_buttons.values():
             button.configure(state="normal" if available else "disabled")
         for button in (*self.axis_buttons.values(), self.swap_button, self.trim_check,
@@ -532,14 +561,15 @@ class PageComparison:
             self.review.preview_labels()
 
     def turn(self, index):
-        if self.enabled and self.images[index] and not self.spread:
+        if self.enabled and self.images[index] and not self.spread and not self.reserved(index):
             self.images[index] = self.images[index].transpose(Image.Transpose.ROTATE_270)
             self.angles[index] = (self.angles[index] + 90) % 360
             self.update_controls()
             self.draw_page(index)
 
     def preview(self, partner, vertical, *, order=None, spread_angle=0):
-        if not self.enabled or self.spread or not self.submit or not self.pages or not self.images[partner]:
+        if (not self.enabled or self.spread or not self.submit or not self.pages or not self.images[partner]
+                or self.reserved(1) or self.reserved(partner)):
             return
         self.panes.pack_forget()
         self.preview_pane.pack(fill="both", expand=True)
@@ -758,6 +788,7 @@ class InlinePages(PageComparison):
         self.suggested_button = ttk.Button(middle, text="按建议预览", width=0, padding=(3, 2),
                                            style="Primary.TButton", command=self.preview_suggestion)
         self.pair_mode = False
+        self.pair_turn = False
         self.layout_center()
         self.arrange(True)
         self.clear()
@@ -773,7 +804,11 @@ class InlinePages(PageComparison):
         self.rotate_buttons[1].grid_configure(columnspan=2 if stacked else 1)
         secondary.grid(row=int(stacked), column=0 if stacked else 1, sticky="ew", padx=1,
                        columnspan=2 if stacked else 1, pady=(4 if stacked else 0, 0))
-        primary.grid(row=2 if stacked else 1, column=0, columnspan=2, sticky="ew", padx=1, pady=(4, 0))
+        primary.grid(row=2 if stacked else 1, column=0, columnspan=1 if self.pair_turn and not stacked else 2,
+                     sticky="ew", padx=1, pady=(4, 0))
+        if self.pair_turn:
+            self.accept.grid(row=3 if stacked else 1, column=0 if stacked else 1, columnspan=2 if stacked else 1,
+                             sticky="ew", padx=1, pady=(4, 0))
 
     def clear(self):
         if self.move_poll:
@@ -816,8 +851,8 @@ class InlinePages(PageComparison):
             if name:
                 self.trial_angles[name] = angle
         path = Path(review.current["path"])
-        future = review.neighbor_pool.submit(book_preview, review.app.workspace, path,
-                                             load_neighbors, path, target, self.signature)
+        future = book_preview(review.neighbor_pool, review.app.workspace, path,
+                              load_neighbors, review.app.workspace, path, target, self.signature)
         self.move_future = future
         self.update_controls()
         review.notice.set(f"正在读取 {Path(target).name} 的前后页…")
@@ -871,7 +906,7 @@ class InlinePages(PageComparison):
             return
         self.auto_trim.set(trial.auto_trim)
         for k, i in enumerate((0, 2)):
-            if (not self.images[i] or trial.pages.names[i] != self.pages.names[i]
+            if (self.reserved(i) or not self.images[i] or trial.pages.names[i] != self.pages.names[i]
                     or trial.pages.sizes[i] != self.pages.sizes[i]
                     or trial.pages.images[k] != self.pages.images[k]):
                 continue
@@ -891,7 +926,7 @@ class InlinePages(PageComparison):
         if any(not name or names.count(name) != 1 for name in pair["names"]):
             return ()
         order = tuple(names.index(name) for name in pair["names"])
-        if set(order) not in ({0, 1}, {1, 2}) or not all(self.images[i] for i in order):
+        if set(order) not in ({0, 1}, {1, 2}) or any(not self.images[i] or self.reserved(i) for i in order):
             return ()
         return order
 
@@ -940,8 +975,9 @@ class InlinePages(PageComparison):
         row = self.review.current
         pair = row and row.get("pair")
         pair_mode = bool(pair and not self.shifted)
-        if self.pair_mode != pair_mode:
-            self.pair_mode = pair_mode
+        pair_turn = bool(pair_mode and self.angles[1])
+        if (self.pair_mode, self.pair_turn) != (pair_mode, pair_turn):
+            self.pair_mode, self.pair_turn = pair_mode, pair_turn
             self.layout_center()
         order = self.suggested_order()
         for i in (0, 2):
@@ -953,11 +989,12 @@ class InlinePages(PageComparison):
         if self.move_future:
             for button in (*self.rotate_buttons, *self.join_buttons.values(), *self.order_buttons.values()):
                 button.configure(state="disabled")
-        active = available and self.images[1] and not self.shifted
+        active = available and self.images[1] and not self.shifted and not self.reserved(1)
         if row and Path(row.get("path", "")).suffix.lower() not in PACKAGES:
             for button in self.order_buttons.values():
                 button.configure(state="disabled")
-        self.accept.configure(state="normal" if active and not pair else "disabled")
+        self.accept.configure(text="接受转向" if pair_turn else "接受",
+                              state="normal" if active and (not pair or pair_turn) else "disabled")
         self.dismiss_button.configure(state="normal" if active and pair else "disabled")
         self.suggested_button.configure(state="normal" if active and order and self.submit else "disabled")
         if pair_mode:
@@ -997,10 +1034,13 @@ class InlinePages(PageComparison):
 
     def accept_page(self):
         if (self.enabled and self.images[1] and self.spread is None and not self.shifted
-                and not self.move_future and not self.review.current.get("pair")):
+                and not self.move_future and not self.reserved(1)):
             # 角度相对现书。0° 时只登记接受，未写回的原图会归到「已保留」。
             delta = self.angles[1]
-            if delta:
+            if self.review.current.get("pair"):
+                if delta:
+                    self.review.modify("pair_turn", delta)
+            elif delta:
                 self.review.modify("confirm", delta)
             else:
                 self.review.modify("accept")
@@ -1139,6 +1179,7 @@ class Review:
         self.busy = False
         self.live_pending = False
         self.live_running = False
+        self.failed_jobs = 0
         self.deferred_list = False
         self.next_expiry = 0
         self.clock_second = 0
@@ -1428,7 +1469,8 @@ class Review:
             if self.inline.shifted:
                 center = Path(self.inline.pages.names[1]).name
                 pending = Path(row["name"]).name
-                text = ("只提交预览中的两页，按 Esc 返回。" if self.inline.spread else
+                text = ("中图已排队，可继续翻页或点「返回待办」。" if self.inline.reserved(1) else
+                        "只提交预览中的两页，按 Esc 返回。" if self.inline.spread else
                         "可与任一侧拼接。点「返回待办」查看配对建议。" if row.get("pair") else
                         "可与任一侧拼接。单页确认请先点「返回待办」。")
                 self.notice.set(f"中图 {center}  ·  待办 {pending}  ·  {text}")
@@ -1437,12 +1479,14 @@ class Review:
                 text = "检查两页的顺序、方向和接缝。点「接受拼接」直接提交，按 Esc 返回。"
             elif pair := row.get("pair"):
                 order = self.inline.suggested_order()
-                if self.inline.pages and not order:
+                if self.preview_delta:
+                    text = "「接受转向」只旋转中间页并取消配对，左右页不变。要拼接请先预览。"
+                elif self.inline.pages and not order:
                     text = "建议的两页已不相邻，请重新扫描本书。"
                 elif order and not pair["vertical"] and (order[0] > order[1]) != self.inline.rtl:
                     text = "原建议与本书阅读方向不同。中间按钮沿用原建议，两侧按钮按当前顺序预览。"
                 else:
-                    text = "中间按钮按建议预览，两侧按钮按当前角度拼接。「不拼接」仅取消配对。"
+                    text = "中间按钮按建议预览，两侧按当前角度拼接。只转单页请先试转中图，再点「接受转向」。"
                 if row.get("review_reason"):
                     text = f"AI 复核 · {row['review_reason']}    {text}"
                 elif pair.get("reason"):
@@ -1474,6 +1518,7 @@ class Review:
 
     def buttons(self, enabled):
         row = self.current
+        enabled = enabled and not self.app.stopping
         active = bool(enabled and not self.app.closing and row and not row["replaced_by"] and self.images)
         enable_inline = active and self.inbox
         if self.inline.enabled != enable_inline:
@@ -1527,6 +1572,8 @@ class Review:
             try:
                 result = future.result()
             except Exception as exc:
+                if saving and self.app.stopping:
+                    self.app.stop_save_error = "最后一次操作未能确认保存，请核对待处理记录"
                 self.notice.set(f"操作失败，{exc}")
                 if not self.app.closing:
                     messagebox.showerror("漫画校正", str(exc), parent=self.root)
@@ -1571,7 +1618,7 @@ class Review:
                 self.describe(self.current)
 
     def load(self, action=None, angle=None, live=False, *, join=None, neighbor=None):
-        if self.app.closing:
+        if self.app.closing or (self.app.stopping and action):
             return
         if self.busy:
             if not action:
@@ -1587,7 +1634,8 @@ class Review:
         inbox = mode == "inbox"
         focus = edit if live or action == "trim" else None
         # 去白边直接更新已有拼接记录，保留正在查看的列表及筛选。
-        writing = action in ("repair", "confirm", "join")
+        writing = action in ("repair", "confirm", "join", "pair_turn")
+        turn_row = self.current if action == "pair_turn" else None
         removes = (((action in ("accept", "dismiss_pair") or writing) and inbox) or
                    (action == "undo" and mode in ("accepted", "kept")))
         if removes and index+1 < len(self.rows):
@@ -1623,7 +1671,11 @@ class Review:
             self.first.configure(state="normal" if total else "disabled")
             self.next_expiry = min((row["review_until"] for row in rows
                                     if row.get("review_stage") in AI_TIMED), default=0)
-            if live and rows and rows == self.rows and total == self.total:
+            # 重试或撤回失败拼接不改变书的时间戳，侧栏仍要恢复成正确的页数。
+            reload_sides = (self.failed_jobs != queue_status[1] and self.inline.pages
+                            and any(self.inline.pages.reserved))
+            self.failed_jobs = queue_status[1]
+            if live and not reload_sides and rows and rows == self.rows and total == self.total:
                 return
             if (live and self.inbox and self.current and self.adjusting()
                     and self.current.get("review_stage") in AI_STAGES
@@ -1650,7 +1702,7 @@ class Review:
                     all(self.current.get(k) == rows[index_in_list].get(k) for k in
                         ("id", "accepted_at", "replaced_by", "name", "path", "angle", "total",
                          "basis", "join_info", "pair")))
-            keep = same and self.preview_stamp == rows[index_in_list].get("current_stamp")
+            keep = same and not reload_sides and self.preview_stamp == rows[index_in_list].get("current_stamp")
             untouched = (neighbor and rows and self.current and self.current["name"] not in join_spec["names"]
                          and self.current["id"] == rows[index_in_list]["id"])
             trial = self.inline.snapshot() if self.inbox and (untouched or same and not keep and self.adjusting()) else None
@@ -1736,7 +1788,7 @@ class Review:
 
         def fetch():
             return history_task(self.app.workspace, mode, query, limit, action, edit, angle,
-                                focus, self.app.worker.wake, join_spec=join_spec, neighbor=neighbor)
+                                focus, self.app.worker.wake, join_spec=join_spec, neighbor=neighbor, turn_row=turn_row)
         if not live:
             self.task(fetch, display, saving=bool(action))
             return
@@ -1765,7 +1817,7 @@ class Review:
         if (self.busy or not self.current or not self.images
                 or self.table.selection() != (str(self.current["id"]),)):
             return
-        if bool(self.current.get("pair")) != (action == "dismiss_pair"):
+        if bool(self.current.get("pair")) != (action in ("dismiss_pair", "pair_turn")):
             return
         self.load(action, angle)
 
@@ -1941,15 +1993,17 @@ class Review:
         # 中图已经可操作。邻页异步读取，独立书锁和线程不占用列表或单页提交。
         future = None
         if path.suffix.lower() in PACKAGES:
-            future = self.neighbor_pool.submit(book_preview, self.app.workspace, path,
-                                               load_neighbors, path, name, self.preview_stamp)
+            future = book_preview(self.neighbor_pool, self.app.workspace, path,
+                                  load_neighbors, self.app.workspace, path, name, self.preview_stamp)
 
         def detect(spec):
-            return self.neighbor_pool.submit(book_preview, self.app.workspace, path,
-                                             spread.preview_join, path, spec)
+            return book_preview(self.neighbor_pool, self.app.workspace, path, spread.preview_join, path, spec)
 
         def submit(window, spec):
             if self.app.closing:
+                return
+            if self.app.stopping:
+                messagebox.showinfo("漫画校正", "正在安全停止，请完成后再点「接受拼接」。", parent=window.win)
                 return
             if inline:
                 if (self.busy or not self.current or self.current["id"] != row["id"]
@@ -1984,10 +2038,13 @@ class Review:
             self.trim_window.close()
         row = self.current
         path = Path(row["path"])
-        future = self.neighbor_pool.submit(book_preview, self.app.workspace, path, spread.preview_trim, row)
+        future = book_preview(self.neighbor_pool, self.app.workspace, path, spread.preview_trim, row)
 
         def submit(window, spec):
             if self.app.closing or window is not self.trim_window:
+                return
+            if self.app.stopping:
+                messagebox.showinfo("漫画校正", "正在安全停止，请完成后再点「接受去白边」。", parent=window.win)
                 return
             if self.busy:
                 messagebox.showinfo("漫画校正", "正在保存其他操作，请稍后再点「接受去白边」。", parent=window.win)
@@ -2004,7 +2061,7 @@ class App:
         self.workspace = Workspace(state, precheck=precheck)
         self.resources = ExitStack()
         self.job_changed = Event()
-        self.worker = jobs.RepairWorker(self.workspace, home, library, self.job_changed.set)
+        self.worker = jobs.RepairWorker(self.workspace, home, library, self.job_changed.set, defer_inbox=True)
         self.bridge = (Bridge(self.workspace, home, library, self.job_changed.set)
                        if precheck and os.name == "nt" else None)
         self.bridge_warning = ""
@@ -2012,6 +2069,10 @@ class App:
         self.transfer_future = None
         self.job_future = None
         self.had_jobs = False
+        self.queued_jobs = 0
+        self.stopping = None
+        self.close_after_stop = self.scan_error = False
+        self.stop_save_error = ""
         self.detector_factory = None
         self.closing = self.closed = False
         self.scale = max(1, min(root.winfo_fpixels("1i")/96, root.winfo_screenwidth()/1350, 2))
@@ -2084,26 +2145,35 @@ class App:
     def show_job_error(self, error):
         self.job_label.configure(foreground=theme.ERROR)
         self.job_text.set(f"无法处理后台队列，{error}")
-        self.retry_button.configure(state="normal")
+        self.retry_button.configure(state="disabled" if self.stopping else "normal")
 
     def show_jobs(self, status):
-        queued, failed, error, cancellable = status
+        queued, failed, error, cancellable, deferred = status
+        changed = bool(self.queued_jobs) != bool(queued)
+        self.queued_jobs = queued
+        if changed:
+            self.run.refresh()
         if cancellable:
-            self.cancel_joins.configure(state="normal", text=f"撤回失败拼接 ({cancellable})")
+            self.cancel_joins.configure(state="disabled" if self.stopping else "normal",
+                                        text=f"撤回失败拼接 ({cancellable})")
             self.cancel_joins.pack(side="right", padx=(0, 8), before=self.retry_button)
         else:
             self.cancel_joins.pack_forget()
         if self.worker.last_error:
             self.show_job_error(self.worker.last_error)
             return
-        self.retry_button.configure(state="normal" if failed else "disabled")
+        self.retry_button.configure(state="normal" if failed and not self.stopping else "disabled")
         self.job_label.configure(foreground=theme.ERROR if failed else theme.ACCENT)
         if queued or failed:
             self.had_jobs = True
-            text = f"后台写回  ·  剩余 {queued} 页"
+            text = f"后台写回  ·  剩余 {queued} 项"
+            if deferred and not self.stopping:
+                text += f"  ·  {deferred} 项已保存，等同书待办处理完自动写回，或点「安全停止」"
             if failed:
-                text += f"  ·  失败 {failed} 页，操作已保留  ·  {error}"
-            else:
+                text += f"  ·  失败 {failed} 项，操作已保留  ·  {error}"
+            elif self.stopping:
+                text += "  ·  正在完成已确认的操作"
+            elif not deferred:
                 text += "  ·  操作已保存，关闭后下次打开会继续"
         elif self.had_jobs:
             text = "后台写回完成  ·  可在“修改记录”查看结果"
@@ -2112,7 +2182,7 @@ class App:
         self.job_text.set(text)
 
     def retry_jobs(self):
-        if self.closing or self.job_future:
+        if self.closing or self.stopping or self.job_future:
             return
         self.retry_button.configure(state="disabled")
         if not self.worker.is_alive():
@@ -2121,7 +2191,7 @@ class App:
         self.read_jobs(retry=True)
 
     def cancel_failed_joins(self):
-        if self.closing or self.job_future:
+        if self.closing or self.stopping or self.job_future:
             return
         self.cancel_joins.configure(state="disabled")
         self.read_jobs(cancel=True)
@@ -2147,6 +2217,56 @@ class App:
                 return precheck.release(db)
         self.transfer_future = self.review.pool.submit(move)
 
+    def begin_stop(self):
+        # 先停扫描并等前台最后一次确认入库，再排空持久队列。不接管未确认的待办。
+        self.stopping = "saving"
+        self.scan_error = False
+        self.stop_save_error = ""
+        self.review.buttons(False)
+        self.retry_button.configure(state="disabled")
+        self.cancel_joins.configure(state="disabled")
+        self.run.phase = "正在保存扫描进度…" if self.run.busy else "正在完成已确认的写回…"
+        self.run.status.set(self.run.phase)
+        self.run.live.set(self.run.phase)
+
+    def advance_stop(self):
+        if self.stopping == "saving":
+            if self.run.busy or self.review.busy or not self.restore.done():
+                return
+            if not self.worker.is_alive():
+                if self.restore.exception() or self.worker.ident is not None:
+                    self.finish_stop("无法读取写回队列，请重试")
+                    self.retry_button.configure(state="normal")
+                return  # 读取上次进度成功后，窗口回调才会启动工作线程。
+            self.stopping = "flushing"
+            self.worker.flush()
+        elif self.stopping == "flushing" and not self.worker.flushing():
+            # 最后一笔的通知可能与旧的队列计数交错，必须重新查库才可提示完成。
+            self.stopping = "checking"
+            self.read_jobs()
+
+    def finish_stop(self, error=""):
+        self.stopping = None
+        if self.stop_save_error:
+            error = "  ·  ".join(filter(None, (error, self.stop_save_error)))
+        if error:
+            self.run.phase = error
+        elif self.scan_error:
+            self.run.phase = "已确认的操作已写回，扫描有错误，请查看明细"
+        else:
+            self.run.phase = "已安全停止，已确认的操作已写回，未确认的页面仍保留"
+        self.run.finished = True
+        self.run.status.set(self.run.phase + self.run.review_summary)
+        self.run.live.set(self.run.status.get())
+        self.run.refresh()
+        self.review.buttons(not self.review.busy)
+        if self.close_after_stop:
+            self.close_after_stop = False
+            if error:
+                self.root.title("漫画朝向校正")
+            else:
+                self.root.after_idle(self.close)
+
     def poll_jobs(self):
         if self.closing:
             return
@@ -2166,11 +2286,21 @@ class App:
             try:
                 pending, status, waiting = future.result()
             except Exception as exc:
+                if self.stopping == "checking":
+                    self.finish_stop("无法确认后台写回结果，请重试")
                 self.show_job_error(exc)
             else:
+                if self.stopping == "checking":
+                    queued, failed = status[:2]
+                    issue = ("无法确认后台写回结果，请重试" if self.worker.last_error else
+                             f"还有 {queued + failed} 项未写回，其中 {failed} 项失败，操作已保存，请重试"
+                             if queued or failed else "")
+                    self.finish_stop(issue)
                 self.show_jobs(status)
                 self.show_pending(pending, waiting)
                 self.review.refresh_live()
+        if self.stopping and not self.job_future:
+            self.advance_stop()
         if not self.job_future and self.job_changed.is_set():
             self.job_changed.clear()
             self.read_jobs()
@@ -2200,6 +2330,10 @@ class App:
 
     def close(self):
         if self.closing:
+            return
+        if self.stopping:
+            self.close_after_stop = True
+            self.root.title("正在完成已确认的写回，完成后自动关闭")
             return
         self.closing = True
         self.review.inline.clear()

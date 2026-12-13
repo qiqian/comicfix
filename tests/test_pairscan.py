@@ -164,6 +164,52 @@ class BookScanTests(TestCase):
         self.assertEqual(row["pair"]["angles"], [270, 270])
         self.assertTrue(row["reading_rtl"])
 
+    def test_only_one_sideways_page_does_not_turn_its_upright_neighbor(self):
+        self.book(names=("1", "2"))
+        self.engine.detector = lambda im: (NORMAL if im.width == 202 else
+            Decision(0, 90, .98, True, lettering={"angle": 90, "kind": "snippet"}))
+        with patch.object(pairmodel, "match", return_value=hint()):
+            self.scan()
+        row, = history.records(self.db, "inbox")
+        self.assertIsNone(row["pair"])
+        self.assertEqual((row["name"], row["suggestion"]), ("1.png", 90))
+
+    def test_pair_turn_preserves_partner_and_rolls_back_if_queue_fails(self):
+        self.book(names=("1", "2"))
+        sha = digest(self.path)
+        match = dict(first="1.png", second="2.png", names=["2.png", "1.png"],
+                     angles=[90, 90], vertical=True, score=.9, reason="检测纵拼")
+        self.db.finish(self.path, stamp(self.path), sha, "checked",
+                       Report(pages=2, review={"2.png": dict(deferred_angle=180)}),
+                       pairs=pairscan.Result(sha, True, "default", [match]))
+        row, = history.records(self.db, "inbox")
+        for angle in (0, 45, 360):
+            with self.assertRaises(ValueError):
+                jobs.enqueue_pair_turn(self.db, row, angle)
+        with self.assertRaises(ValueError):
+            jobs.enqueue_pair_turn(self.db, dict(row, current_sha="old"), 90)
+        with patch.object(jobs, "_queue_rotation", side_effect=ValueError("占用")):
+            with self.assertRaises(ValueError):
+                jobs.enqueue_pair_turn(self.db, row, 90)
+        self.assertEqual(history.records(self.db, "inbox"), [row])
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM pair_rejections").fetchone()[0], 0)
+        jobs.enqueue_pair_turn(self.db, row, 90)
+        partner, = history.records(self.db, "inbox")
+        self.assertEqual((partner["name"], partner["suggestion"]), ("2.png", 180))
+        queued, = self.db.conn.execute("SELECT * FROM repair_queue")
+        self.assertEqual((queued["name"], queued["angle"], queued["accept_after"], queued["partner"]),
+                         ("1.png", 90, 1, None))
+        self.assertEqual(digest(self.path), sha)
+        self.assertEqual(jobs.deferred_count(self.db), 1)
+        with self.assertRaises(ValueError):
+            jobs.enqueue_pair_turn(self.db, row, 90)
+        history.repair_batch(self.engine, self.root, [dict(queued)])
+        self.assertEqual(history.count(self.db, "joined"), 0)
+        self.assertEqual(history.records(self.db, "accepted")[0]["total"], 90)
+        with ZipFile(self.path) as book:
+            self.assertEqual(Image.open(BytesIO(book.read("1.png"))).size, (300, 201))
+            self.assertEqual(Image.open(BytesIO(book.read("2.png"))).size, (202, 300))
+
     def test_stop_during_pairs_keeps_previous_book_unmarked(self):
         self.book()
         stop = Event()

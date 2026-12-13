@@ -256,9 +256,12 @@ def _orient_ref(ref, width, height, *, center):
     return True
 
 
-def _edit_package(doc, opf, items, refs, left, right, replacements, width, height):
-    _check_cover(doc, opf, items, left + right)
-    removed = [refs[right[-1]], *(items[name] for name in right)]
+def _edit_package(doc, opf, items, refs, pairs, replacements):
+    removed = []
+    for left, right, width, height in pairs:
+        removed.append(refs[right[-1]])
+        removed.extend(items[name] for name in right)
+        _orient_ref(refs[left[-1]], width, height, center=True)
     deleted_ids = {e.getAttribute("id") for e in removed if e.hasAttribute("id")}
     for e in removed:
         e.parentNode.removeChild(e)
@@ -270,20 +273,19 @@ def _edit_package(doc, opf, items, refs, left, right, replacements, width, heigh
                         and attr.value[1:] in deleted_ids)):
                 raise ValueError("EPUB 的其他元数据仍引用待删除的标识")
     _redirect(doc, opf, replacements)
-    _orient_ref(refs[left[-1]], width, height, center=True)
 
 
-def _check_targets(archive, targets, width, height):
+def _check_targets(archive, targets, sizes):
     check_epub(archive)
-    if (len(set(targets)) != len(targets) or any(name not in archive.NameToInfo for name in targets)
-            or any(type(v) is not int or v < 1 for v in (width, height))
+    if (not targets or len(set(targets)) != len(targets) or any(name not in archive.NameToInfo for name in targets)
+            or any(type(v) is not int or v < 1 for size in sizes for v in size)
             or len(archive.infolist()) != len(archive.NameToInfo)):
         raise ValueError("EPUB 图片、目标尺寸或文件名不合法")
 
 
 def resize_plan(z: ZipFile, name: str, w: int, h: int) -> dict[str, bytes]:
     """更新已拼接图片的实际显示尺寸，保留现有书脊位置、导航与图片引用。"""
-    _check_targets(z, (name,), w, h)
+    _check_targets(z, (name,), [(w, h)])
     try:
         opf = _package(z)
         with _xml(z, opf) as doc:
@@ -307,34 +309,47 @@ def resize_plan(z: ZipFile, name: str, w: int, h: int) -> dict[str, bytes]:
 
 def epub_plan(archive: ZipFile, first: str, second: str, width: int, height: int) -> tuple[dict[str, bytes], set[str]]:
     """first/second 必须按书脊阅读顺序传入。保留 first，图片编码由调用方写入。"""
-    _check_targets(archive, (first, second), width, height)
+    return epub_join_plan(archive, [(first, second, width, height)])
+
+
+def epub_join_plan(archive, joins):
+    """以原书脊为准一次处理多对相邻页。共享的目录、导航和正文链接只改写一次。"""
+    targets = [name for first, second, _, _ in joins for name in (first, second)]
+    _check_targets(archive, targets, [(w, h) for _, _, w, h in joins])
     try:
         opf = _package(archive)
         with _xml(archive, opf) as doc:
             items, refs, order = _manifest(opf, doc.documentElement)
             parents, incoming, styles = _index(archive, items, opf)
-            before = _chain(first, parents, items, refs, order)
-            after = _chain(second, parents, items, refs, order)
-            if order.index(after[-1]) != order.index(before[-1]) + 1:
-                raise ValueError("请按 EPUB 正文阅读顺序选择相邻两页")
-            if styles.intersection(before + after):
-                raise ValueError("EPUB 样式表引用了待合并的页面")
-            # 两页可以使用不同的包装层。目录链接到正文，图片链接到保留的图片。
-            replacements = {name: before[-1] for name in after}
-            replacements[second] = first if len(after) > 1 else before[-1]
-            _edit_package(doc, opf, items, refs, before, after, replacements, width, height)
+            used, pairs, kept, replacements = set(), [], {}, {}
+            for first, second, width, height in joins:
+                before = _chain(first, parents, items, refs, order)
+                after = _chain(second, parents, items, refs, order)
+                if order.index(after[-1]) != order.index(before[-1]) + 1:
+                    raise ValueError(f"请按 EPUB 正文阅读顺序选择相邻两页，{first}、{second}")
+                if used.intersection(before + after) or styles.intersection(before + after):
+                    raise ValueError(f"EPUB 页面重复使用或被样式表引用，{first}、{second}")
+                used.update(before + after)
+                pairs.append((before, after, width, height))
+                # 两页可以使用不同的包装层。目录链接到正文，图片链接到保留的图片。
+                replacements.update(dict.fromkeys(after, before[-1]))
+                if len(after) > 1:
+                    replacements[second] = first
+                for name, target in zip(after[1:], after):
+                    with _xml(archive, name) as page:
+                        _page(page, name, target, None, None)
+                for name, target in zip(before[1:], before):
+                    kept[name] = (target, width, height)
+            _check_cover(doc, opf, items, used)
+            _edit_package(doc, opf, items, refs, pairs, replacements)
             edits = {opf: doc.toxml(encoding="utf-8")}
-            for name, target in zip(after[1:], after):
-                with _xml(archive, name) as page:
-                    _page(page, name, target, None, None)
-            kept = dict(zip(before[1:], before))
-            sources = set(kept).union(*(incoming[name] for name in after))
-            for name in sources.difference(after):
+            sources = set(kept).union(*(incoming[name] for name in replacements))
+            for name in sources.difference(replacements):
                 with _xml(archive, name) as page:
                     if name in kept:
-                        _page(page, name, kept[name], width, height)
+                        _page(page, name, *kept[name])
                     if _redirect(page, name, replacements) or name in kept:
                         edits[name] = page.toxml(encoding="utf-8")
-            return edits, set(after)
+            return edits, set(replacements)
     except (ExpatError, UnicodeError, RecursionError, LookupError) as exc:
         raise ValueError("EPUB 排版文件无法安全解析，已取消合页") from exc

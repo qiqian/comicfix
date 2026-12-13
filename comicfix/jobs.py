@@ -19,6 +19,55 @@ _ACTIVE = "lower(substr(path,-4)) <> '.pdf'"
 @serialized
 def enqueue(db, edit_id, angle, *, accept_after=False):
     """仅核对库内记录。实际原书由后台写回时核对。"""
+    with db.conn:
+        return _queue_rotation(db, edit_id, angle, accept_after)
+
+
+@serialized
+def enqueue_pair_turn(db, preview, angle):
+    """一次提交否决配对、释放另一页并只旋转中图。失败则保留原待办。"""
+    from . import pairscan
+
+    if (not preview.get("pair") or preview["id"] >= 0 or type(angle) is not int
+            or angle not in (90, 180, 270)):
+        raise ValueError("请先试转配对中的当前页")
+    pk, name, partner = preview["path_key"], preview["name"], preview["partner"]
+    with db.conn as conn:
+        source = history._neighbor_record(db, Path(preview["path"]), name)
+        if any(source[k] != preview[k] for k in ("path_key", "current_stamp", "current_sha")):
+            raise ValueError("书的版本已变化，请重新预览")
+        if db.pending(Path(preview["path"])):
+            raise ValueError("本书正在写回，请稍后再试")
+        pair = conn.execute("""SELECT id FROM questions WHERE id=? AND path_key=?
+            AND pair_anchor=? AND partner=? AND confirmed_at IS NULL""",
+            (-preview["id"], pk, name, partner)).fetchone()
+        if pair:
+            # 中图即将改变方向，旧角度的候补接缝不能再占用它。另一页仍可参与递补。
+            conn.execute("DELETE FROM pair_alternatives WHERE path_key=? AND ? IN (first,second)", (pk, name))
+            pairscan.dismiss(db, pair["id"])
+        elif not conn.execute("SELECT 1 FROM pair_rejections WHERE path_key=? AND first=? AND second=?",
+                              (pk, name, partner)).fetchone():
+            raise ValueError("配对已变化，请刷新")
+        # AI 恰好在试转期间放行这对时，仍允许提交，前提是中图没有新的配对。
+        if conn.execute("SELECT 1 FROM questions WHERE path_key=? AND ? IN (pair_anchor,partner)",
+                        (pk, name)).fetchone():
+            raise ValueError("此页已有新配对，请刷新")
+        current = conn.execute("""SELECT id FROM edits WHERE path_key=? AND name=?
+            AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""", (pk, name)).fetchone()
+        if current:
+            # 该页可能曾经转过。继续使用原修改链，增量角度相对现书。
+            edit_id = current["id"]
+        else:
+            # 拼接检测可独立命中，没有单页记录时为持久队列建立普通待办。
+            conn.execute("""INSERT OR IGNORE INTO questions
+                (path_key,name,guess,score,model,opened_at,priority,suggestion,precheck)
+                VALUES(?,?,?,1,'manual',?,1,?,'manual')""", (pk, name, angle, now(), angle))
+            edit_id = -conn.execute("SELECT id FROM questions WHERE path_key=? AND name=?",
+                                    (pk, name)).fetchone()["id"]
+        return _queue_rotation(db, edit_id, angle, True)
+
+
+def _queue_rotation(db, edit_id, angle, accept_after):
     if type(edit_id) is not int or not 0 < abs(edit_id) < 2**63 or type(angle) is not int:
         raise ValueError("页面记录或旋转角度无效")
     row = history._repair_record(db, edit_id, angle)
@@ -36,17 +85,16 @@ def enqueue(db, edit_id, angle, *, accept_after=False):
         if (not isinstance(items, list) or not items
                 or not all(isinstance(i, dict) and i.get("job_id") for i in items)):
             raise ValueError("本书有其他未完成的写回，请稍后刷新记录再试")
-    with db.conn:
-        saved = db.conn.execute("""
-            INSERT INTO repair_queue(edit_id,path_key,path,name,angle,created_at,accept_after)
-            VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-            (edit_id, row["path_key"], row["path"], row["name"], angle, now(), int(accept_after)))
-        if not saved.rowcount:
-            raise ValueError("这一页已经排队，请勿重复提交")
-        # 包括已写回页临时关联的拼接回查。人工先操作时，撤销所有在途令牌。
-        db.conn.execute("""UPDATE questions SET precheck='manual',review_token=NULL,review_until=0,review_sending=0
-                           WHERE path_key=? AND name=?""", (row["path_key"], row["name"]))
-        return saved.lastrowid
+    saved = db.conn.execute("""
+        INSERT INTO repair_queue(edit_id,path_key,path,name,angle,created_at,accept_after)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+        (edit_id, row["path_key"], row["path"], row["name"], angle, now(), int(accept_after)))
+    if not saved.rowcount:
+        raise ValueError("这一页已经排队，请勿重复提交")
+    # 包括已写回页临时关联的拼接回查。人工先操作时，撤销所有在途令牌。
+    db.conn.execute("""UPDATE questions SET precheck='manual',review_token=NULL,review_until=0,review_sending=0
+                       WHERE path_key=? AND name=?""", (row["path_key"], row["name"]))
+    return saved.lastrowid
 
 
 @serialized
@@ -143,6 +191,31 @@ def status(db):
     return queued, failed, error[0] if error else ""
 
 
+def _queued_books(db):
+    return db.conn.execute(f"""
+        SELECT path,path_key,COUNT(*) AS tasks FROM repair_queue
+        WHERE {_ACTIVE} AND error IS NULL GROUP BY path_key ORDER BY MIN(id)""").fetchall()
+
+
+def _deferred(db, pk):
+    """复用整本书未筛选的待处理条件。已排队的两页不再算待办，等 AI 的仍算。"""
+    # 替换前后若中断，必须先核对现书并恢复事务，否则其余页面也可能无法查看。
+    if db.conn.execute("SELECT 1 FROM pending WHERE path_key=?", (pk,)).fetchone():
+        return False
+    for source, mode in ((history._QUESTIONS, "review"), (history._EDITS, "pending")):
+        where, _ = history._filter(mode, "")
+        if db.conn.execute("SELECT 1" + source + "WHERE e.path_key=? AND " + where + " LIMIT 1",
+                           (pk,)).fetchone():
+            return True
+    return False
+
+
+@serialized
+def deferred_count(db):
+    """等待同书待办清空的操作数，与 status 相同，拼接一对计一项。"""
+    return sum(book["tasks"] for book in _queued_books(db) if _deferred(db, book["path_key"]))
+
+
 @serialized
 def retry(db):
     with db.conn:
@@ -164,10 +237,11 @@ def _check_batch(db, path, jobs, pending, report):
         raise ValueError("这本书另有未完成的操作，保留原件和暂存记录")
     remaining = {job["id"]: job for job in jobs}
     rows = []
+    joined = set()
     for item in items:
         job = remaining.pop(item.get("job_id"), None)
         if (job and job.get("join_info")) or item.get("join_info"):
-            if not job or not job.get("join_info") or len(items) != 1 or pending["backup"]:
+            if not job or not job.get("join_info") or rows or pending["backup"]:
                 raise ValueError("暂存拼接与当前队列不一致")
             row, spec = history._join_record(db, path, job)
             details = item.get("join_details") or {}
@@ -176,6 +250,8 @@ def _check_batch(db, path, jobs, pending, report):
                     or item["angle"] != 0):
                 raise ValueError("暂存拼接的队列或原书版本不符")
             if job["partner"] is None:
+                if len(items) != 1:
+                    raise ValueError("去白边操作必须单独恢复")
                 history._check_trim_result(row, spec, details)
                 previous = Report(**json.loads(db.conn.execute(
                     "SELECT report FROM results WHERE sha256=?", (row["current_sha"],)).fetchone()[0]))
@@ -188,14 +264,16 @@ def _check_batch(db, path, jobs, pending, report):
                 return
             from .spread import check_details
             check_details(details, item["name"])
-            if ("trim_edit" in item or {item["name"], item["removed"]} != set(spec["names"])
+            if ("trim_edit" in item or joined.intersection(spec["names"])
+                    or {item["name"], item["removed"]} != set(spec["names"])
                     or any(details.get(k) != v for k, v in spec.items())
                     or details.get("retained") != item["name"]
                     or item["total"] != 0
                     or any(n in report.turned or n in report.review for n in spec["names"])):
                 raise ValueError("暂存拼接的页面、角度或原书记录不符")
-            return
-        if (not job or job["name"] != item["name"] or job["path_key"] != pending["path_key"]
+            joined.update(spec["names"])
+            continue
+        if (joined or not job or job["name"] != item["name"] or job["path_key"] != pending["path_key"]
                 or key(job["path"]) != job["path_key"]):
             raise ValueError("暂存记录与本次修复队列不一致")
         row = history._repair_record(db, job["edit_id"], job["angle"])
@@ -209,6 +287,16 @@ def _check_batch(db, path, jobs, pending, report):
                 or item["total"] != (row["total"] + delta) % 360
                 or report.turned.get(job["name"], {}).get("angle", 0) != item["total"]):
             raise ValueError("暂存修复与原书记录或旋转角度不一致")
+    if joined:
+        previous = Report(**json.loads(db.conn.execute(
+            "SELECT report FROM results WHERE sha256=?", (pending["original"],)).fetchone()[0]))
+        for name in joined:
+            previous.turned.pop(name, None)
+            previous.review.pop(name, None)
+        if (report.pages != previous.pages - len(items) or report.turned != previous.turned
+                or report.review != previous.review or report.model != previous.model):
+            raise ValueError("暂存拼接后的页数或其余页面记录不符")
+        return
     history._check_history(db, path, rows, pending["original"])
 
 
@@ -252,14 +340,17 @@ class RepairWorker(Thread):
 
     QUIET_SECONDS = 2.0
     MAX_WAIT = 8.0
+    INBOX_POLL = .5
 
-    def __init__(self, workspace, home, library, notify):
+    def __init__(self, workspace, home, library, notify, *, defer_inbox=False):
         super().__init__(name="comicfix-repairs", daemon=False)
         self.workspace, self.home, self.library = workspace, home, library
         self.notify = notify
+        self.defer_inbox = defer_inbox
         self.last_error = ""
         self._condition = Condition()
         self._closing = False
+        self._flush = False
         self._first = None
         self.wake()
 
@@ -268,12 +359,26 @@ class RepairWorker(Thread):
             t = monotonic()
             if self._first is None:
                 self._first = t
-            self._due = min(self._first + self.MAX_WAIT, t + self.QUIET_SECONDS)
+            # 桌面已按整本待办合批，无需让另一本已完成的书等待再次点击。
+            self._due = t if self.defer_inbox or self._flush else min(self._first + self.MAX_WAIT,
+                                                                     t + self.QUIET_SECONDS)
             self._condition.notify()
+
+    def flush(self):
+        """安全停止时一次性执行所有已入队的操作，不确认未处理页，也不重试失败项。"""
+        with self._condition:
+            if not self._closing:
+                self._flush = True
+                self.wake()
+
+    def flushing(self):
+        with self._condition:
+            return self._flush
 
     def stop(self):
         with self._condition:
             self._closing = True
+            self._flush = False
             self._condition.notify()
 
     def _ready(self):
@@ -297,16 +402,33 @@ class RepairWorker(Thread):
         except Exception as exc:
             self.last_error = f"通知窗口失败，{exc}"
 
+    def _wait_for_change(self, db, changes):
+        # 保留原图、否决配对、AI 复核都能清空一本书的待办，却不会入队。
+        # 所有线程共用一个连接。闲时只比较内存计数，不轮询网络盘，也不持有书锁。
+        while True:
+            with self._condition:
+                if self._condition.wait_for(self._pause, timeout=self.INBOX_POLL):
+                    return False
+            with db.guard:
+                if db.conn.total_changes != changes:
+                    return True
+
     def _drain(self, db):
         engine = Engine(db, self.home, self.workspace.state / "原件备份", None)
         started = False
         while True:
+            defer = self.defer_inbox and not self.flushing()
             with db.guard:
-                books = db.conn.execute(f"""
-                    SELECT path, path_key FROM repair_queue WHERE {_ACTIVE} AND error IS NULL
-                    GROUP BY path_key ORDER BY MIN(id)""").fetchall()
+                books = _queued_books(db)
+                if not books:
+                    return
+                changes = db.conn.total_changes
+                if defer:
+                    books = [book for book in books if not _deferred(db, book["path_key"])]
             if not books:
-                return
+                if not self._wait_for_change(db, changes):
+                    return
+                continue
             busy = False
             for book in books:
                 path = Path(book["path"])
@@ -330,8 +452,17 @@ class RepairWorker(Thread):
                         if key(path) != book["path_key"]:
                             raise ValueError("队列中的原书路径不一致")
                         if not _recover(db, self.library, path, jobs):
-                            # 拼接会改变阅读顺序和页数。逐项重新核对，普通旋转仍按书合批。
-                            jobs = jobs[:1] if jobs[0]["join_info"] else [j for j in jobs if not j["join_info"]]
+                            # 等候期间可能新增待办，或刚核对完替换前中断的原书。
+                            with db.guard:
+                                if defer and db.conn.total_changes != changes and _deferred(db, book["path_key"]):
+                                    continue
+                            # 互不重叠的拼接共享一次打包。去白边仍单项校验，旋转另行合批。
+                            if jobs[0]["partner"] is not None:
+                                jobs = [j for j in jobs if j["partner"] is not None]
+                            elif jobs[0]["join_info"]:
+                                jobs = jobs[:1]
+                            else:
+                                jobs = [j for j in jobs if not j["join_info"]]
                             history.repair_batch(engine, self.library, jobs)
                     except Exception as exc:
                         _fail(db, jobs, f"{path.name} · {str(exc) or type(exc).__name__}")
@@ -356,4 +487,10 @@ class RepairWorker(Thread):
             except Exception as exc:
                 # 打开登记库等基础操作失败时保留队列，等待下次唤醒，避免循环重试。
                 self.last_error = str(exc) or type(exc).__name__
+            with self._condition:
+                # 唤醒可能恰好发生在本次查询后，下一轮继续清空，不提前报告完成。
+                finished = self._flush and self._first is None
+                if finished:
+                    self._flush = False
+            if finished or self.last_error:
                 self._notify()

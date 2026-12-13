@@ -1,10 +1,15 @@
 """手动拼接。按正文核对两张原图，再用整页像素构建一张新图。"""
 
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Mapping
 from contextlib import ExitStack
+from hashlib import sha256
 from io import BytesIO
 from itertools import groupby
 import json
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -427,9 +432,10 @@ def preview_trim(row, max_side=2200):
         return joined.copy(), size, updated["trim"]
 
 
-def _comic_info(z, index, count, w, h, size, *, remove=True):
+def _comic_info(z, count, sizes, *, remove=True):
     """ComicInfo 页索引从 0 开始。仅改写已有的页数、索引和拼接页尺寸。"""
     edits = {}
+    deleted = sorted(i + 1 for i in sizes) if remove else []
     for name in z.namelist():
         if name.casefold() != "comicinfo.xml":
             continue
@@ -443,18 +449,21 @@ def _comic_info(z, index, count, w, h, size, *, remove=True):
             raise ValueError("ComicInfo.xml 格式有误")
         total = root.find("./{*}PageCount")
         if remove and total is not None:
-            total.text = str(count-1)
+            total.text = str(count - len(deleted))
         pages = root.find("./{*}Pages")
         if pages is not None:
             for page in pages.findall("./{*}Page"):
                 n = int(page.get("Image", "-1"))
                 if not 0 <= n < count:
                     raise ValueError("ComicInfo.xml 页索引无效")
-                if remove and n == index + 1:
+                earlier = bisect_left(deleted, n)
+                if earlier < len(deleted) and deleted[earlier] == n:
                     pages.remove(page)
-                elif remove and n > index + 1:
-                    page.set("Image", str(n-1))
-                elif n == index:
+                    continue
+                if earlier:
+                    page.set("Image", str(n - earlier))
+                if n in sizes:
+                    w, h, size = sizes[n]
                     for attr, value in (("ImageWidth", w), ("ImageHeight", h), ("ImageSize", size),
                                         ("DoublePage", "true" if w > h else "false")):
                         if attr in page.attrib:
@@ -464,40 +473,94 @@ def _comic_info(z, index, count, w, h, size, *, remove=True):
     return edits
 
 
+class _JoinedPages(Mapping):
+    """按需交给打包器。大批次只在工作目录临时周转编码结果，不把整卷图像留在内存。"""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.index = {}
+
+    def add(self, name, data):
+        self.index[name] = (self.stream.tell(), len(data), sha256(data).digest())
+        self.stream.write(data)
+
+    def __len__(self):
+        return len(self.index)
+
+    def __iter__(self):
+        return iter(self.index)
+
+    def __contains__(self, name):
+        return name in self.index
+
+    def __getitem__(self, name):
+        offset, length, expected = self.index[name]
+        self.stream.seek(offset)
+        data = self.stream.read(length)
+        if sha256(data).digest() != expected:
+            raise ValueError(f"拼接图临时数据校验失败，{name}")
+        return data
+
+
 def render_join(source: Path, destination: Path, spec):
-    """始终保留阅读顺序靠前的名字。两页在新画布上的位置由用户决定。"""
-    validate(spec)
+    return render_joins(source, destination, [spec])[0]
+
+
+def render_joins(source: Path, destination: Path, specs):
+    """同一版本的所有拼接共用原始阅读顺序，各保留较早的页名，按用户选定的角度和布局合成。"""
+    if not specs:
+        raise ValueError("没有待拼接的页面")
+    used = set()
+    for spec in specs:
+        validate(spec)
+        if spec["stamp"] != specs[0]["stamp"] or used.intersection(spec["names"]):
+            raise ValueError("同批拼接不能包含不同版本或重复页面")
+        used.update(spec["names"])
     suffix = source.suffix.lower()
     if suffix not in PACKAGES or destination.exists() and destination.samefile(source):
         raise ValueError("拼接需要将整本漫画写入独立临时文件")
     epub = suffix == ".epub"
-    with ZipFile(source) as z:
+    results, sizes_by_index = [], {}
+    with ZipFile(source) as z, SpooledTemporaryFile(max_size=32 * 1024**2, dir=destination.parent) as stream:
+        images = _JoinedPages(stream)
         order = _order(z, epub)
-        if any(order.count(name) != 1 for name in spec["names"]):
-            raise ValueError("两页不在正文中或出现多次，请刷新后重试")
-        start, end = sorted(order.index(name) for name in spec["names"])
-        if end != start+1:
-            raise ValueError("只允许拼接阅读顺序中相邻的两页")
-        first, second = order[start], order[end]
-        result, w, h, sizes, boxes, bands = _compose(z, first, spec)
+        counts = Counter(order)
+        positions = {name: i for i, name in enumerate(order)}
+        for spec in specs:
+            pair = "、".join(spec["names"])
+            if any(counts[name] != 1 for name in spec["names"]):
+                raise ValueError(f"两页不在正文中或出现多次，请刷新后重试，{pair}")
+            start, end = sorted(positions[name] for name in spec["names"])
+            if end != start + 1:
+                raise ValueError(f"只允许拼接阅读顺序中相邻的两页，{pair}")
+            first, second = order[start], order[end]
+            try:
+                result, w, h, sizes, boxes, bands = _compose(z, first, spec)
+            except ValueError as exc:
+                raise ValueError(f"{pair} 拼接失败，{exc}") from exc
+            sizes_by_index[start] = (w, h, len(result))
+            images.add(first, result)
+            del result
+            details = dict(spec, positions=[positions[name]+1 for name in spec["names"]],
+                           sizes=sizes, boxes=boxes, output_size=[w, h], retained=first)
+            if bands:
+                details["seam"] = bands
+            check_details(details, first)
+            results.append((first, second, details))
+        dropped = {second for _, second, _ in results}
         if epub:
-            from .spread_epub import epub_plan
-            edits, removed = epub_plan(z, first, second, w, h)
-            if set(removed).intersection(order) != {second}:
+            from .spread_epub import epub_join_plan
+            edits, removed = epub_join_plan(z, [(a, b, *d["output_size"]) for a, b, d in results])
+            if removed.intersection(order) != dropped:
                 raise ValueError("EPUB 拼接清单与所选页面不符")
         else:
-            edits = _comic_info(z, start, len(order), w, h, len(result))
-            removed = {second}
-    _write_package(source, destination, {}, {first: result}, metadata=edits, removed=removed)
+            edits = _comic_info(z, len(order), sizes_by_index)
+            removed = dropped
+        _write_package(source, destination, {}, images, metadata=edits, removed=removed)
     with ZipFile(destination) as saved:
-        if _order(saved, epub) != order[:end] + order[end+1:]:
+        if _order(saved, epub) != [name for name in order if name not in dropped]:
             raise ValueError("拼接后阅读顺序异常，保留原书")
-    details = dict(spec, positions=[order.index(name)+1 for name in spec["names"]],
-                   sizes=sizes, boxes=boxes, output_size=[w, h], retained=first)
-    if bands:
-        details["seam"] = bands
-    check_details(details, first)
-    return first, second, details
+    return results
 
 
 def render_trim(source, destination, details, current_total, trim):
@@ -531,7 +594,7 @@ def render_trim(source, destination, details, current_total, trim):
             from .spread_epub import resize_plan
             edits = resize_plan(z, name, *result.size)
         else:
-            edits = _comic_info(z, order.index(name), len(order), *result.size, len(encoded), remove=False)
+            edits = _comic_info(z, len(order), {order.index(name): (*result.size, len(encoded))}, remove=False)
     _write_package(source, destination, {}, {name: encoded}, metadata=edits)
     with ZipFile(destination) as saved:
         if _order(saved, epub) != order:

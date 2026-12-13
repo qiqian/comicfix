@@ -129,6 +129,12 @@ def check(root, app_class):
     def fail(title, message, **kw):
         errors.append(message)
 
+    def flush_confirmed():
+        # 这些场景特意留下同书未确认页。扫描已停止也能排空已确认任务。
+        wait(lambda: not panel.busy and app.queued_jobs and app.run.cancel.instate(["!disabled"]))
+        app.run.cancel.invoke()
+        wait(lambda: not app.stopping)
+
     def assert_pending(total):
         tab = app.tabs.tab(app.history_tab, "text")
         assert f"待处理 {total}" in tab, tab
@@ -234,7 +240,11 @@ def check(root, app_class):
                     window.rotate_buttons[0].invoke()
                     window.rotate_buttons[2].invoke()
                     assert window.angles == [90, 180, 90]
-                    window.accept_page()
+                    assert window.accept.winfo_manager() and window.accept.instate(["!disabled"])
+                    assert window.accept["text"] == "接受转向"
+                    rotate(2)
+                    assert window.angles == [90, 0, 90] and not window.accept.winfo_manager()
+                    rotate(2)
                     assert not panel.busy
                     window.order_buttons[False].invoke()
                     assert not window.rtl and "下次扫描" in panel.notice.get()
@@ -294,6 +304,38 @@ def check(root, app_class):
                     wait(lambda: app.closed)
             with closing(Ledger(pair_state / "records.sqlite3")) as db:
                 assert history.records(db, "joined" if vertical else "inbox")[0]["reading_rtl"] == int(vertical)
+
+        # 配对仅是建议。中图试转后可以只确认转向，左右试转不提交。
+        turn_state = base / "配对只转中图"
+        turn_book = review / "只转中图.cbz"
+        with ZipFile(turn_book, "w") as archive:
+            for n in range(3):
+                archive.writestr(f"{n}.png", originals[n % 2])
+        sha = digest(turn_book)
+        with closing(Ledger(turn_state / "records.sqlite3")) as db:
+            db.finish(turn_book, stamp(turn_book), sha, "checked", Report(pages=3),
+                      pairs=pairscan.Result(sha, True, "default", [match]))
+        with patch("comicfix.history.repair_batch", repair_batch):
+            app = open_test(turn_state)
+            panel, window = app.review, app.review.inline
+            try:
+                wait(lambda: not panel.busy and window.pages)
+                window.rotate_buttons[2].invoke()
+                assert not window.accept.winfo_manager()
+                rotate()
+                assert window.accept["text"] == "接受转向" and window.accept.winfo_manager()
+                assert digest(turn_book) == sha
+                window.accept.invoke()
+                wait(lambda: not panel.busy and panel.total == 0 and "后台写回完成" in app.job_text.get())
+                with ZipFile(turn_book) as archive:
+                    assert archive.read("0.png") == archive.read("2.png") == originals[0]
+                    assert Image.open(BytesIO(archive.read("1.png"))).size == (20, 15)
+                with app.workspace.use() as db:
+                    assert history.count(db, "joined") == 0
+                    assert history.records(db, "accepted")[0]["total"] == 90
+            finally:
+                app.close()
+                wait(lambda: app.closed)
 
         # 左右按钮始终选择屏幕上的对应一侧。EPUB 正文顺序故意与文件名排序不同。
         browse_state = base / "翻页测试"
@@ -436,6 +478,8 @@ def check(root, app_class):
                     preview_pixels = window.spread.tobytes()
                     with patch.object(jobs, "enqueue_neighbor_join", wraps=jobs.enqueue_neighbor_join) as enqueue:
                         window.confirm_button.invoke()
+                        if not include_pending:
+                            flush_confirmed()
                         wait(lambda: not panel.busy and "后台写回完成" in app.job_text.get())
                         assert enqueue.call_count == 1 and enqueue.call_args.args[1:3] == (moved_book, "0084.png")
                     wait(lambda: not panel.live_running and not panel.busy
@@ -480,6 +524,8 @@ def check(root, app_class):
                     window.join_buttons[0, False].invoke()
                     wait(lambda: not window.redraw and window.confirm_button.instate(["!disabled"]))
                     window.confirm_button.invoke()
+                    flush_confirmed()
+                    assert "失败" in app.run.live.get()
                     wait(lambda: app.cancel_joins.winfo_manager() and not app.job_future and not panel.busy)
                     assert "模拟不支持拼接" in app.job_text.get()
                     app.cancel_joins.invoke()
@@ -523,6 +569,7 @@ def check(root, app_class):
                     window.confirm_button.invoke()
                     assert panel.busy and window.confirm_button.instate(["disabled"])
                     window.confirm_button.invoke()
+                    flush_confirmed()
                     wait(lambda: not panel.busy and panel.total == 1 and "后台写回完成" in app.job_text.get()
                          and "第 1 / 2 张" in panel.page_label)
                     assert enqueue.call_count == 1
@@ -631,6 +678,7 @@ def check(root, app_class):
                 wait(lambda: window.confirm_button.instate(["!disabled"]))
                 assert window.spread.tobytes() == preview_pixels
                 window.confirm_button.invoke()
+                flush_confirmed()
                 wait(lambda: not panel.busy and panel.total == 1 and "后台写回完成" in app.job_text.get()
                      and "第 2 / 2 张" in panel.page_label)
                 assert panel.current["name"] == "2.png" and not panel.preview_delta
@@ -1195,7 +1243,7 @@ def check(root, app_class):
             try:
                 with patch("comicfix.history.repair_batch", side_effect=OSError("文件占用")):
                     wait(lambda: app.retry_button.instate(["!disabled"]) and "文件占用" in app.job_text.get())
-                assert sample.read_bytes() == originals[0] and "失败 1 页" in app.job_text.get()
+                assert sample.read_bytes() == originals[0] and "失败 1 项" in app.job_text.get()
                 app.retry_button.invoke()
                 wait(lambda: not panel.busy and panel.total == 0 and "写回完成" in app.job_text.get())
                 panel.mode.set("已接受")
@@ -1262,7 +1310,7 @@ def check(root, app_class):
             assert window.angles[1] == 270 and not panel.display_angle()
             window.accept.invoke()
             wait(lambda: writing.is_set() and not panel.busy and panel.images and panel.total == 2)
-            assert "剩余 1 页" in app.job_text.get()
+            assert "剩余 1 项" in app.job_text.get()
             assert_pending(2)
             assert panel.current["path"] == str(questions[1])
             panel.table.selection_set(panel.table.get_children()[1])
@@ -1309,7 +1357,7 @@ def check(root, app_class):
             window.accept.invoke()
             wait(lambda: not panel.busy and panel.total == 0)
             assert_pending(0)
-            assert "剩余 2 页" in app.job_text.get()
+            assert "剩余 2 项" in app.job_text.get()
             assert [p.read_bytes() for p in questions] == originals
             allow_write.set()
             wait(lambda: not panel.busy and panel.total == 0 and "写回完成" in app.job_text.get())

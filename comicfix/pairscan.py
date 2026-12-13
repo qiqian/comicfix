@@ -300,6 +300,16 @@ def _upright(z, a, b, match, evidence, detect):
             with _package_image(z, name) as page:
                 page.thumbnail((1550, 1550))
                 images.append(stack.enter_context(page.rotate(-angle, expand=True)))
+        # 仅一页有侧转建议时，整图得分可能被这一页主导。对另一页单独核对，
+        # 避免把正立的邻页一起转倒。单页方向记录仍由正常的复核路径处理。
+        if (not any(angles) and len(sideways) == 1
+                and any(advice(d)[1] == sideways[0] for d in hints)):
+            other = 1 - votes.index(sideways[0])
+            alone = detect(images[other])
+            upright_text = (alone.lettering or {}).get("angle") == 0
+            if (not alone.angle and not alone.guess and
+                    (upright_text or (not alone.review and alone.score >= .90))):
+                return None
         if match["reverse"]:
             images.reverse()
         trial, _ = spread_preview(images, [im.size for im in images], False, max_side=1550)
@@ -398,6 +408,8 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                 if match:
                     if a not in fixed and b not in fixed:
                         match = _upright(z, a, b, match, evidence, detect)
+                        if not match:
+                            continue
                     names, turns = [a, b], list(match["angles"])
                     if match["reverse"]:
                         names.reverse()

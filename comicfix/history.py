@@ -486,59 +486,69 @@ def _join_record(db, path, job):
     return row, spec
 
 
-def _join(engine, library, job):
-    from .spread import render_join
+def _join(engine, library, jobs):
+    from .spread import render_joins
     db = engine.db
-    path = Path(job["path"])
+    path = Path(jobs[0]["path"])
+    trimming = jobs[0]["partner"] is None
+    if len(jobs) > 1 and any(not j.get("join_info") or j["partner"] is None for j in jobs):
+        raise ValueError("拼接不能与旋转或去白边混合提交")
     with db.guard:
-        row, spec = _join_record(db, path, job)
         if db.pending(path):
             raise ValueError("本书有尚未结束的写回")
-        payload = db.conn.execute("SELECT report FROM results WHERE sha256=?", (row["current_sha"],)).fetchone()
+        records = [_join_record(db, path, job) for job in jobs]
+        signature, sha = records[0][1]["stamp"], records[0][0]["current_sha"]
+        payload = db.conn.execute("SELECT report FROM results WHERE sha256=?", (sha,)).fetchone()
         report = Report(**json.loads(payload[0]))
-    if not path.is_file() or selection(library, [str(path)]) != [path] or stamp(path) != spec["stamp"]:
+    if not path.is_file() or selection(library, [str(path)]) != [path] or stamp(path) != signature:
         raise ValueError("拼接预览后原书已移动或变化，请重新预览")
-    trimming = job["partner"] is None
-    total = row["current_total"] if trimming else row["total"]
-    if report.pages < (1 if trimming else 2) or report.turned.get(job["name"], {}).get("angle", 0) != total:
-        raise ValueError("书中页数或方向与记录不符")
+    if report.pages < (1 if trimming else 2 * len(jobs)):
+        raise ValueError("书中页数与记录不符")
+    items = []
+    for job, (row, spec) in zip(jobs, records, strict=True):
+        total = row["current_total"] if trimming else row["total"]
+        if (row["current_sha"] != sha or spec["stamp"] != signature
+                or report.turned.get(job["name"], {}).get("angle", 0) != total):
+            raise ValueError(f"书中版本或方向与记录不符，{job['name']}")
+        items.append({"job_id": job["id"], "source_name": job["name"], "angle": 0,
+                      "join_info": job["join_info"]})
     engine.work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=engine.work) as folder:
         source = Path(folder) / ("current" + path.suffix)
         output = Path(folder) / ("output" + path.suffix)
         original = _copy(path, source)
-        _unchanged(path, spec["stamp"])
-        if original != row["current_sha"]:
+        _unchanged(path, signature)
+        if original != sha:
             raise ValueError("原书哈希已变，保留现有文件")
-        item = {"job_id": job["id"], "source_name": job["name"], "angle": 0,
-                "join_info": job["join_info"]}
         if trimming:
             from .spread import render_trim
+            row, spec = records[0]
+            total = row["current_total"]
             details = render_trim(source, output, json.loads(row["join_info"]), total, spec["trim"])
             _check_trim_result(row, spec, details)
-            item.update(trim_edit=row["id"], name=row["name"], total=total, join_details=details)
+            items[0].update(trim_edit=row["id"], name=row["name"], total=total, join_details=details)
         else:
-            first, second, details = render_join(source, output, spec)
-            for name in spec["names"]:
-                report.turned.pop(name, None)
-                report.review.pop(name, None)
-            report.pages -= 1
-            # 新图以用户确认的拼接结果为角度基准。
-            item.update(name=first, removed=second, total=0, join_details=details)
+            rendered = render_joins(source, output, [spec for _, spec in records])
+            for item, (first, second, details) in zip(items, rendered, strict=True):
+                for name in (first, second):
+                    report.turned.pop(name, None)
+                    report.review.pop(name, None)
+                # 新图以用户确认的拼接结果为角度基准。
+                item.update(name=first, removed=second, total=0, join_details=details)
+            report.pages -= len(items)
         report.rechecked = None
-        report.manual = {"items": [item]}
+        report.manual = {"items": items}
         with db.guard:
-            _join_record(db, path, job)
-        engine.commit(path, spec["stamp"], original, source, output, report)
+            for job in jobs:
+                _join_record(db, path, job)
+        engine.commit(path, signature, original, source, output, report)
 
 
 def repair_batch(engine: Engine, library: Path, jobs: list[dict]) -> int:
     """同一本书一次性写回。队列由登记库在成功提交各页修改的事务中移除。"""
     if any(job.get("join_info") for job in jobs):
-        if len(jobs) != 1:
-            raise ValueError("每个拼接操作需要单独校验")
-        _join(engine, library, jobs[0])
-        return 1
+        _join(engine, library, jobs)
+        return len(jobs)
     _, items = _repair(engine, library, jobs, queued=True)
     return len(items)
 
