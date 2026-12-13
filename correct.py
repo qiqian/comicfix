@@ -13,7 +13,7 @@ import sys
 sys.dont_write_bytecode = True
 from comicfix import HOME, PROJECT, LIBRARY, history, pairscan
 from comicfix.engine import Engine, selection, PreviewStopped
-from comicfix.ledger import Workspace, stamp
+from comicfix.ledger import Workspace, key, stamp
 from comicfix.vision import Detector
 
 LABELS = {
@@ -46,10 +46,12 @@ def _log(fp, payload):
         print(json.dumps(payload, ensure_ascii=False), file=fp, flush=True)
 
 
-def run(args, db, paths, log, home, backups, workspace, stop, progress, say, factory):
+def run(args, db, paths, log, home, backups, workspace, stop, progress, say, factory, *, library=LIBRARY):
     counts = Counter()
     pages = turns = review = 0
     applying = args.action == "apply"
+    # 和 selection 一样按库根解析并去重。目录下只有一本也不算显式选文件。
+    targets = {key(library.absolute() / raw) for raw in args.targets}
     engine = Engine(db, home, backups, None)
     model = None
     model_failed = False
@@ -105,13 +107,15 @@ def run(args, db, paths, log, home, backups, workspace, stop, progress, say, fac
                         counts["new"] += 1
                     continue
                 current = db.current(path, signature)
+                explicit = key(path) in targets
                 if (not args.verify and not pending and current and not db.recheck(path, current["sha256"])
-                        and not pairscan.needed(db, path, current["sha256"])):
+                        and not pairscan.needed(db, path, current["sha256"], explicit=explicit)):
                     counts["skipped"] += 1
                     continue
                 if not args.quiet:
                     say(f"[{index}/{len(paths)}] {path}")
-                result = engine.process(path, apply=True, verify=args.verify, progress=progress, stop=stop)
+                result = engine.process(path, apply=True, verify=args.verify, explicit=explicit,
+                                        progress=progress, stop=stop)
             pairs = result.pairs
             action = result.action
             if action == "matched" and pairs is not None:
@@ -222,7 +226,7 @@ def main(argv=None, *, library=LIBRARY, home=HOME, state=PROJECT, backups=None, 
                     say(f"明细 {destination}")
                 say(f"进度库 {state / 'records.sqlite3'}")
                 result = run(args, db, paths, log, home, backups or state / "原件备份",
-                             workspace, stop, progress, say, detector_factory or Detector)
+                             workspace, stop, progress, say, detector_factory or Detector, library=library)
                 if args.action == "apply" and not result and not args.limit:
                     db.remember([])
                 return result

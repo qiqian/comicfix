@@ -55,23 +55,32 @@ def _fragment(x):
     return np.clip(profile - .04, 0, .52)
 
 
-def _fragment_score(a, b):
+def _fragment_score(a, b, direct, coarse):
     """比较同一小段内的画线、转折和位置。空白或只有上下框相同不算跨页。"""
-    if a is None or b is None:
+    if a.fragment is None or b.fragment is None:
         return 0.
 
     def similarity(x, y):
         return float(2 * (x @ y) / (x @ x + y @ y + .001))
 
+    # 大面积留白时，树皮、碎石等局部纹理的细节不会逐像素重合。
+    # 只在真实页边、相同高度核对外沿、窄带、近带、宽带和纹理，避免各自错开匹配。
+    support = 0.
+    if a.metrics[0] == b.metrics[0] == 0 and direct[:5].min() >= .45:
+        support = min(.80, float((direct[:5] + coarse[:5]).mean()) / 2)
     best = 0.
     for shift in (0, -1, 1, -2, 2):
-        x = a[2:-2]
-        y = b[2+shift:_SIDE-2+shift]
+        x = a.fragment[2:-2]
+        y = b.fragment[2+shift:_SIDE-2+shift]
         fit = similarity(x, y)
-        if fit < .77:
+        if fit < .55:
             continue
         slope = similarity(np.diff(x), np.diff(y))
-        if slope < .60:
+        if fit >= .77 and slope >= .60:
+            score = (fit + slope) / 2 - .012 * abs(shift)
+        elif not shift and support and slope >= .35:
+            score = support
+        else:
             continue
         # 首末两条往往是画框，框内还要有多处独立、非等间隔的笔迹相接。
         common = (x > .10) & (y > .10)
@@ -83,7 +92,7 @@ def _fragment_score(a, b):
             continue
         inner = slice(groups[0, 1]+2, groups[-1, 0]-2)
         if similarity(x[inner], y[inner]) >= .54:
-            best = max(best, (fit + slope) / 2 - .012 * abs(shift))
+            best = max(best, score)
     return best
 
 
@@ -155,16 +164,22 @@ def _compare(edge1, edge2):
     ac = sa[:, 0] - sa[:, 0].mean(axis=1, keepdims=True)
     bc = sb[:, 7] - sb[:, 7].mean(axis=1, keepdims=True)
     coarse = (2 * (ac*bc).sum(axis=1)) / ((ac*ac+bc*bc).sum(axis=1)+.5)
-    return np.concatenate((total[:, 7], best, partial, cost.min(1),
-                           coarse, [together[:, 0].max(), together[:, 1:].max()]))
+    direct = total[:, 7]
+    return (np.concatenate((direct, best, partial, cost.min(1), coarse,
+                            [together[:, 0].max(), together[:, 1:].max()])),
+            _fragment_score(edge1, edge2, direct, coarse))
+
+
+def _measure(first, second, angles, vertical, reverse):
+    left = _edge(first, angles[0], vertical, not reverse)
+    right = _edge(second, angles[1], vertical, reverse)
+    comparison, local = _compare(left, right)
+    return np.concatenate((np.minimum(left.metrics, right.metrics),
+                           np.maximum(left.metrics, right.metrics), comparison)), local
 
 
 def _vector(first, second, angles, vertical, reverse):
-    left = _edge(first, angles[0], vertical, not reverse)
-    right = _edge(second, angles[1], vertical, reverse)
-    return np.concatenate((np.minimum(left.metrics, right.metrics),
-                           np.maximum(left.metrics, right.metrics),
-                           _compare(left, right)))
+    return _measure(first, second, angles, vertical, reverse)[0]
 
 
 # pairtrain 拟合出的逻辑回归参数。不需要 sklearn、原始样本、操作库或外部服务。
@@ -228,14 +243,10 @@ def _match(first, second, angles, rtl, weights, bias, fixed=(False, False)):
         if any(angle and locked for angle, locked in zip(pair, fixed)):
             continue
         # 局部证据只支持尺寸相近且朝向已知的组合，不据此推断另一页要旋转。
-        if pair == angles and ratio >= .97:
-            x = _edge(first, pair[0], vertical, not reverse)
-            y = _edge(second, pair[1], vertical, reverse)
-            local = _fragment_score(x.fragment, y.fragment)
-            if local and (best is None or local > best["score"]):
-                best = dict(score=local, angles=list(pair), vertical=vertical, reverse=reverse,
-                            reason=("纵向" if vertical else "横向") + "窄画格内多处笔画在页边接续，请检查跨页")
-        v = _vector(first, second, pair, vertical, reverse)
+        v, local = _measure(first, second, pair, vertical, reverse)
+        if pair == angles and ratio >= .97 and local and (best is None or local > best["score"]):
+            best = dict(score=local, angles=list(pair), vertical=vertical, reverse=reverse,
+                        reason=("纵向" if vertical else "横向") + "局部多处笔画在页边接续，请检查跨页")
         if v[3] < .025 or v[15] >= 1:
             continue
         if v[-2] < .10 and v[-1] < .27:

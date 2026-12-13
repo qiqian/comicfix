@@ -74,7 +74,7 @@ class Line:
     angle: int
     length: int
     score: float
-    margin: float
+    margin: float | None  # 只正读时没有反向分差
     glyph: float
     skew: float | None = None
 
@@ -453,17 +453,18 @@ class TextReader:
         data = (bgr - [.485, .456, .406]) / [.229, .224, .225]
         return _boxes(self._predict(self.det, data[None])[0, 0], page.size, headings, glyph_boxes)
 
-    def _read(self, crop):
+    def _read(self, crop, *, forward_only=False):
         if crop.height > crop.width:
             crop = crop.transpose(Image.Transpose.ROTATE_90)
         size = (round(48 * crop.width / crop.height), 48)
         image = crop.resize(size, Image.Resampling.BILINEAR)
         pixels = np.asarray(image, dtype=np.float32)[:, :, ::-1] / 127.5 - 1
-        pair = self._predict(self.rec, np.stack((pixels, pixels[::-1, ::-1])))
-        if pair.shape[0] != 2 or pair.shape[-1] != len(self.vocab):
+        batch = pixels[None] if forward_only else np.stack((pixels, pixels[::-1, ::-1]))
+        predictions = self._predict(self.rec, batch)
+        if predictions.shape[0] != len(batch) or predictions.shape[-1] != len(self.vocab):
             raise ValueError("漫画 OCR 输出与字典不匹配")
         results = []
-        for scores in pair:
+        for scores in predictions:
             ids = scores.argmax(1)
             keep = (ids != 0) & np.r_[True, ids[1:] != ids[:-1]]
             text = "".join(self.vocab[i] for i in ids[keep])
@@ -480,19 +481,45 @@ class TextReader:
                 [.485, .456, .406]) / [.229, .224, .225]
         return [align(group) for group in self._predict(self.doc, data).reshape(-1, 4, 4)]
 
+    def _forward_lines(self, samples):
+        """同卷常规版式上，两处正立且平直的正文可以直接保留原向。"""
+        if any(angle for _, _, angle, _ in samples):
+            return
+        # _boxes 已排除重叠框。只读两个高置信框，任一不稳就恢复常规复核。
+        strong = [(crop, glyph) for _, crop, _, glyph in samples if glyph >= .85]
+        if len(strong) < 2:
+            return
+        lines = []
+        for crop, glyph in strong[:2]:
+            text, score = self._read(crop, forward_only=True)[0]
+            letters = [ch for ch in text if ch.isalpha()]
+            if score < .95 or len(letters) < 3 or len(set(letters)) < 2:
+                return
+            skew = line_skew(crop, len(letters))
+            if skew_rank(skew) != 1:
+                return
+            lines.append(Line(0, len(letters), score, None, glyph, skew))
+        return lines
+
     def lines(self, page, boxes=None, *, short=None):
         boxes = self.locate(page) if boxes is None else boxes
         boxes = boxes[:7]
         if not boxes or (len(boxes) < 2 and short is None):
             return []
         crops = [page.crop(box) for box in boxes]
-        lines = []
+        samples = []
         for box, crop, votes in zip(boxes, crops, self._glyphs(crops)):
             avg = votes.mean(0)
             label = int(avg.argmax())
             if avg[label] < .72 or (votes.argmax(axis=1) == label).sum() < 3:
                 continue
-            angle = (-90 * label) % 360
+            samples.append((box, crop, (-90 * label) % 360, float(avg[label])))
+        if page.info.get("_comic_regular") and not page.info.get("_comic_swapped"):
+            forward = self._forward_lines(samples)
+            if forward:
+                return forward
+        lines = []
+        for box, crop, angle, glyph in samples:
             # 竖排识别前会逆时针转 90°，因此不能直接拿 OCR 分数比较四个角度。
             # 用字形选定轴向，再比较同一框正读与倒读，二者必须同时支持该角度。
             reverse = (angle in (90, 180) if crop.height > crop.width else angle in (180, 270))
@@ -503,10 +530,10 @@ class TextReader:
             if len(set(letters)) < 2 or score < .88 or score-other < .16 or text == opposite:
                 continue
             skew = line_skew(crop, len(letters))
-            if short is not None and angle == 0 and avg[0] >= .82 and score >= .90:
-                short.append((score, box, "".join(letters), float(avg[0]), skew))
-            if len(letters) >= 3 or (angle == 0 and score >= .93 and avg[label] >= .80):
-                lines.append(Line(angle, len(letters), score, score - other, float(avg[label]), skew))
+            if short is not None and angle == 0 and glyph >= .82 and score >= .90:
+                short.append((score, box, "".join(letters), glyph, skew))
+            if len(letters) >= 3 or (angle == 0 and score >= .93 and glyph >= .80):
+                lines.append(Line(angle, len(letters), score, score - other, glyph, skew))
         return lines
 
     def _upright_line(self, page, candidates):
@@ -746,16 +773,31 @@ class TextReader:
                             glyph=round(float(np.mean([v[:, 0] for v in votes])), 4))
 
     def __call__(self, page, *, fallback_boxes=None):
+        from .folio_check import upright_folio
+
         headings = []
         glyph_boxes = []
         boxes = self.locate(page, headings=headings, glyph_boxes=glyph_boxes)
         if fallback_boxes is not None:
             fallback_boxes.extend(dict.fromkeys(glyph_boxes + boxes))
+        footer = upright_folio(self, page, boxes)
+        if footer:
+            # 正读成立的页码不再混入正文的正反向判断。
+            boxes = [box for box in boxes if box != footer[0]]
         short = []
         lines = self.lines(page, boxes, short=short)
         body = consensus(lines)
+        if not body and len(glyph_boxes) >= 3:
+            from .long_text import long_columns
+            body = long_columns(self, page, glyph_boxes)
+            if body and any(line.angle != body["angle"] for line in lines):
+                return dict(kind="conflict", angle=0)
         if body and body["angle"] == 0:
             return body
+        if footer:
+            if body or any(line.angle for line in lines):
+                return dict(kind="conflict", angle=0)
+            return footer[1]
         for box in boxes:
             angle = _footer_angle(box, page.size)
             if angle is not None:

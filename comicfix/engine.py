@@ -182,7 +182,7 @@ class Engine:
             # 用户停止或后续页损坏时，已核验的尾批也要保留。
             flush()
 
-    def process(self, path: Path, *, apply=False, verify=False, progress=None, stop=None) -> Outcome:
+    def process(self, path: Path, *, apply=False, verify=False, explicit=False, progress=None, stop=None) -> Outcome:
         def stage(text):
             if progress is not None:
                 progress({"kind": "stage", "text": text})
@@ -201,7 +201,7 @@ class Engine:
         if not pending and not verify:
             current = self.db.current(path, signature)
             if (current and not self.db.recheck(path, current["sha256"])
-                    and not (apply and pairscan.needed(self.db, path, current["sha256"]))):
+                    and not (apply and pairscan.needed(self.db, path, current["sha256"], explicit=explicit))):
                 return Outcome("skipped")
         self.work.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.work) as folder:
@@ -215,7 +215,7 @@ class Engine:
                     self.db.finish(path, signature, original, "recovered", report,
                                    pending["original"], pending["backup"])
                 return Outcome("recovered" if apply else "pending", report)
-            cache = {} if apply and pairscan.needed(self.db, path, original) else None
+            cache = {} if apply and pairscan.needed(self.db, path, original, explicit=explicit) else None
 
             def detect_pairs(report=None):
                 if cache is None:

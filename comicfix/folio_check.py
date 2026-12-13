@@ -1,7 +1,58 @@
-"""检测框可能截掉一侧横线。按实际墨迹重定位带横线的页码，再做正反复读。"""
+"""优先正读孤立底边页码。证据不足时另按墨迹找回带横线的页码，做正反复读。"""
 
 import numpy as np
 from PIL import ImageOps
+
+
+def _digit_count(crop):
+    """只接收净空充足、分开的等高数字。允许首尾各有一条短横线。"""
+    ink = np.asarray(crop.convert("L")) < 160
+    runs = np.flatnonzero(np.diff(ink.sum(0) >= 2, prepend=False, append=False)).reshape(-1, 2)
+    if not 2 <= len(runs) <= 6:
+        return
+    parts = []
+    for l, r in runs:
+        ys = np.flatnonzero(ink[:, l:r].any(1))
+        parts.append((l, ys[0], r, ys[-1]+1))
+    top = min(t for _, t, _, _ in parts)
+    bottom = max(b for _, _, _, b in parts)
+    h = bottom-top
+    if (h < max(10, .35*crop.height) or min(parts[0][0], crop.width-parts[-1][2], top, crop.height-bottom) < .15*h
+            or not .04 <= ink.mean() <= .42):
+        return
+    if all(.5*h <= r-l <= 1.6*h and b-t <= .2*h and abs(t+b-top-bottom) <= .35*h
+           for l, t, r, b in (parts[0], parts[-1])):
+        parts = parts[1:-1]
+    if (2 <= len(parts) <= 4 and all(.78*h <= b-t and .10*h <= r-l <= 1.1*h for l, t, r, b in parts)
+            and all(second[0]-first[2] <= .7*h for first, second in zip(parts, parts[1:]))):
+        return len(parts)
+
+
+def upright_folio(reader, page, boxes):
+    """仅保护同卷正常竖页的原向。两种视野正读一致时不再倒读歧义数字。"""
+    from .lettering import _expand, _footer_angle, _read_number
+
+    if page.width >= page.height or not page.info.get("_comic_regular") or page.info.get("_comic_swapped"):
+        return
+    candidates = [box for box in dict.fromkeys(boxes) if _footer_angle(box, page.size) is not None]
+    if len(candidates) != 1 or _footer_angle(candidates[0], page.size) != 0:
+        return
+    box = candidates[0]
+    with page.crop(box) as first, _expand(page, box, .10) as second:
+        count = _digit_count(second)
+        if not count or first.size == second.size:
+            return
+        digits = None
+        scores = []
+        for crop in (first, second):
+            text, score = reader._read(crop, forward_only=True)[0]
+            number = _read_number(text)
+            if (score < .97 or not number or len(number[0]) != count
+                    or (digits and number[0] != digits)):
+                return
+            digits = number[0]
+            scores.append(score)
+    return box, dict(kind="folio", angle=0, lines=1, chars=count, score=round(min(scores), 4))
 
 
 def _isolate(page, box, angle):

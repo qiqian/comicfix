@@ -14,7 +14,7 @@ MODEL = HOME / "models" / "tinylens-tanh.onnx"
 MODEL_SHA256 = "6a468816c78190feb32a73cde7ab23400e4f84bd2af83a32653b9929ab4da207"
 DOC_MODEL = HOME / "models" / "paddle.onnx"
 DOC_SHA256 = "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92"
-MODEL_VERSION = "tinylens-base-c508847/tanh+pplcnet-7330ab7/epub+mangaocr-d658389/review-v10.3"
+MODEL_VERSION = "tinylens-base-c508847/tanh+pplcnet-7330ab7/epub+mangaocr-d658389/review-v10.4"
 
 
 def advice(detail):
@@ -384,6 +384,8 @@ class Detector:
                             return verified
                 return evidence
             with page.rotate(-angle, expand=True) as view:
+                # 试转后的页脚和正文不能沿用原页版式作为正向证据。
+                view.info.pop("_comic_regular", None)
                 boxes = []
                 evidence = self.reader(view, fallback_boxes=boxes)
                 alternate.extend(original_boxes(boxes, angle, page.size))

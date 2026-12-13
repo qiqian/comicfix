@@ -11,9 +11,10 @@ from .pages import PACKAGES, regular_size, typical_size
 from .vision import advice
 
 
-# 窄画格检测只补查仍有未复核配对的旧书，已完成的检查照常有效。
-PREVIOUS_VERSION = "pairs-1"
-VERSION = "pairs-2"
+# 旧版检查仍有效。扫目录只补查尚有未领取配对的旧书，点名单本可补查漏检。
+PREVIOUS_VERSIONS = ("pairs-1", "pairs-2")
+_PREVIOUS_SQL = ",".join(f"'{version}'" for version in PREVIOUS_VERSIONS)
+VERSION = "pairs-3"
 STRONG_SEAM = .65
 
 
@@ -62,7 +63,7 @@ def install(conn):
     conn.execute(f"""CREATE TEMP VIEW review_candidates AS SELECT coalesce(q.pair_anchor,q.name) AS name, q.*,
         EXISTS(SELECT 1 FROM pair_scans s JOIN files f USING(path_key)
                WHERE s.path_key=q.path_key AND s.sha256=f.sha256
-               AND s.version IN ('{PREVIOUS_VERSION}','{VERSION}') AND s.available=1)
+               AND s.version IN ({_PREVIOUS_SQL},'{VERSION}') AND s.available=1)
         AND NOT EXISTS(SELECT 1 FROM pair_unchecked u WHERE u.path_key=q.path_key AND u.name=q.name)
         AS pair_checked
         FROM questions q WHERE q.confirmed_at IS NOT NULL OR q.pair_info IS NOT NULL OR (
@@ -91,13 +92,14 @@ def install(conn):
 
 
 def _unreviewed_pairs(conn, pk):
-    return conn.execute("""SELECT pair_anchor,partner,id FROM questions
-        WHERE path_key=? AND model=? AND pair_info IS NOT NULL AND confirmed_at IS NULL
+    # 上次升级保留原待办 ID 时，配对的 model 可能早于本书的检查版本。
+    return conn.execute(f"""SELECT pair_anchor,partner,id FROM questions
+        WHERE path_key=? AND model IN ({_PREVIOUS_SQL}) AND pair_info IS NOT NULL AND confirmed_at IS NULL
           AND precheck='waiting' AND review_reason='' AND review_sending=0
-          AND review_until<=unixepoch() AND review_token IS NULL""", (pk, PREVIOUS_VERSION))
+          AND review_until<=unixepoch() AND review_token IS NULL""", (pk,))
 
 
-def needed(db, path, sha):
+def needed(db, path, sha, *, explicit=False):
     from .ledger import key
     if not db.precheck_enabled or path.suffix.lower() not in PACKAGES:
         return False
@@ -105,8 +107,8 @@ def needed(db, path, sha):
         pk = key(path)
         row = db.conn.execute("SELECT version FROM pair_scans WHERE path_key=? AND sha256=?",
                               (pk, sha)).fetchone()
-        if row and row[0] == PREVIOUS_VERSION:
-            return _unreviewed_pairs(db.conn, pk).fetchone() is not None
+        if row and row[0] in PREVIOUS_VERSIONS:
+            return explicit or _unreviewed_pairs(db.conn, pk).fetchone() is not None
         return not row or row[0] != VERSION
 
 
@@ -189,9 +191,10 @@ def _activate(db, pk, matches, *, refresh=False):
     rejected = set(map(tuple, conn.execute("SELECT first,second FROM pair_rejections WHERE path_key=?", (pk,))))
     # 仅让这次仍命中的旧待办参与重排。若胜出则保留原 ID，换边时才转为备选。
     reconsider = {}
-    if refresh and active:
+    if refresh:
         occupied.update(r[0] for r in conn.execute("""SELECT name FROM questions WHERE path_key=?
             AND (review_until>unixepoch() OR review_sending=1)""", (pk,)))
+    if refresh and active:
         seen = {(m["first"], m["second"]) for m in matches}
         reconsider = {(a, b): qid for a, b, qid in _unreviewed_pairs(conn, pk)
                       if (a, b) in seen and (a, b) not in rejected and not occupied.intersection((a, b))}

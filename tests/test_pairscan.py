@@ -60,19 +60,19 @@ class BookScanTests(TestCase):
     def scan(self):
         return self.engine.process(self.path, apply=True)
 
-    def legacy_pair(self):
+    def legacy_pair(self, version="pairs-1", model=None):
         self.book()
         with patch.object(pairmodel, "match", side_effect=[None, hint(score=.714)]):
             self.scan()
         with self.db.conn:
-            self.db.conn.execute("UPDATE pair_scans SET version='pairs-1'")
-            self.db.conn.execute("UPDATE questions SET model='pairs-1' WHERE pair_info IS NOT NULL")
+            self.db.conn.execute("UPDATE pair_scans SET version=?", (version,))
+            self.db.conn.execute("UPDATE questions SET model=? WHERE pair_info IS NOT NULL", (model or version,))
         old, = history.records(self.db, "inbox")
         self.assertEqual(old["pair"]["names"], ["10.png", "2.png"])
         return old["id"]
 
     def test_old_unreviewed_pair_can_lose_to_stronger_neighbor_on_rescan(self):
-        old_id = self.legacy_pair()
+        old_id = self.legacy_pair("pairs-2", model="pairs-1")
         before = digest(self.path)
         with patch.object(pairmodel, "match", side_effect=[hint(score=.814), hint(score=.714)]):
             self.assertEqual(self.scan().action, "matched")
@@ -87,12 +87,39 @@ class BookScanTests(TestCase):
         self.assertEqual(digest(self.path), before)
 
     def test_old_pair_keeps_id_for_small_score_difference(self):
-        old_id = self.legacy_pair()
+        old_id = self.legacy_pair("pairs-2")
         with patch.object(pairmodel, "match", side_effect=[hint(score=.73), hint(score=.714)]):
             self.assertEqual(self.scan().action, "matched")
         kept, = history.records(self.db, "inbox")
         self.assertEqual(kept["id"], old_id)
         self.assertEqual(self.scan().action, "skipped")
+
+    def test_explicit_upgrade_does_not_displace_manual_pair(self):
+        old_id = self.legacy_pair()
+        with self.db.conn:
+            self.db.conn.execute("UPDATE questions SET precheck='manual' WHERE id=?", (-old_id,))
+        with patch.object(pairmodel, "match", side_effect=[hint(), hint(score=.714)]):
+            result = self.engine.process(self.path, apply=True, explicit=True)
+        self.assertEqual(result.pairs.published, 0)
+        kept, = history.records(self.db, "inbox")
+        self.assertEqual((kept["id"], kept["review_stage"]), (old_id, "manual"))
+        history.dismiss_pair(self.db, old_id)
+        new, = history.records(self.db, "inbox")
+        self.assertEqual(new["pair"]["names"], ["2.png", "1.png"])
+
+    def test_explicit_upgrade_preserves_single_page_claim_without_any_old_pair(self):
+        self.book(names=("1", "2"))
+        sha = digest(self.path)
+        self.db.finish(self.path, stamp(self.path), sha, "checked", Report(pages=2, review={"1.png": {}}),
+                       pairs=pairscan.Result(sha, True, "default", []))
+        with self.db.conn:
+            self.db.conn.execute("UPDATE pair_scans SET version='pairs-2'")
+            self.db.conn.execute("UPDATE questions SET review_token='test',review_until=unixepoch()+300")
+        with patch.object(pairmodel, "match", return_value=hint()):
+            result = self.engine.process(self.path, apply=True, explicit=True)
+        self.assertEqual(result.pairs.published, 0)
+        row, = self.db.conn.execute("SELECT name,review_token FROM questions")
+        self.assertEqual(tuple(row), ("1.png", "test"))
 
     def test_old_pair_claimed_during_scan_cannot_be_displaced(self):
         old_id = -self.legacy_pair()  # 待办使用负数 ID，直接查 questions 时还原数据库主键。

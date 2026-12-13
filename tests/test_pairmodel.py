@@ -42,11 +42,38 @@ def narrow_panel(rows=(20, 29, 34, 47, 56, 61), *, other=None, shift=0, margin=0
     return right, left
 
 
+def faint_panel(rows=(150, 154, 157, 162, 166, 171, 178, 181, 185), *, margin=0, flat=False):
+    # 左侧笔触在接缝处多一行，单看最外两列不足以认出跨页。
+    right = Image.new("L", (256, 256), 255)
+    left = right.copy()
+    for page, fill in ((right, 65), (left, 125)):
+        draw = ImageDraw.Draw(page)
+        draw.ellipse((35, 40, 205, 132), fill=fill)
+        for i, y in enumerate(rows):
+            dy = 0 if flat and page is right else i % 2 * 3 - 1
+            draw.line((margin, y, margin+10, y+dy), fill=155)
+            if page is left:
+                draw.line((margin, y+1, margin+1, y+1), fill=155)
+    return right, left.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+
+
 def compare(first, second, **options):
     return pairmodel.match(pairmodel.features(first), pairmodel.features(second), **options)
 
 
 class PairModelTests(unittest.TestCase):
+    @patch.object(pairmodel, "_BIAS", -30)  # 单独验证局部笔迹，避免整页分数掩盖结果。
+    def test_faint_strokes_need_matching_texture_at_the_physical_edge(self):
+        result = compare(*faint_panel())
+        self.assertGreater(result["score"], pairscan.STRONG_SEAM)
+        self.assertEqual((result["reverse"], result["vertical"], result["angles"]), (True, False, [0, 0]))
+        for options in (dict(flat=True),  # 右侧端点不变，但近处没有纹理起伏
+                        dict(margin=2),  # 两边均隔着白边
+                        dict(rows=()),  # 空白
+                        dict(rows=(150, 151, 152, 153, 154, 180, 181, 182, 183))):  # 仅有上下框
+            with self.subTest(options=options):
+                self.assertIsNone(compare(*faint_panel(**options)))
+
     def test_narrow_panel_at_physical_edge_survives_margin_detection(self):
         right, left = narrow_panel(shift=1, margin=2)
         for first, second, rtl in ((right, left, True), (left, right, False)):

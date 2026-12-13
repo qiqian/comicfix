@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 import correct
 from comicfix import history, jobs, pairmodel, pairscan
 from comicfix.engine import Engine, PreviewStopped
-from comicfix.ledger import Workspace, stamp
+from comicfix.ledger import Workspace, key, stamp
 from comicfix.pages import Report
 from comicfix.vision import Decision, digest
 
@@ -178,12 +178,38 @@ class BackfillTests(TestCase):
             self.assertEqual(check.call_count, 2)
 
     def test_previous_pair_scan_marker_is_reused_after_ui_upgrade(self):
+        for version in ("pairs-1", "pairs-2"):
+            with self.subTest(version=version):
+                with self.workspace.use() as db, db.conn:
+                    db.conn.execute("""INSERT OR REPLACE INTO pair_scans
+                        SELECT path_key,sha256,?,1,'书内标记',1 FROM files""", (version,))
+                    self.assertEqual(db.conn.execute("SELECT min(pair_checked) FROM review_candidates").fetchone()[0], 1)
+                with patch.object(pairscan, "scan") as check:
+                    self.assertIn("已核验跳过 1", self.scan())
+                    check.assert_not_called()
+
+    def test_explicit_legacy_books_backfill_once_even_when_also_under_selected_folder(self):
+        second, other = self.make_book("second.cbz", 4), self.make_book("other.cbz", 8)
         with self.workspace.use() as db, db.conn:
-            db.conn.execute("""INSERT INTO pair_scans
-                SELECT path_key,sha256,'pairs-1',1,'书内标记',1 FROM files""")
-        with patch.object(pairscan, "scan") as check:
-            self.assertIn("已核验跳过 1", self.scan())
-            check.assert_not_called()
+            for book in (second, other):
+                db.finish(book, stamp(book), digest(book), "checked", Report(pages=3))
+            db.conn.execute("""INSERT INTO pair_scans SELECT path_key,sha256,
+                CASE WHEN path_key=? THEN 'pairs-1' ELSE 'pairs-2' END,1,'书内标记',1 FROM files""",
+                (key(self.book),))
+        before = self.original_records()
+        targets = ("日漫/../日漫/old.cbz", str(second), str(second))
+        with patch.object(pairmodel, "match", side_effect=[hint(), None, hint(), None]) as model:
+            self.assertIn("已核验跳过 3", self.scan())
+            self.assertIn("已补查拼接 2", self.scan(*targets))
+            self.assertIn("已核验跳过 3", self.scan(*targets))
+            self.assertEqual(model.call_count, 4)
+        self.assertEqual(before, self.original_records())
+        with self.workspace.use() as db:
+            versions = dict(db.conn.execute("SELECT path_key,version FROM pair_scans"))
+            self.assertEqual(versions, {key(self.book): pairscan.VERSION, key(second): pairscan.VERSION,
+                                        key(other): "pairs-2"})
+            self.assertEqual({r["path_key"] for r in history.records(db, "inbox") if r["pair"]},
+                             {key(self.book), key(second)})
 
     def test_new_confirmation_during_scan_prevents_stale_rotation(self):
         with self.workspace.use() as db:
