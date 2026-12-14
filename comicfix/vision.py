@@ -14,7 +14,7 @@ MODEL = HOME / "models" / "tinylens-tanh.onnx"
 MODEL_SHA256 = "6a468816c78190feb32a73cde7ab23400e4f84bd2af83a32653b9929ab4da207"
 DOC_MODEL = HOME / "models" / "paddle.onnx"
 DOC_SHA256 = "af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92"
-MODEL_VERSION = "tinylens-base-c508847/tanh+pplcnet-7330ab7/epub+mangaocr-d658389/review-v10.5"
+MODEL_VERSION = "tinylens-base-c508847/tanh+pplcnet-7330ab7/epub+mangaocr-d658389/review-v10.6"
 
 
 def _strong_visual_flip(whole, local, document):
@@ -86,6 +86,49 @@ class Decision:
     swapped: bool = False
     regular: bool = False
     layout_hint: int = 0
+    blank: bool = False
+
+
+BLANK_PAGE = Decision(0, 0, 0., blank=True)
+
+
+def is_blank_page(page: Image.Image) -> bool:
+    """按原图判断，避免缩略图抹掉小字。仅扫描尺寸的灰度 JPEG 容许少量噪声。"""
+    if page.mode == "1":
+        low, high = page.getextrema()
+        return high == 0 or low > 0
+    if page.mode == "L":
+        return page.getextrema() in ((0, 0), (255, 255))
+    if page.mode != "RGB":
+        return False
+    jpeg = min(page.size) >= 320 and (page.format == "JPEG" or "jfif" in page.info)
+    colors = page.getcolors(64 if jpeg else 1)
+    if not colors:
+        return False
+    count, color = max(colors)
+    if color not in ((0, 0, 0), (255, 255, 255)):
+        return False
+    if len(colors) == 1:
+        return True
+    area = page.width * page.height
+    if count < .95*area or any(r != g or g != b for _, (r, g, b) in colors):
+        return False
+    # JPEG 块边界可能只差一两个灰阶。更明显的差异必须稀少，且不能有实色笔画。
+    paper = color[0]
+    differences = [(n, abs(rgb[0]-paper)) for n, rgb in colors]
+    if sum(n for n, d in differences if d > 2) > min(256, area//6000):
+        return False
+    contrast = max(d for _, d in differences)
+    if contrast <= 6:
+        return True
+    if contrast > 220:
+        return False
+    # 允许裁切边两像素内的残线和页边零星灰点。正文区有墨迹或页边有小字都继续检查。
+    with page.getchannel(0) as channel:
+        pixels = np.asarray(channel)
+        ink = pixels < 231 if paper else pixels > 24
+        dx, dy = page.width//20, page.height//20
+        return np.count_nonzero(ink[2:-2, 2:-2]) <= 8 and not ink[dy:-dy, dx:-dx].any()
 
 
 def _weak_visual_flip(result):
@@ -371,6 +414,8 @@ class Detector:
 
     def __call__(self, page: Image.Image) -> Decision:
         result = self.visual(page)
+        if result.blank:
+            return result
         if self.reader is None or min(page.size) < 96:
             if _weak_visual_flip(result):
                 return replace(result, angle=0, review=True)
@@ -387,21 +432,26 @@ class Detector:
                 evidence = self.reader(page, fallback_boxes=fallback_boxes) or dark_text(self.reader, page)
                 # 只在原图上补充正向证据。不能把旋转视野的结果拿来直接建议转动整页。
                 if not swapped and not result.angle and fallback_boxes and not advice(vars(result))[1]:
-                    if not evidence:
-                        from .lettering import upright_volume
-                        if upright_volume(self.reader, page, fallback_boxes):
-                            return dict(kind="volume", angle=0)
-                    elif (evidence.get("mixed_columns") and regular
-                          and (not result.guess or result.score < .70)
-                          and max((result.document or (0,)*4)[1:]) < .55):
+                    doc = result.document or (0,)*4
+                    # 先在原图逐字核验多列竖排对白，避免试转后的单个侧向票盖过正文。
+                    mixed = (evidence or {}).get("mixed_columns")
+                    if ((not result.guess or result.score < .70) and max(doc[1:]) < .55
+                            and ((mixed and regular) or
+                                 (doc[0] >= .45 and doc[0] == max(doc) and len(fallback_boxes) >= 3
+                                  and (not evidence or mixed or evidence.get("upright_glyphs"))))):
                         from .vertical import upright_columns
                         verified = upright_columns(self.reader, page, fallback_boxes)
                         if verified:
                             return verified
+                    if not evidence:
+                        from .lettering import upright_volume
+                        if upright_volume(self.reader, page, fallback_boxes):
+                            return dict(kind="volume", angle=0)
                 return evidence
             with page.rotate(-angle, expand=True) as view:
                 # 试转后的页脚和正文不能沿用原页版式作为正向证据。
                 view.info.pop("_comic_regular", None)
+                view.info["_comic_trial"] = True
                 boxes = []
                 evidence = self.reader(view, fallback_boxes=boxes)
                 alternate.extend(original_boxes(boxes, angle, page.size))
@@ -433,6 +483,8 @@ class Detector:
             if not evidence and fallback_boxes:
                 # 整图略偏正立时，可靠竖排文字或完整章号可以给出倒置复核建议。
                 retry = self.recheck_text(page, fallback_boxes, replace(result, regular=True))
+                if retry.lettering and not retry.review and not retry.angle:
+                    return retry
                 if retry.guess == 180 and (retry.lettering or {}).get("kind") in ("vertical", "bubble"):
                     return replace(retry, angle=0, review=True)
                 if not retry.lettering:
@@ -528,8 +580,12 @@ class Detector:
         from .bubble import bubble_direction
         from .folio_check import fallback_folio
         from .vertical import vertical_direction
-        findings = [e for fn in (fallback_folio, bubble_direction, vertical_direction)
+        findings = [e for fn in (fallback_folio, bubble_direction)
                     if (e := fn(self.reader, page, boxes))]
+        allow_reflow = not result.swapped and not result.angle and not advice(vars(result))[0]
+        column = vertical_direction(self.reader, page, boxes, allow_upright_reflow=allow_reflow)
+        if column:
+            findings.append(column)
         if not findings:
             return result
         if any(e["kind"] == "conflict" or e["angle"] != findings[0]["angle"] for e in findings):
@@ -559,6 +615,8 @@ class Detector:
         return verify_axis(result, self.predict(portrait).mean(0), tiles, document)
 
     def visual(self, page: Image.Image) -> Decision:
+        if is_blank_page(page):
+            return BLANK_PAGE
         votes = self.predict(page)
         label = int(votes.mean(axis=0).argmax())
         guess = (-90 * label) % 360

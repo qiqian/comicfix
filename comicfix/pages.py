@@ -11,7 +11,7 @@ from PIL import Image
 
 from .epub import check_epub, rotation_hints
 from .rotation import prepare_image, rotate_image
-from .vision import MODEL_VERSION
+from .vision import BLANK_PAGE, MODEL_VERSION, is_blank_page
 
 PACKAGES = {".cbz", ".zip", ".epub"}
 PICTURES = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".gif", ".bmp"}
@@ -171,6 +171,9 @@ def analyze(source: Path, detector, *, progress=None, checkpoint=None, previous=
         cached = name in previous
         if cached:
             result = previous[name]
+        elif is_blank_page(image):
+            # 在延迟加载模型之前跳过。仍计页、保存断点，保留原始阅读顺序。
+            result = BLANK_PAGE
         else:
             try:
                 result = detector(image)
@@ -178,10 +181,13 @@ def analyze(source: Path, detector, *, progress=None, checkpoint=None, previous=
                 raise ValueError(f"{name} 核验失败，{exc}") from exc
         if result.angle not in (0, 90, 180, 270) or (result.angle and result.review):
             raise ValueError("校正角度无效")
+        if capture is not None and (image is not None or result.blank):
+            # None 占住该页的位置，不能隔着空白页拼接，也不用再解码一次。
+            capture(name, None if result.blank else image)
         if remember is not None and not cached:
             remember(name, result)
         report.pages += 1
-        if hints.get(name) == 90:
+        if not result.blank and hints.get(name) == 90:
             candidates[name] = result, image.size
         if hints.get(name) == 0:
             # 原向标记与明确旋转建议冲突时保持可见，不覆盖原页。
@@ -212,7 +218,7 @@ def analyze(source: Path, detector, *, progress=None, checkpoint=None, previous=
     def picture(name, data):
         if only is not None and name not in only:
             return
-        if name in previous and hints.get(name) != 90:
+        if name in previous and (previous[name].blank or hints.get(name) != 90):
             classify(name, None)
             return
         try:
@@ -223,8 +229,6 @@ def analyze(source: Path, detector, *, progress=None, checkpoint=None, previous=
             # 只传递分析提示，原始字节及写回尺寸不变。
             image.info["_comic_swapped"] = swapped_size(image.size, typical)
             image.info["_comic_regular"] = regular_size(image.size, typical)
-            if capture is not None:
-                capture(name, image)
             classify(name, image)
 
     suffix = source.suffix.lower()

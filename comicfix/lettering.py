@@ -545,11 +545,23 @@ class TextReader:
         for score, box, letters, glyph, skew in sorted(candidates, key=priority, reverse=True)[:2]:
             crop = _expand(page, box, .12)
             (text, check), (opposite, other) = self._read(crop)
-            if (check < .90 or max(score, check) < .94 or check-other < .16 or text == opposite
+            if (check < .90 or max(score, check) < .94 or check-other < .16
                     or "".join(ch for ch in text if ch.isalpha()) != letters):
                 continue
+            floor = .80
+            if text == opposite:
+                # lines 已要求紧框正反异文。扩大留白后，弱倒读有时会猜中同一英文词。
+                # 仅凭原图上平直且两次高分的横排词保留原向，试转视野不能据此提议旋转。
+                word = letters.lower()
+                if (page.info.get("_comic_trial") or page.info.get("_comic_swapped")
+                        or crop.width <= crop.height or skew_rank(skew) != 1
+                        or not letters.isascii() or len(word) < 4 or len(set(word)) < 3
+                        or word == word[::-1] or min(score, check) < .97 or check-other < .25
+                        or glyph < .85):
+                    continue
+                floor = .85
             votes = self._glyphs([crop])[0]
-            if votes[:, 0].mean() >= .80 and (votes.argmax(1) == 0).sum() >= 3:
+            if votes[:, 0].mean() >= floor and (votes.argmax(1) == 0).sum() >= 3:
                 result = dict(kind="short", angle=0, lines=1, chars=len(letters), skew=skew,
                               score=round(min(score, check), 4),
                               glyph=round(min(glyph, float(votes[:, 0].mean())), 4))
@@ -837,5 +849,9 @@ class TextReader:
                     and len(sideways) == 1 and len(upright) == len(lines)-1
                     and len(upright) >= 2 and sum(line.length for line in upright) >= 8):
                 return dict(kind="conflict", angle=0, mixed_columns=True)
+            # 竖排正文被当成横置时，可能只读出侧向行。标明有多处正向字形可供逐列复核。
+            if (not margins and extra["angle"] == 0 and extra.get("kind") == "glyphs"
+                    and extra.get("lines", 0) >= 4 and not any(line.angle == 180 for line in lines)):
+                return dict(kind="conflict", angle=0, upright_glyphs=True)
             return dict(kind="conflict", angle=0)
         return extra

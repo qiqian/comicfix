@@ -112,7 +112,9 @@ def main():
         part.replace(MODEL)
     from PIL import Image
     detector = Detector()
-    detector(Image.new("RGB", (224, 224), "white"))
+    with Image.new("RGB", (224, 224), "white") as sample:
+        sample.paste("black", (32, 32, 192, 96))
+        detector(sample)
     print(f"本地模型已就绪，{detector.device}")
 
 

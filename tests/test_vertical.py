@@ -57,6 +57,42 @@ class VerticalTests(TestCase):
             self.reader._read.side_effect = readings
             self.assertIsNone(vertical_direction(self.reader, self.page, [self.box]))
 
+    def test_reflow_glyphs_can_only_confirm_strong_upright_text_when_enabled(self):
+        sideways = np.tile([.1, .8, .05, .05], (4, 1))
+        for changes in ({}, dict(enabled=False), dict(word="快点走"), dict(word="快走快走"),
+                        dict(inverted=True), dict(score=.89), dict(opposite=.67), dict(glyph=.79)):
+            with self.subTest(**changes):
+                word = changes.get("word", "快点离开")
+                column = reading(word, side=changes.get("inverted", False))
+                row = reading(word, score=changes.get("score", .95), opposite=changes.get("opposite", .24))
+                self.reader._read.side_effect = [column, column, row]
+                p = changes.get("glyph", .9)
+                self.reader._glyphs.side_effect = [[sideways], [np.tile([p, 1-p, 0., 0.], (4, 1))]]
+                options = {"allow_upright_reflow": True} if changes.get("enabled", True) else {}
+                found = vertical_direction(self.reader, self.page, [self.box], **options)
+                if changes:
+                    self.assertIsNone(found)
+                else:
+                    self.assertEqual((found["angle"], found["chars"], found["glyph"]), (0, 4, .9))
+                    row_image = self.reader._glyphs.call_args.args[0][0]
+                    self.assertGreater(row_image.width, row_image.height)
+
+    def test_low_upright_visual_keeps_verified_column_but_not_uncertain_read(self):
+        detector = Detector.__new__(Detector)
+        self.page.info["_comic_regular"] = True
+        detector.visual = Mock(return_value=Decision(0, 0, .47, document=(.44, .23, .12, .21)))
+        def read(view, *, fallback_boxes):
+            fallback_boxes.append(self.box)
+        detector.reader = self.reader
+        self.reader.side_effect = read
+        self.reader.locate.return_value = []
+        for last, review in (("快点离开", False), ("快点回家", True)):
+            self.reader._read.side_effect = [reading("快点离开")]*2 + [reading(last)]
+            result = detector(self.page)
+            self.assertEqual((result.angle, result.guess, result.review), (0, 0, review))
+            if not review:
+                self.assertEqual(result.lettering["kind"], "vertical")
+
     def test_conflicting_vertical_columns_do_not_choose_a_direction(self):
         self.reader._read.side_effect = ([reading("快跑！")]*3+[reading("小心！", 1)]*2
                                          +[reading("小心！")])
@@ -96,6 +132,17 @@ class VerticalTests(TestCase):
                         [dict(good, score=.90), short], [good, short, dict(good, angle=90)]):
             with patch("comicfix.vertical._read_column", side_effect=results):
                 self.assertIsNone(upright_columns(self.reader, self.page, boxes + [across][:len(results)-2]))
+
+    def test_sideways_lines_need_several_upright_glyphs_and_no_inverted_line(self):
+        reader = TextReader.__new__(TextReader)
+        reader.locate = Mock(return_value=[self.box])
+        reader._heading = reader._chapter_end = reader._band_folio = Mock(return_value=None)
+        for count, angle, supported in ((5, 270, True), (2, 270, False), (5, 180, False)):
+            reader.lines = Mock(return_value=[Line(angle, 4, .97, .32, .8)])
+            reader._compact_text = Mock(return_value=dict(kind="glyphs", angle=0, lines=count))
+            evidence = reader(self.page)
+            self.assertEqual(evidence["kind"], "conflict")
+            self.assertEqual(bool(evidence.get("upright_glyphs")), supported)
 
     def test_mixed_text_is_checked_only_on_original_regular_page(self):
         detector = Detector.__new__(Detector)

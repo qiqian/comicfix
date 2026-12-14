@@ -10,7 +10,18 @@ from comicfix.vision import Detector, align, inputs
 class OrientationTests(TestCase):
     def setUp(self):
         self.page = Image.new("RGB", (180, 300), "white")
+        self.page.paste("black", (30, 30, 120, 100))
         self.detector = Detector.__new__(Detector)
+
+    def test_blank_pages_bypass_visual_and_text_models(self):
+        self.detector.predict = Mock(side_effect=AssertionError("不应执行方向模型"))
+        self.detector.reader = Mock(side_effect=AssertionError("不应执行 OCR"))
+        for mode, color in (("1", 1), ("L", 0), ("RGB", "white"), ("RGB", "black")):
+            with self.subTest(mode=mode, color=color), Image.new(mode, (180, 300), color) as page:
+                page.info["_comic_swapped"] = True
+                result = self.detector(page)
+                self.assertTrue(result.blank)
+                self.assertEqual((result.angle, result.guess, result.review), (0, 0, False))
 
     def test_four_clockwise_labels(self):
         for label in range(4):

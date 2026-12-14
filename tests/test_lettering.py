@@ -80,6 +80,48 @@ class LetteringTests(TestCase):
             _combine_hints(report, {"cover.jpg": (result, (100, 140))}, earlier=4)
             self.assertFalse(report.review or report.turned)
 
+    def test_upright_word_survives_weak_matching_reverse_only_on_second_read(self):
+        page = Image.new("RGB", (240, 340), "white")
+        box = (30, 140, 190, 180)
+        for i in range(4):
+            x = 40 + 40*i
+            page.paste("black", (x, 146+i, x+20, 172+i))
+        reader = TextReader.__new__(TextReader)
+        reader.locate = Mock(return_value=[box])
+        reader._glyphs = Mock(side_effect=[[np.tile([p, 1-p, 0., 0.], (4, 1))]
+                                           for p in (.879, .918)])
+        forward = ("Kmoe", .999)
+        reader._read = Mock(side_effect=[(forward, ("Koe", .754)), (forward, ("Kmoe", .659))])
+        evidence = reader(page)
+        self.assertEqual((evidence["kind"], evidence["angle"], evidence["chars"]), ("short", 0, 4))
+        self.assertNotIn("Kmoe", str(evidence))
+        self.assertFalse(reconcile(Decision(0, 0, .48, True), evidence).review)
+        for reverse in (("Kmoe", .3), ("Koe", .85)):
+            short = []
+            reader._glyphs = Mock(return_value=[np.tile([.90, .10, 0., 0.], (4, 1))])
+            reader._read = Mock(return_value=(forward, reverse))
+            reader.lines(page, [box], short=short)
+            self.assertEqual(short, [])
+
+    def test_matching_reverse_word_needs_strong_straight_original_evidence(self):
+        page = Image.new("RGB", (240, 340), "white")
+        reader = TextReader.__new__(TextReader)
+        for changes in (dict(word="Abc"), dict(word="AbbaB"), dict(word="Level"),
+                        dict(box=(30, 100, 70, 260)), dict(skew=None), dict(skew=6.),
+                        dict(score=.969), dict(check=.969), dict(reverse=.76),
+                        dict(first=.849), dict(second=.849),
+                        dict(info="_comic_trial"), dict(info="_comic_swapped")):
+            with self.subTest(**changes):
+                word = changes.get("word", "Kmoe")
+                page.info = {changes["info"]: True} if "info" in changes else {}
+                candidate = (changes.get("score", .99), changes.get("box", (30, 140, 190, 180)),
+                             word, changes.get("first", .9), changes.get("skew", 1.6))
+                p = changes.get("second", .9)
+                reader._glyphs = Mock(return_value=[np.tile([p, 1-p, 0., 0.], (4, 1))])
+                reader._read = Mock(return_value=((word, changes.get("check", .99)),
+                                                  (word, changes.get("reverse", .65))))
+                self.assertIsNone(reader._upright_line(page, [candidate]))
+
     def test_sideways_text_needs_evidence_for_automatic_rotation(self):
         evidence = dict(self.evidence, angle=270)
         old = Decision(0, 90, .50, True, document=(.16, .38, .25, .21))

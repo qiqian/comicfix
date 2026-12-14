@@ -8,7 +8,7 @@ from zipfile import ZipFile
 
 from . import inbox_order, pairmodel
 from .pages import PACKAGES, regular_size, typical_size
-from .vision import advice
+from .vision import advice, is_blank_page
 
 
 # 旧版检查仍有效。扫目录只补查尚有未领取配对的旧书，点名单本可补查漏检。
@@ -390,8 +390,8 @@ def _direction(pinned, declared, previous, edges, compare):
 
 def capture(cache, name, image):
     # 上限约 140 MiB。超长合订本未缓存部分直接从本地临时副本逐页读。
-    if cache is not None and image is not None and len(cache) < 1536:
-        cache[name] = pairmodel.features(image)
+    if cache is not None and len(cache) < 1536:
+        cache[name] = None if image is None else pairmodel.features(image)
 
 
 def _upright(z, a, b, match, evidence, detect):
@@ -512,6 +512,8 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
             if name in cache:
                 return cache[name]
             with prepare_image(z.read(name)) as page:
+                if is_blank_page(page):
+                    return None
                 if page.width > page.height:
                     page.info["_comic_regular"] = regular_size(page.size, reference_size())
                 return pairmodel.features(page)
@@ -523,7 +525,7 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
             a, b = edge
             x, y = feature(a), feature(b)
             if x is None or y is None:
-                unscored.update(edge)
+                unscored.add(edge)
                 return None
             turns = angles.get(a, 0), angles.get(b, 0)
             # 两页均有侧画线索，且已有可靠角度时，另一个半页也按该方向试拼。
@@ -546,7 +548,8 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                 for j, k in ((i-step, i+1), (i, i+1+step)):
                     if 0 <= j and k < len(order) and order[j] in valid and order[k] in valid:
                         checkpoint()
-                        if pairmodel.recheck(feature(order[j]), feature(order[k]), rtl):
+                        x, y = feature(order[j]), feature(order[k])
+                        if x is not None and y is not None and pairmodel.recheck(x, y, rtl):
                             return None
             return match
 
@@ -563,8 +566,12 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                           and (i+1 == len(order) or order[i+1] in valid)}
         stage(f"整本{label}（{why}），正在检查 {len(edges)} 组邻页")
         try:
-            for a, b in edges:
+            for index, (a, b) in enumerate(edges, 1):
                 match = compare((a, b), rtl)
+                if index % 100 == 0:
+                    stage(f"整本{label}，已检查相邻页 {index}/{len(edges)}")
+                if (a, b) in unscored:
+                    continue
                 result.checked += 1
                 # 方向完全明确的两页也检查。没有任何单页疑点时，要求更强的连续证据。
                 if match and a not in evidence and b not in evidence and match["score"] < STRONG_SEAM:
@@ -589,9 +596,8 @@ def scan(db, path, source, sha, report, cache, stage, checkpoint, *, detect=None
                     result.matches.append(dict(first=a, second=b, names=names, angles=turns,
                                                vertical=bool(match["vertical"]), score=float(match["score"]),
                                                reason=match["reason"]))
-                if result.checked % 100 == 0:
-                    stage(f"整本{label}，已检查相邻页 {result.checked}/{len(edges)}")
-            result.covered.difference_update(unscored)
+            for edge in unscored:
+                result.covered.difference_update(edge)
             checkpoint()
         finally:
             feature.cache_clear()

@@ -39,7 +39,7 @@ def _row(crop, count):
     return ImageOps.expand(line, round(side*.06), fill="white")
 
 
-def _read_column(reader, page, box):
+def _read_column(reader, page, box, *, allow_upright_reflow=False):
     crop = page.crop(box)
     # 原识别器将竖条逆时针转成水平输入。正反读只能确定字序，
     # 把字格重排后复读，才能排除本来横排、整页横置等歧义。
@@ -61,7 +61,8 @@ def _read_column(reader, page, box):
     again, check = repeated[idx]
     if _letters(again) != letters or check < .82 or check-repeated[1-idx][1] < .18:
         return None
-    (across, strength), (_, reverse) = reader._read(_row(upright, len(text)))
+    row = _row(upright, len(text))
+    (across, strength), (_, reverse) = reader._read(row)
     if _letters(across) != letters or strength < .87 or strength-reverse < .23:
         return None
     votes = reader._glyphs([upright])[0]
@@ -72,7 +73,16 @@ def _read_column(reader, page, box):
                 or (votes.argmax(1) == 0).sum() < 3):
             return None
     elif (min(score, check) < .88 or glyph < .40 or votes.mean(0).argmax() != 0):
-        return None
+        # 窄竖条常被字形模型判作横置。仅对无强转向证据的原图，核对重排后的字形。
+        # 三次读到同样的长句，且三次正反读数都明显分开，才可保留原向。
+        if (not allow_upright_reflow or angle or len(letters) < 4 or len(set(letters)) < 3
+                or min(score, check, strength) < .90
+                or min(score-readings[1][1], check-repeated[1][1], strength-reverse) < .30):
+            return None
+        votes = reader._glyphs([row])[0]
+        glyph = float(votes[:, 0].mean())
+        if glyph < .80 or (votes.argmax(1) == 0).sum() < 3:
+            return None
     return dict(kind="vertical", angle=angle, lines=1, chars=len(letters), skew=line_skew(crop, len(letters)),
                 score=round(min(score, check, strength), 4), glyph=round(glyph, 4))
 
@@ -155,14 +165,14 @@ def upright_dotted_column(reader, page, boxes):
                         score=round(min(scores), 4), glyph=round(float(votes[0]), 4))
 
 
-def vertical_direction(reader, page, boxes):
+def vertical_direction(reader, page, boxes, *, allow_upright_reflow=False):
     found = []
     for box in boxes[:10]:
         x, y, right, bottom = box
         short, long = sorted((right-x, bottom-y))
         if short < 9 or short > .13*min(page.size) or not 1.65*short <= long <= 13*short:
             continue
-        entry = _read_column(reader, page, box)
+        entry = _read_column(reader, page, box, allow_upright_reflow=allow_upright_reflow)
         if entry:
             found.append(entry)
     if len({r["angle"] for r in found}) > 1:
