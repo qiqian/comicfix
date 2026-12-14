@@ -53,6 +53,48 @@ class PairPrecheckTest(unittest.TestCase):
         d.update(changes)
         return self.call("submit", decisions=[d])
 
+    def legacy_dismissed_pair(self):
+        self.publish()
+        item, = self.call("next")["items"]
+        self.submit(item, pair_clear=True)
+        with self.db.conn:
+            self.db.conn.execute("DELETE FROM review_undo")
+        return dict(book=self.book.name, names=["b.png", "a.png"], angles=[0, 0],
+                    join="horizontal", reason="右侧文字被切断")
+
+    def test_reopen_legacy_pair_for_manual_review_in_original_book_order(self):
+        args = self.legacy_dismissed_pair()
+        result = self.call("reopen_pair", **args)
+        self.assertEqual((result["reopened"], result["stale"], result["manual"], result["pending"]), (1, 0, 1, 0))
+        for name in args["names"]:
+            row, = history.records(self.db, "inbox", search=name)
+            pair = row["pair"]
+            self.assertEqual((row["name"], row["review_stage"]), (name, "manual"))
+            self.assertEqual((pair["first"], pair["second"]), ("a.png", "b.png"))
+            self.assertEqual((pair["names"], pair["angles"], pair["vertical"]), (args["names"], [0, 0], False))
+            self.assertIn(args["reason"], row["review_reason"])
+        replay = self.call("reopen_pair", **args)
+        self.assertEqual((replay["reopened"], replay["stale"], replay["inbox"]), (0, 1, 1))
+        self.assertEqual(self.book.read_bytes(), self.original)
+
+    def test_reopen_pair_needs_exact_book_adjacent_rejection_and_free_pages(self):
+        args = self.legacy_dismissed_pair()
+        with self.assertRaises(ValueError):
+            self.call("reopen_pair", **dict(args, angles=[0]))
+        with self.db.conn:
+            self.db.conn.execute("INSERT INTO pair_rejections VALUES(?,?,?)", (key(self.book), "a.png", "c.png"))
+        for changes in (dict(book="other.cbz"), dict(names=["c.png", "b.png"]), dict(names=["c.png", "a.png"])):
+            result = self.call("reopen_pair", **dict(args, **changes))
+            self.assertEqual((result["reopened"], result["stale"], result["inbox"]), (0, 1, 0))
+        other = dict(first="b.png", second="c.png", names=["c.png", "b.png"], angles=[0, 0],
+                     score=.9, reason="新配对", vertical=False)
+        with self.db.conn:
+            pairscan.publish(self.db, key(self.book), pairscan.Result(self.sha, True, "default", [other]))
+        result = self.call("reopen_pair", **args)
+        self.assertEqual((result["reopened"], result["stale"]), (0, 1))
+        row, = history.records(self.db, "inbox")
+        self.assertEqual(row["pair"], other)
+
     def test_restore_dismissed_pair_and_its_weak_singles_together(self):
         self.publish(review={"a.png": {}, "b.png": {}})
         item, = self.call("next")["items"]

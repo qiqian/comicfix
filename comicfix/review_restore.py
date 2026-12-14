@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from zipfile import BadZipFile, ZipFile
 
 from . import precheck
 from .vision import advice
@@ -185,3 +186,78 @@ def correct(db, workspace, library, scan_id, decisions, legacy_reasons=None):
         raise ValueError("更正必须同时给出版式和拼接判断")
     return _change(db, workspace, library, scan_id, [d["token"] for d in decisions],
                    "waiting", legacy_reasons, decisions)
+
+
+def _rejected_pair(conn, book, names):
+    # 旧版否决没有保留问题 ID、拼法或判定人。只认明确指定的卷和原来那条邻页边。
+    rows = [r for r in conn.execute("""SELECT j.rowid AS rejection_id,j.path_key,j.first,j.second,
+        f.path,f.stamp AS current_stamp,f.sha256 AS current_sha
+        FROM pair_rejections j JOIN files f USING(path_key)
+        JOIN pair_scans s ON s.path_key=f.path_key AND s.sha256=f.sha256 AND s.available=1
+        WHERE (j.first=? AND j.second=?) OR (j.first=? AND j.second=?)""",
+        (*names, *reversed(names))) if Path(r["path"]).name == book]
+    return rows[0] if len(rows) == 1 else None
+
+
+def reopen_pair(db, workspace, library, scan_id, book, names, angles, join, reason):
+    """按用户指定的已否决邻页重新提出人工试拼，不把旧否决推定为 AI 决定。"""
+    from comic_review_mcp import validate_reopen_pair
+    from . import pairscan, spread
+    from .ledger import now, stamp
+    from .vision import digest
+
+    validate_reopen_pair(book, names, angles, join, reason)
+
+    def outcome(reopened=0):
+        with db.guard:
+            precheck._check_scan(db, scan_id)
+            return dict(precheck._status(db, workspace), reopened=reopened, stale=1-reopened)
+
+    with db.guard:
+        precheck._check_scan(db, scan_id)
+        row = _rejected_pair(db.conn, book, names)
+    if not row:
+        return outcome()
+    pk, a, b = row["path_key"], row["first"], row["second"]
+    path = Path(row["path"])
+    lock = workspace.book(path)
+    if not lock.acquire(timeout=5):
+        raise ValueError("书正在处理，请稍后再试")
+    try:
+        try:
+            precheck._source(row, library)
+            if path.suffix.lower() not in precheck.PACKAGES or digest(path) != row["current_sha"]:
+                return outcome()
+            with ZipFile(path) as z:
+                order = spread._order(z, path.suffix.lower() == ".epub")
+            if (order.count(a) != 1 or order.count(b) != 1 or order.index(b) != order.index(a)+1
+                    or stamp(path) != row["current_stamp"]):
+                return outcome()
+        except (OSError, ValueError, BadZipFile):
+            return outcome()
+
+        with db.guard, db.conn:
+            precheck._check_scan(db, scan_id)
+            if (row != _rejected_pair(db.conn, book, names) or db.pending(path)
+                    or db.conn.execute("""SELECT 1 FROM repair_queue WHERE path_key=?
+                        AND (name IN (?,?) OR partner IN (?,?))""", (pk, a, b, a, b)).fetchone()
+                    or db.conn.execute("""SELECT 1 FROM edits WHERE path_key=? AND replaced_by IS NULL
+                        AND name IN (?,?)""", (pk, a, b)).fetchone()):
+                return outcome()
+            # 独立保留的单页仍可按原向提议拼接。不得接管新待办或改变已确认方向。
+            for q in _questions(db.conn, pk, a, b):
+                if q["pair_info"] or not q["confirmed_at"] or angles[names.index(q["name"])]:
+                    return outcome()
+            pair = dict(first=a, second=b, names=names, angles=angles, vertical=join == "vertical",
+                        score=0., reason=reason)
+            note = ("检查拼接 · " + precheck.JOINS[join] + "，" + reason)[:100].rstrip()
+            db.conn.execute("DELETE FROM pair_rejections WHERE rowid=?", (row["rejection_id"],))
+            db.conn.execute("""INSERT INTO questions(path_key,name,guess,score,model,opened_at,priority,
+                precheck,pair_anchor,partner,pair_info,review_reason)
+                VALUES(?,?,0,0,?,?,1,'manual',?,?,?,?)""",
+                (pk, "\0pair:" + a, pairscan.VERSION, now(), a, b, json.dumps(pair, ensure_ascii=False), note))
+            db.conn.executemany("INSERT OR REPLACE INTO page_order VALUES(?,?,?)",
+                                [(pk, n, order.index(n)+1) for n in names])
+            return outcome(1)
+    finally:
+        lock.release()

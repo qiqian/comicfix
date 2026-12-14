@@ -9,7 +9,7 @@ import sys
 import time
 
 
-INFO = {"name": "comic-review", "version": "1.6.0"}
+INFO = {"name": "comic-review", "version": "1.6.1"}
 CAPABILITIES = {"tools": {}}
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 CURRENT = "2026-07-28"
@@ -75,8 +75,12 @@ REVISE = (
     "更正成功后仍用原 token 更正或恢复最新判断。恢复成功后原 token 作废，继续复核须重新领取并用新 token。"
     "不要向 comic_review_submit 重交旧 token。"
 )
+REOPEN_PAIR = (
+    "仅当用户明确指定卷名和曾被否决的两页，要求重新提出这组试拼时，才用 comic_review_reopen_pair。"
+    "禁止用于自动复核漫画、探查书名或猜测页名。只交给用户人工检查，不取图、不拼接、不写回。"
+)
 FLOW = (
-    REVISE +
+    REVISE + REOPEN_PAIR +
     "执行整轮复核时，先调 comic_review_status，固定本轮 scan_id，每次取图、确认收图和提交都传同一值。"
     "pending 包括普通候选、相邻页试拼和仅回查拼接的页，一对算一条。仅在 pending>0 时用 comic_review_next 取一批。" + RECEIPT +
     "逐张看完后立即用 comic_review_submit 提交整批，再查状态。禁止在提交前取下一批。"
@@ -125,6 +129,8 @@ ENTRY = _object({
                "description": "简短中文判断依据，有拼接疑点时指出具体位置，不抄对白"},
 }, ("token", "layout", "join", "decision", "reason"))
 DECISION_BATCH = {"type": "array", "minItems": 1, "maxItems": 6, "items": ENTRY}
+PAIR_AXES = ("horizontal", "vertical")
+PAIR_ANGLES = (0, 90, 180, 270)
 TOOLS = [
     {
         "name": "comic_review_status",
@@ -180,6 +186,25 @@ TOOLS = [
                                 "legacy_reasons": LEGACY_REASONS}, ("scan_id", "decisions")),
         "annotations": {"readOnlyHint": False, "openWorldHint": False},
     },
+    {
+        "name": "comic_review_reopen_pair",
+        "description": REOPEN_PAIR + "适用于旧版已删除且无原令牌的配对。不会撤销用户已确认的「接受修改」。"
+                       "返回 reopened=1 表示已重提，stale=1 表示未重提，不要换名试探或重复请求。",
+        "inputSchema": _object({
+            "scan_id": SCAN,
+            "book": {"type": "string", "minLength": 1,
+                     "description": "完整卷文件名，含 .cbz、.zip 或 .epub 扩展名，不带路径"},
+            "names": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
+                      "items": {"type": "string", "minLength": 1},
+                      "description": "两个不同的压缩包成员名，横拼按左、右顺序，竖拼按上、下顺序，保留包内目录"},
+            "angles": {"type": "array", "minItems": 2, "maxItems": 2,
+                       "items": {"type": "integer", "enum": list(PAIR_ANGLES)},
+                       "description": "按 names 顺序填写两页顺时针试转角度，0 为原向"},
+            "join": {"type": "string", "enum": list(PAIR_AXES), "description": "horizontal 横拼，vertical 竖拼"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 100, "description": "用中文说明重新试拼的理由"},
+        }, ("scan_id", "book", "names", "angles", "join", "reason")),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
 ]
 
 
@@ -196,6 +221,25 @@ def _valid_reason(reason):
             and reason.isprintable() and re.search(r"[\u3400-\u9fff]", reason) is not None)
 
 
+def validate_reopen_pair(book, names, angles, join, reason):
+    """供 MCP 入口和本机复核桥共用。这里只检查格式，书和页对由登记库精确核对。"""
+    if (type(book) is not str or not book.rpartition(".")[0].strip()
+            or not book.lower().endswith((".cbz", ".zip", ".epub"))
+            or re.search(r'[\\/:*?"<>|\x00-\x1f\x7f-\x9f\ud800-\udfff]', book)):
+        raise InvalidInput("请提供含 .cbz、.zip 或 .epub 扩展名的完整卷文件名，不带路径。")
+    if (type(names) is not list or len(names) != 2 or names[0] == names[1]
+            or any(type(n) is not str or re.search(r"[\\:\x00-\x1f\x7f-\x9f\ud800-\udfff]", n)
+                   or any(part.strip() in ("", ".", "..") for part in n.split("/")) for n in names)):
+        raise InvalidInput("请按试拼顺序提供两个不同的包内成员名，子目录用 / 分隔。")
+    if (type(angles) is not list or len(angles) != 2
+            or any(type(a) is not int or a not in PAIR_ANGLES for a in angles)):
+        raise InvalidInput("请逐页填写两个顺时针试转角度，只能用 0、90、180 或 270。")
+    if join not in PAIR_AXES:
+        raise InvalidInput("重提试拼时只能选 horizontal 或 vertical。")
+    if not _valid_reason(reason):
+        raise InvalidInput("请用 1 至 100 字中文说明重新试拼的理由。")
+
+
 def _arguments(tool, args):
     if not isinstance(args, dict) or args.keys() - tool["inputSchema"]["properties"].keys():
         raise InvalidInput("参数格式错误或含有未允许的字段。")
@@ -203,7 +247,10 @@ def _arguments(tool, args):
         raise InvalidInput("请使用本轮返回的 scan_id。")
     params = args.copy()
     method = tool["name"].removeprefix("comic_review_")
-    if method in ("received", "restore"):
+    if method == "reopen_pair":
+        validate_reopen_pair(args.get("book"), args.get("names"), args.get("angles"),
+                             args.get("join"), args.get("reason"))
+    elif method in ("received", "restore"):
         tokens = args.get("tokens")
         if (not isinstance(tokens, list) or not 1 <= len(tokens) <= 6
                 or any(not isinstance(t, str) or not re.fullmatch(RECEIPT_TOKEN, t) for t in tokens)
@@ -302,7 +349,7 @@ def _result(method, data, params):
         return _failure("本地复核未完成。")
     # 汇总只暴露计数、开关和扫描标识，避免把路径、正文或图片放进文本。
     fields = ("pending", "in_flight", "manual", "kept", "inbox", "sending", "stale")
-    if method not in ("restore", "correct"):
+    if method not in ("restore", "correct", "reopen_pair"):
         fields += ("submitted", "forwarded", "received")
     summary = {k: data[k] for k in fields if type(data.get(k)) is int and data[k] >= 0}
     if type(data.get("scanning")) is bool:
@@ -311,7 +358,13 @@ def _result(method, data, params):
         summary["scan_id"] = data["scan_id"]
     if "scan_id" in params and "scan_id" in data and data["scan_id"] != params["scan_id"]:
         return _failure("扫描轮次已变化，不能跟进新一轮。")
-    if method in ("restore", "correct"):
+    if method == "reopen_pair":
+        reopened, stale = data.get("reopened"), data.get("stale")
+        if (summary.get("scan_id") != params["scan_id"] or type(reopened) is not int
+                or type(stale) is not int or reopened not in (0, 1) or stale != 1 - reopened):
+            return _failure("无法核实重提结果，请先查看待处理列表，不要重复请求。")
+        summary["reopened"] = reopened
+    elif method in ("restore", "correct"):
         batch, field = ("tokens", "restored") if method == "restore" else ("decisions", "corrected")
         size = len(params[batch])
         count, stale = data.get(field), data.get("stale")
@@ -368,6 +421,8 @@ def _call(tool, args):
             return _failure("复核桥尚未就绪。请等漫画校正停止后，关闭并重新打开窗口。")
         if method == "submit" and "无效的复核字段" in str(exc):
             return _failure("当前窗口不支持拼接复核，请重开漫画校正窗口并重新连接 MCP。")
+        if method == "reopen_pair" and "无效的复核请求" in str(exc):
+            return _failure("当前窗口不支持重提试拼，请安全停止后重开漫画校正窗口并重新连接 MCP。")
         if method in ("restore", "correct") and "无效的复核请求" in str(exc):
             return _failure("当前窗口不支持更正或恢复误判，请安全停止后重开漫画校正窗口并重新连接 MCP，不要开始新一轮扫描。")
         if "轮次" in str(exc) or "scan_id" in str(exc):

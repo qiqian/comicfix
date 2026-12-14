@@ -37,6 +37,11 @@ def entry(**kwargs):
             "reason": "下方页码正立", **kwargs}
 
 
+def reopen_args(**kwargs):
+    return {"scan_id": "a-1", "book": "示例[01].cbz", "names": ["0020.jpg", "0019.jpg"],
+            "angles": [0, 0], "join": "horizontal", "reason": "人物衣褶似乎在中央相接", **kwargs}
+
+
 class ReviewMCPTests(unittest.TestCase):
     def setUp(self):
         stub = patch.object(mcp, "_request")
@@ -69,6 +74,7 @@ class ReviewMCPTests(unittest.TestCase):
         self.assertIn("comic_review_received", hello["result"]["instructions"])
         self.assertIn("comic_review_restore", hello["result"]["instructions"])
         self.assertIn("comic_review_correct", hello["result"]["instructions"])
+        self.assertIn("comic_review_reopen_pair", hello["result"]["instructions"])
         self.assertIn("不取图、不开新轮", hello["result"]["instructions"])
         self.assertIn("60 秒", hello["result"]["instructions"])
         self.assertIn("10 分钟", hello["result"]["instructions"])
@@ -84,7 +90,8 @@ class ReviewMCPTests(unittest.TestCase):
                          {"none", "horizontal", "vertical", "both", "unclear"})
         self.assertEqual([t["name"] for t in tools],
                          ["comic_review_status", "comic_review_next", "comic_review_submit",
-                          "comic_review_received", "comic_review_restore", "comic_review_correct"])
+                          "comic_review_received", "comic_review_restore", "comic_review_correct",
+                          "comic_review_reopen_pair"])
         receipt = tools[3]["inputSchema"]
         self.assertEqual(receipt["required"], ["scan_id", "tokens"])
         self.assertTrue(receipt["properties"]["tokens"]["uniqueItems"])
@@ -101,6 +108,14 @@ class ReviewMCPTests(unittest.TestCase):
         self.assertEqual(correct["properties"]["legacy_reasons"], restore["properties"]["legacy_reasons"])
         self.assertIn("更正成功后仍用原 token", tools[5]["description"])
         self.assertIn("pair_clear=true", tools[5]["description"])
+        reopen = tools[6]["inputSchema"]
+        self.assertEqual(set(reopen["required"]), set(reopen_args()))
+        self.assertEqual(set(reopen["properties"]), set(reopen_args()))
+        self.assertTrue(reopen["properties"]["names"]["uniqueItems"])
+        self.assertEqual(reopen["properties"]["angles"]["items"]["enum"], [0, 90, 180, 270])
+        self.assertEqual(reopen["properties"]["join"]["enum"], ["horizontal", "vertical"])
+        self.assertIn("用户明确指定", tools[6]["description"])
+        self.assertIn("禁止用于自动复核", tools[6]["description"])
         for t in tools:
             self.assertFalse(t["inputSchema"]["additionalProperties"])
             self.assertIn("复核漫画", t["description"])
@@ -330,6 +345,61 @@ class ReviewMCPTests(unittest.TestCase):
         self.request.assert_called_with("restore", args)
         self.assertEqual(self.request.call_count, 2)
         self.assertEqual(json.loads(result["content"][0]["text"]), self.request.return_value)
+
+    def test_reopen_pair_preserves_order_and_returns_counts_only(self):
+        for args, changed in ((reopen_args(), 1),
+                              (reopen_args(book="卷二.EPUB", names=["书/上.jpg", "书/下.jpg"],
+                                           angles=[90, 270], join="vertical"), 0),
+                              (reopen_args(book="书名.zip", angles=[180, 0], reason="字"*100), 1)):
+            with self.subTest(args=args):
+                self.request.reset_mock()
+                summary = status(reopened=changed, stale=1-changed)
+                self.request.return_value = dict(summary, path="secret", book=args["book"], names=args["names"],
+                                                 reason=args["reason"], items=[{"jpeg": "secret"}],
+                                                 restored_indices=[0], submitted=1, received=1)
+                reply = invoke("reopen_pair", **args)
+                self.request.assert_called_once_with("reopen_pair", args)
+                self.assertFalse(reply["isError"])
+                block, = reply["content"]
+                self.assertEqual(block["type"], "text")
+                self.assertEqual(json.loads(block["text"]), summary)
+
+    def test_reopen_pair_requires_explicit_archive_members_and_valid_quarter_turns(self):
+        valid = reopen_args()
+        for key in valid:
+            self.assertTrue(invoke("reopen_pair", **{k: v for k, v in valid.items() if k != key})["isError"])
+        for key in ("path", "target", "tokens", "legacy_reasons"):
+            self.assertTrue(invoke("reopen_pair", **reopen_args(**{key: "extra"}))["isError"])
+        for key, cases in (
+                ("book", (None, "", [], ".cbz", "卷一", "卷一.pdf", "a/b.cbz", r"C:\书.cbz",
+                          r"..\书.zip", "D:书.epub", "*.cbz", "书\n名.cbz", "书\x00.cbz")),
+                ("names", (None, [], "ab", ["a"], ["a", "b", "c"], ["a", "a"], ["", "a"], ["a", None],
+                           ["a", []], ["a", "/b"], ["a", "../b"], ["a", "x/../b"], ["a", r"x\b"],
+                           ["a", "C:/b"], ["a", "b/"], ["a", "b\x00"], ["a", "b\n"])),
+                ("angles", (None, [], [0], [0, 90, 180], [0, False], [0, "90"], [0, 90.], [360, 0], [-90, 0])),
+                ("join", (None, True, [], "both", "none", "unclear")),
+                ("reason", (None, "", [], "english", "字\n字", "字"*101))):
+            for value in cases:
+                with self.subTest(field=key, value=value):
+                    args = reopen_args(**{key: value})
+                    self.assertTrue(invoke("reopen_pair", **args)["isError"])
+                    with self.assertRaises(mcp.InvalidInput):
+                        mcp.validate_reopen_pair(**{k: v for k, v in args.items() if k != "scan_id"})
+        self.request.assert_not_called()
+
+    def test_reopen_pair_never_retries_ambiguous_results_or_legacy_window(self):
+        cases = [status(), status(reopened=1), status(stale=1), status(reopened=0, stale=0),
+                 status(reopened=1, stale=1), status(reopened=True, stale=0), status(reopened=1, stale=False),
+                 status(reopened=2, stale=-1), status(reopened=1, stale=0, scan_id="other"),
+                 status(reopened=1, stale=0, scan_id=None), status(reopened=1, stale=0, busy=True),
+                 RuntimeError("secret"), ValueError("无效的复核请求")]
+        self.request.side_effect = cases
+        for i in range(len(cases)):
+            result = invoke("reopen_pair", **reopen_args())
+            self.assertTrue(result["isError"])
+            self.assertNotIn("secret", str(result))
+            self.assertEqual(self.request.call_count, i+1)
+        self.assertIn("安全停止后重开", result["content"][0]["text"])
 
     def test_restore_rejects_invalid_targets_tokens_reasons_and_extra_fields(self):
         token = "a" * 64

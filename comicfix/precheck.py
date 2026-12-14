@@ -497,4 +497,7 @@ def dispatch(workspace, library, method, params):
             from . import review_restore
             handler = review_restore.restore if method == "restore" else review_restore.correct
             return handler(db, workspace, library, **params)
+        if method == "reopen_pair":
+            from .review_restore import reopen_pair
+            return reopen_pair(db, workspace, library, **params)
         raise ValueError("无效的复核请求")
