@@ -133,7 +133,7 @@ class _Channel:
 
 
 def _validate(method, params):
-    if method not in ("status", "next", "received", "submit") or type(params) is not dict:
+    if method not in ("status", "next", "received", "submit", "restore", "correct") or type(params) is not dict:
         raise ValueError("无效的复核请求")
     if {"path", "state", "home", "library", "workspace"} & params.keys():
         raise ValueError("复核请求不接受自定义路径")

@@ -51,6 +51,7 @@ class BridgeTests(Sandbox):
 
     def test_reject_before_open(self):
         for method, params in (("unknown", {}), ("status", []), ("next", {"path": "x"}),
+                               ("restore", {"state": "x"}), ("correct", {"path": "x"}),
                                ("status", {"bad": object()}),
                                ("submit", {"body": "x" * bridge._MAX_REQUEST})):
             with self.assertRaises(ValueError):
@@ -101,12 +102,12 @@ class PipeTests(Sandbox):
         args = dict(self.args, library=self.root / "unexpected")
         bridge.request("status", {}, **args)
         self.assertFalse(changed.is_set())
-        for method in ("next", "received", "submit"):
+        for method in ("next", "received", "submit", "restore", "correct"):
             changed.clear()
             params = {"text": "原图"}
             self.assertEqual(bridge.request(method, params, **args)["params"], params)
             self.assertTrue(changed.is_set())
-        self.assertEqual(self.calls, [(server.workspace, self.library, db, server.ident)] * 4)
+        self.assertEqual(self.calls, [(server.workspace, self.library, db, server.ident)] * 6)
 
     def test_separate_process(self):
         server, db, _ = self.start()

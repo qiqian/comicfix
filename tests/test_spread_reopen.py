@@ -116,6 +116,25 @@ class SpreadReopenTest(TestCase):
             self.assertEqual((earlier["id"], earlier["replaced_by"]), (prior, current))
             self.assertEqual(self.book.read_bytes(), before)
 
+    def test_correction_restores_layout_check_without_undoing_accepted_rotation(self):
+        with self.workspace.use() as db:
+            page, = self.register(db, 1)
+            current = self.rotate(db, page)
+            before = self.book.read_bytes()
+            self.assertEqual(precheck.reopen_spreads_once(db), 1)
+            item, = self.call("next")["items"]
+            self.call("submit", decisions=[keep(item, "panels")])
+            change = dict(keep(item, "spread"), join="horizontal", decision="right", reason="右边需确认")
+            result = self.call("correct", decisions=[change])
+            self.assertEqual((result["corrected"], result["manual"]), (1, 1))
+            row, = history.records(db, "inbox")
+            self.assertEqual((row["id"], row["layout_only"], row["total"]), (current, 1, 90))
+            suggestion, = db.conn.execute("SELECT suggestion FROM questions WHERE spread_edit=?", (current,)).fetchone()
+            self.assertEqual(suggestion, 0)
+            self.assertEqual(self.call("correct", decisions=[keep(item, "panels")])["inbox"], 0)
+            self.assertEqual(history.records(db, "accepted")[0]["id"], current)
+            self.assertEqual(self.book.read_bytes(), before)
+
     def test_keep_on_ambiguous_layout_or_missing_classification_needs_human_join_check(self):
         with self.workspace.use() as db:
             first, *others = self.register(db, 5)

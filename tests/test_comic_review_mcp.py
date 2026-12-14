@@ -67,6 +67,9 @@ class ReviewMCPTests(unittest.TestCase):
         self.assertEqual(hello["result"]["protocolVersion"], "2025-11-25")
         self.assertIn("复核漫画", hello["result"]["instructions"])
         self.assertIn("comic_review_received", hello["result"]["instructions"])
+        self.assertIn("comic_review_restore", hello["result"]["instructions"])
+        self.assertIn("comic_review_correct", hello["result"]["instructions"])
+        self.assertIn("不取图、不开新轮", hello["result"]["instructions"])
         self.assertIn("60 秒", hello["result"]["instructions"])
         self.assertIn("10 分钟", hello["result"]["instructions"])
         tools = listing["result"]["tools"]
@@ -81,10 +84,23 @@ class ReviewMCPTests(unittest.TestCase):
                          {"none", "horizontal", "vertical", "both", "unclear"})
         self.assertEqual([t["name"] for t in tools],
                          ["comic_review_status", "comic_review_next", "comic_review_submit",
-                          "comic_review_received"])
+                          "comic_review_received", "comic_review_restore", "comic_review_correct"])
         receipt = tools[3]["inputSchema"]
         self.assertEqual(receipt["required"], ["scan_id", "tokens"])
         self.assertTrue(receipt["properties"]["tokens"]["uniqueItems"])
+        restore = tools[4]["inputSchema"]
+        self.assertEqual(restore["required"], ["scan_id", "tokens"])
+        self.assertTrue(restore["properties"]["tokens"]["uniqueItems"])
+        self.assertEqual(restore["properties"]["tokens"]["items"], receipt["properties"]["tokens"]["items"])
+        self.assertEqual(restore["properties"]["target"]["enum"], ["waiting", "manual"])
+        self.assertEqual(restore["properties"]["target"]["default"], "waiting")
+        self.assertIn("legacy_reasons", restore["properties"])
+        correct = tools[5]["inputSchema"]
+        self.assertEqual(correct["required"], ["scan_id", "decisions"])
+        self.assertEqual(correct["properties"]["decisions"]["items"], submit)
+        self.assertEqual(correct["properties"]["legacy_reasons"], restore["properties"]["legacy_reasons"])
+        self.assertIn("更正成功后仍用原 token", tools[5]["description"])
+        self.assertIn("pair_clear=true", tools[5]["description"])
         for t in tools:
             self.assertFalse(t["inputSchema"]["additionalProperties"])
             self.assertIn("复核漫画", t["description"])
@@ -295,6 +311,104 @@ class ReviewMCPTests(unittest.TestCase):
             self.assertTrue(response["isError"])
             self.assertEqual(self.request.call_count, count)
             self.assertEqual(self.request.call_args.args[0], "received")
+
+    def test_restore_defaults_and_original_reasons_return_only_counts_and_indices(self):
+        tokens = [f"{i:064x}" for i in range(6)]
+        summary = status(restored=2, stale=4, restored_indices=[1, 4], pending=2, inbox=9, sending=0)
+        self.request.return_value = dict(summary, items=[{"jpeg": "secret"}], path="secret", tokens=tokens,
+                                         legacy_reasons=["原判断"], submitted=3, forwarded=1, received=1)
+        result = invoke("restore", scan_id="a-1", tokens=tokens)
+        self.assertFalse(result["isError"])
+        self.request.assert_called_once_with("restore", dict(scan_id="a-1", tokens=tokens, target="waiting"))
+        block, = result["content"]
+        self.assertEqual(block["type"], "text")
+        self.assertEqual(json.loads(block["text"]), summary)
+        args = dict(scan_id="a-1", target="manual", tokens=tokens[:2], legacy_reasons=["页" * 100, "原判断"])
+        self.request.return_value = status(restored=0, stale=2, restored_indices=[])
+        result = invoke("restore", **args)
+        self.assertFalse(result["isError"])
+        self.request.assert_called_with("restore", args)
+        self.assertEqual(self.request.call_count, 2)
+        self.assertEqual(json.loads(result["content"][0]["text"]), self.request.return_value)
+
+    def test_restore_rejects_invalid_targets_tokens_reasons_and_extra_fields(self):
+        token = "a" * 64
+        args = dict(scan_id="a-1", tokens=[token])
+        for bad in ({}, {"tokens": [token]}, {"scan_id": "a-1"}, dict(args, scan_id="bad id"),
+                    dict(args, path="other"), dict(args, decision="keep"), dict(args, reason="错误")):
+            self.assertTrue(invoke("restore", **bad)["isError"])
+        for field, values in (
+                ("tokens", ([], None, token, [token, token], ["g"*64], [token[:-1]], [token+"\n"],
+                            [False], [[token]], [f"{i:064x}" for i in range(7)])),
+                ("target", (None, "", "keep", "manual ", True, [])),
+                ("legacy_reasons", (None, [], "原文", ["原文", "多余"], [None], [False], [[]],
+                                    [""], ["x"], ["页\n码"], ["页" * 101]))):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.assertTrue(invoke("restore", **{**args, field: value})["isError"])
+        self.request.assert_not_called()
+
+    def test_correct_sends_complete_decisions_without_restoring_or_refetching(self):
+        batch = [entry(token=f"{i:064x}", decision=d) for i, d in enumerate(mcp.DECISIONS)]
+        batch[0]["pair_clear"] = True
+        batch[1].update(join="horizontal", layout="spread", reason="分界处人物相连")
+        args = dict(scan_id="a-1", decisions=batch)
+        summary = status(corrected=4, stale=1, corrected_indices=[0, 2, 3, 4])
+        self.request.return_value = dict(summary, path="secret", decisions=batch, restored=4, restored_indices=[0],
+                                         items=[{"jpeg": "secret"}], submitted=3)
+        reply = invoke("correct", **args)
+        self.request.assert_called_once_with("correct", args)
+        self.assertFalse(reply["isError"])
+        block, = reply["content"]
+        self.assertEqual(json.loads(block["text"]), summary)
+        old = dict(scan_id="a-1", decisions=[entry(token="f"*64, decision="left")], legacy_reasons=["原先判断正立"])
+        self.request.return_value = status(corrected=1, stale=0, corrected_indices=[0])
+        self.assertFalse(invoke("correct", **old)["isError"])
+        self.request.assert_called_with("correct", old)
+        self.assertEqual(self.request.call_count, 2)
+
+    def test_correct_rejects_partial_decisions_and_mismatched_legacy_reasons(self):
+        item = entry(token="a"*64)
+        args = dict(scan_id="a-1", decisions=[item])
+        for key in item:
+            partial = {k: v for k, v in item.items() if k != key}
+            self.assertTrue(invoke("correct", scan_id="a-1", decisions=[partial])["isError"])
+        for overrides in (dict(target="manual"), dict(tokens=["a"*64]), dict(decisions=[item]*2),
+                          dict(legacy_reasons=None), dict(legacy_reasons=["原文", "多余"]),
+                          dict(legacy_reasons=["abc"]), dict(legacy_reasons=["单\n行"]), dict(legacy_reasons=[])):
+            self.assertTrue(invoke("correct", **{**args, **overrides})["isError"])
+        for bad in (dict(token="a"*63), dict(reason=""), dict(decision="turn"), dict(pair_clear=1),
+                    dict(join="unknown"), dict(layout=None), dict(path="other")):
+            self.assertTrue(invoke("correct", scan_id="a-1", decisions=[dict(item, **bad)])["isError"])
+        self.request.assert_not_called()
+
+    def test_revisions_decline_malformed_or_stale_results_without_leaks_or_retries(self):
+        tokens = ["a"*64, "b"*64]
+        for method, field, args in (("restore", "restored", dict(tokens=tokens)),
+                                    ("correct", "corrected", dict(decisions=[entry(token=t) for t in tokens]))):
+            self.request.reset_mock(side_effect=True)
+            indices = field + "_indices"
+            proposed = status(stale=1, **{field: 1, indices: [0]})
+            cases = [status(), dict(proposed, scan_id="another"), dict(proposed, busy=True),
+                     dict(proposed, stale=0, **{indices: [0, 0], field: 2})]
+            for key in ("scan_id", field, "stale", indices):
+                cases.append({k: v for k, v in proposed.items() if k != key})
+            for key in (field, "stale"):
+                cases.extend(dict(proposed, **{key: v}) for v in (True, 1., "secret", -1, 2))
+            cases.extend(dict(proposed, **{indices: v})
+                         for v in (None, "secret", [], [-1], [2], [False], [0.], ["secret"], [{}], [0, 1]))
+            for i, result in enumerate(cases, 1):
+                with self.subTest(method=method, result=result):
+                    self.request.return_value = result
+                    reply = invoke(method, scan_id="a-1", **args)
+                    self.assertTrue(reply["isError"])
+                    self.assertNotIn("secret", str(reply))
+                    self.assertEqual(self.request.call_count, i)
+            self.request.side_effect = ValueError("无效的复核请求")
+            reply = invoke(method, scan_id="a-1", **args)
+            self.assertTrue(reply["isError"])
+            self.assertIn("重开漫画校正窗口", reply["content"][0]["text"])
+            self.assertEqual(self.request.call_count, len(cases) + 1)
 
     def test_unreadable_batch_is_forwarded_and_locked_books_defer(self):
         forwarded = status(pending=3, forwarded=4)

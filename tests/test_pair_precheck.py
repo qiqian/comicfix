@@ -53,6 +53,81 @@ class PairPrecheckTest(unittest.TestCase):
         d.update(changes)
         return self.call("submit", decisions=[d])
 
+    def test_restore_dismissed_pair_and_its_weak_singles_together(self):
+        self.publish(review={"a.png": {}, "b.png": {}})
+        item, = self.call("next")["items"]
+        self.assertEqual(self.submit(item, pair_clear=True)["kept"], 2)
+        result = self.call("restore", tokens=[item["token"]])
+        self.assertEqual((result["restored"], result["kept"], result["pending"], result["inbox"]), (1, 0, 1, 1))
+        self.assertFalse(self.db.conn.execute("SELECT 1 FROM pair_rejections").fetchone())
+        singles = self.db.conn.execute("""SELECT name FROM questions WHERE pair_info IS NULL
+                                         AND precheck='waiting' AND confirmed_at IS NULL""")
+        self.assertEqual({r[0] for r in singles}, {"a.png", "b.png"})
+        fresh, = self.call("next")["items"]
+        self.assertNotEqual(fresh["token"], item["token"])
+        self.assertEqual((fresh["pair"], fresh["angles"], fresh["split"]), ("horizontal", [0, 0], 320))
+        self.assertEqual(self.book.read_bytes(), self.original)
+
+    def test_restore_pair_cannot_override_a_new_lease_on_either_page(self):
+        self.publish(review={"a.png": {"deferred_angle": 90}, "b.png": {}})
+        item, = self.call("next")["items"]
+        self.submit(item, pair_clear=True)
+        single, = self.call("next")["items"]
+        result = self.call("restore", tokens=[item["token"]])
+        self.assertEqual((result["stale"], result["in_flight"], result["kept"]), (1, 1, 1))
+        self.assertTrue(self.db.conn.execute("SELECT 1 FROM pair_rejections").fetchone())
+        self.assertEqual(self.submit(single, decision="right")["submitted"], 1)
+
+    def test_correct_legacy_manual_pair_with_original_reason(self):
+        self.publish(review={"a.png": {}})
+        item, = self.call("next")["items"]
+        self.submit(item, decision="manual", join="vertical", reason="上下延伸")
+        with self.db.conn:
+            self.db.conn.execute("DELETE FROM review_undo")
+        change = dict(token=item["token"], decision="keep", layout="panels", join="none",
+                      pair_clear=True, reason="两边分镜完整")
+        result = self.call("correct", decisions=[change], legacy_reasons=["上下延伸"])
+        self.assertEqual((result["corrected"], result["inbox"], result["kept"]), (1, 0, 1))
+        self.assertEqual(self.book.read_bytes(), self.original)
+
+    def test_correction_returns_untouched_replacement_pair_to_alternatives(self):
+        import json
+        self.publish()
+        alt = dict(first="b.png", second="c.png", names=["c.png", "b.png"], angles=[0, 0],
+                   score=.8, reason="备选", vertical=False)
+        with self.db.conn:
+            self.db.conn.execute("INSERT INTO pair_alternatives VALUES(?,?,?,?)",
+                                 (key(self.book), "b.png", "c.png", json.dumps(alt)))
+        item, = self.call("next")["items"]
+        self.submit(item, pair_clear=True)
+        self.assertEqual(self.db.conn.execute("SELECT partner FROM questions").fetchone()[0], "c.png")
+        change = dict(token=item["token"], decision="manual", layout="spread", join="horizontal",
+                      reason="分界两边的画面连续")
+        result = self.call("correct", decisions=[change])
+        self.assertEqual((result["corrected"], result["manual"], result["pending"]), (1, 1, 0))
+        self.assertEqual(self.db.conn.execute("SELECT partner FROM questions").fetchone()[0], "b.png")
+        self.assertEqual(json.loads(self.db.conn.execute("SELECT info FROM pair_alternatives").fetchone()[0]), alt)
+
+    def test_correct_pair_between_clear_and_manual_updates_both_singles(self):
+        self.publish(review={"a.png": {}, "b.png": {}})
+        item, = self.call("next")["items"]
+        self.submit(item, pair_clear=True)
+        manual = dict(token=item["token"], decision="manual", layout="spread", join="horizontal",
+                      reason="中缝两侧的轮廓相接")
+        clear = dict(token=item["token"], decision="keep", layout="panels", join="none",
+                     pair_clear=True, reason="两边分镜完整")
+        result = self.call("correct", decisions=[manual])
+        self.assertEqual((result["corrected"], result["manual"], result["kept"]), (1, 1, 0))
+        pair, = history.records(self.db, "inbox")
+        self.assertIn("可能横拼", pair["review_reason"])
+        self.assertIn(manual["reason"], pair["review_reason"])
+        self.assertFalse(self.db.conn.execute("SELECT 1 FROM pair_rejections").fetchone())
+        result = self.call("correct", decisions=[clear])
+        self.assertEqual((result["corrected"], result["inbox"], result["kept"]), (1, 0, 2))
+        self.assertTrue(self.db.conn.execute("SELECT 1 FROM pair_rejections").fetchone())
+        self.assertEqual(self.call("restore", tokens=[item["token"]])["pending"], 1)
+        self.assertEqual(self.book.read_bytes(), self.original)
+
     def test_one_token_two_named_members_and_no_other_pages(self):
         self.publish()
         opened = []

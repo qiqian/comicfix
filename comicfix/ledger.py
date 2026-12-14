@@ -85,6 +85,7 @@ class Workspace:
         with self.use() as db, db.guard:
             with db.conn:
                 db.conn.execute("UPDATE review_scan SET scan_id=? WHERE id=1", (secrets.token_hex(16),))
+                db.conn.execute("DELETE FROM review_undo")
                 # 上轮的令牌已无法提交。只释放未交回的领取，人工待办和已保留页不再参与。
                 db.conn.execute("""UPDATE questions SET review_token=NULL,review_until=0,review_sending=0
                                    WHERE review_token IS NOT NULL""")
@@ -195,6 +196,11 @@ class Ledger:
                 id INTEGER PRIMARY KEY CHECK(id=1), scan_id TEXT NOT NULL
             );
             INSERT OR IGNORE INTO review_scan VALUES(1,lower(hex(randomblob(16))));
+            CREATE TABLE IF NOT EXISTS review_undo(
+                question_id INTEGER PRIMARY KEY, receipt TEXT UNIQUE NOT NULL, path_key TEXT NOT NULL,
+                sha256 TEXT NOT NULL, stamp TEXT NOT NULL, original TEXT NOT NULL, submitted TEXT NOT NULL,
+                decision TEXT NOT NULL
+            );
         """)
         self.conn.execute(_REPAIR_QUEUE)
         # 原有待处理页仍能在窗口中看到，只有用户触发复核才会把它们交给 AI。

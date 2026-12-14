@@ -60,6 +60,144 @@ class PrecheckTest(unittest.TestCase):
             kw.setdefault("scan_id", self.scan_id)
         return precheck.dispatch(self.workspace, self.root, method, kw)
 
+    def test_restore_two_decisions_requeues_only_those_pages_with_fresh_tokens(self):
+        items = self.call("next", limit=5)["items"]
+        batch = [decision(i, action) for i, action in zip(items, ("keep", "keep", "left", "manual", "keep"))]
+        self.call("submit", decisions=batch)
+        tokens = [items[i]["token"] for i in (0, 2)]
+        self.workspace = Workspace(self.state, precheck=True)
+        result = self.call("restore", tokens=tokens)
+        self.assertEqual((result["restored"], result["stale"], result["restored_indices"]), (2, 0, [0, 1]))
+        self.assertEqual((result["pending"], result["manual"], result["kept"], result["in_flight"]), (2, 1, 2, 0))
+        with self.workspace.use() as db:
+            waiting = [r for r in history.records(db, "inbox") if r["review_stage"] == "waiting"]
+            self.assertEqual({r["name"] for r in waiting}, {"1.png", "3.png"})
+            self.assertTrue(all(not r["suggestion"] and not r["review_reason"] for r in waiting))
+        self.assertEqual(self.call("restore", tokens=tokens)["stale"], 2)
+        fresh = self.call("next")["items"]
+        self.assertEqual(len(fresh), 2)
+        self.assertTrue(set(tokens).isdisjoint(i["token"] for i in fresh))
+        self.assertEqual(self.call("submit", decisions=[decision(i) for i in fresh])["submitted"], 2)
+        # 同页再次提交相同理由后，旧凭据也不能借兼容入口撤销新结论。
+        replay = self.call("restore", tokens=tokens, legacy_reasons=[batch[0]["reason"]]*2)
+        self.assertEqual((replay["stale"], replay["kept"]), (2, 4))
+        self.assertEqual(self.book.read_bytes(), self.before)
+
+    def test_restore_skips_human_and_queued_pages_and_can_send_to_manual(self):
+        items = self.call("next", limit=3)["items"]
+        tokens = [i["token"] for i in items]
+        with self.workspace.use() as db:
+            ids = dict(db.conn.execute("SELECT review_token,-id FROM questions WHERE review_token IS NOT NULL"))
+            self.call("submit", decisions=[decision(i, a) for i, a in zip(items, ("keep", "keep", "right"))])
+            history.accept(db, ids[tokens[0]], False)
+            jobs.enqueue(db, ids[tokens[2]], 90, accept_after=True)
+            result = self.call("restore", tokens=tokens, target="manual")
+            self.assertEqual((result["restored_indices"], result["stale"], result["pending"]), ([1], 2, 2))
+            self.assertEqual(jobs.status(db)[0], 1)
+            stages = {r["id"]: r["review_stage"] for r in history.records(db, "inbox")}
+            self.assertEqual([stages[ids[t]] for t in tokens[:2]], ["manual", "manual"])
+        self.assertEqual(self.book.read_bytes(), self.before)
+
+    def legacy_keeps(self):
+        first, second = self.call("next", limit=2)["items"]
+        reason = "页码和文字端正"
+        with self.workspace.use() as db, db.conn:
+            db.conn.execute("""UPDATE questions SET confirmed_at='old', precheck='kept', review_reason=?,
+                               review_token=NULL, review_sending=0, review_until=0 WHERE review_token IS NOT NULL""",
+                            (reason,))
+        return first, second, reason
+
+    def test_restore_legacy_keep_requires_original_token_and_exact_reason(self):
+        first, second, reason = self.legacy_keeps()
+        for args in (dict(tokens=[first["token"]]), dict(tokens=[first["token"]], legacy_reasons=["不同理由"]),
+                     dict(tokens=["0"*64], legacy_reasons=[reason])):
+            self.assertEqual(self.call("restore", **args)["stale"], 1)
+        result = self.call("restore", tokens=[second["token"]], legacy_reasons=[reason])
+        self.assertEqual((result["restored"], result["kept"]), (1, 1))
+        with self.workspace.use() as db:
+            kept, = history.records(db, "kept")
+            self.assertEqual(kept["name"], "1.png")
+
+    def test_restore_rejects_invalid_batches_and_previous_scan(self):
+        item, = self.call("next", limit=1)["items"]
+        token = item["token"]
+        self.call("submit", decisions=[decision(item)])
+        for args in (dict(tokens=[]), dict(tokens=[token, token]), dict(tokens=["bad"]),
+                     dict(tokens=[token], target="keep"), dict(tokens=[token], legacy_reasons=[])):
+            with self.assertRaises(ValueError):
+                self.call("restore", **args)
+        self.workspace.end_scan()
+        self.workspace.begin_scan()
+        with self.assertRaises(ValueError):
+            self.call("restore", tokens=[token])
+        self.assertEqual(self.call("status")["kept"], 1)
+
+    def test_correct_two_legacy_keeps_directly_without_reclaiming_or_writing(self):
+        first, second, reason = self.legacy_keeps()
+        changes = [dict(decision(first, "right"), reason="页码需右转"),
+                   dict(decision(second, "left"), reason="对白需左转")]
+        self.assertEqual(self.call("correct", decisions=changes, legacy_reasons=["错误"]*2)["stale"], 2)
+        result = self.call("correct", decisions=changes, legacy_reasons=[reason]*2)
+        self.assertEqual((result["corrected"], result["corrected_indices"], result["stale"]), (2, [0, 1], 0))
+        self.assertEqual((result["manual"], result["kept"], result["pending"]), (2, 0, 3))
+        with self.workspace.use() as db:
+            manual = {r["name"]: (r["suggestion"], r["review_reason"]) for r in history.records(db, "inbox")
+                      if r["review_stage"] == "manual"}
+            self.assertEqual(manual, {"1.png": (90, "页码需右转"), "2.png": (270, "对白需左转")})
+            self.assertEqual(jobs.status(db)[0], 0)
+        self.assertEqual(self.book.read_bytes(), self.before)
+
+    def test_correct_same_token_again_but_never_undo_a_human_choice(self):
+        first, second = self.call("next", limit=2)["items"]
+        self.call("submit", decisions=[decision(first, "manual"), decision(second, "flip")])
+        self.assertEqual(self.call("correct", decisions=[decision(first), decision(second)])["kept"], 2)
+        with self.workspace.use() as db:
+            row = next(r for r in history.records(db, "kept") if r["name"] == "1.png")
+            history.accept(db, row["id"], False)
+        result = self.call("correct", decisions=[decision(first, "left"), decision(second, "flip")])
+        self.assertEqual((result["corrected_indices"], result["stale"]), ([1], 1))
+        restored = self.call("restore", tokens=[second["token"]])
+        self.assertEqual((restored["restored"], restored["manual"], restored["pending"]), (1, 1, 4))
+        self.assertEqual(self.call("correct", decisions=[decision(second)])["stale"], 1)
+
+    def test_correct_old_manual_requires_full_reason_even_with_join_prefix(self):
+        item, = self.call("next", limit=1)["items"]
+        change = dict(decision(item, "left"), join="horizontal", layout="spread", reason="画面在右侧中断")
+        self.call("submit", decisions=[change])
+        with self.workspace.use() as db, db.conn:
+            db.conn.execute("DELETE FROM review_undo")  # 模拟升级前的记录
+        for reason in ("右侧中断", "画面在右侧"):
+            self.assertEqual(self.call("correct", decisions=[decision(item)], legacy_reasons=[reason])["stale"], 1)
+        result = self.call("correct", decisions=[decision(item)], legacy_reasons=[change["reason"]])
+        self.assertEqual((result["corrected"], result["kept"], result["manual"]), (1, 1, 0))
+
+    def test_correction_rejects_changed_book_and_rolls_back_if_replacement_fails(self):
+        item, = self.call("next", limit=1)["items"]
+        self.call("submit", decisions=[decision(item)])
+        with patch.object(precheck, "_apply_decision", side_effect=RuntimeError("中断")):
+            with self.assertRaises(RuntimeError):
+                self.call("correct", decisions=[decision(item, "left")])
+        self.assertEqual(self.call("status")["kept"], 1)
+        self.book.write_bytes(b"changed")
+        result = self.call("correct", decisions=[decision(item, "left")])
+        self.assertEqual((result["corrected"], result["stale"], result["kept"]), (0, 1, 1))
+
+    def test_correction_requires_layout_and_join_and_cannot_bypass_join_review(self):
+        item, = self.call("next", limit=1)["items"]
+        self.call("submit", decisions=[decision(item)])
+        for key in ("layout", "join"):
+            incomplete = decision(item)
+            del incomplete[key]
+            with self.assertRaises(ValueError):
+                self.call("correct", decisions=[incomplete])
+        change = dict(decision(item), join="horizontal", layout="spread", reason="右侧画面截断")
+        result = self.call("correct", decisions=[change])
+        self.assertEqual((result["corrected"], result["manual"], result["kept"]), (1, 1, 0))
+        with self.workspace.use() as db:
+            row = next(r for r in history.records(db, "inbox") if r["name"] == "1.png")
+            self.assertIn("可能横拼", row["review_reason"])
+            self.assertIn("右侧画面截断", row["review_reason"])
+
     def test_chat_checks_local_suggestions_without_writing_images(self):
         items = self.call("next", limit=5)["items"]
         self.call("submit", decisions=[decision(i) for i in items])
@@ -387,6 +525,17 @@ class PrecheckTest(unittest.TestCase):
                                   decisions=[decision({"token": token})]))
             self.assertEqual(len(result["content"]), 1)
             self.assertEqual(json.loads(result["content"][0]["text"])["kept"], 1)
+            new = dict(decision({"token": token}, "manual"), layout="spread", join="horizontal",
+                       reason="右边的人物被截断")
+            reply = server._call(tools["comic_review_correct"], dict(scan_id=self.scan_id, decisions=[new]))
+            summary = json.loads(reply["content"][0]["text"])
+            self.assertEqual((summary["corrected_indices"], summary["kept"], summary["manual"]), ([0], 0, 1))
+            with self.workspace.use() as db:
+                saved = json.loads(db.conn.execute("SELECT decision FROM review_undo").fetchone()[0])
+                self.assertEqual(saved, {k: v for k, v in new.items() if k != "token"})
+            reply = server._call(tools["comic_review_restore"], dict(scan_id=self.scan_id, tokens=[token]))
+            self.assertEqual(json.loads(reply["content"][0]["text"])["restored_indices"], [0])
+            self.assertEqual(self.book.read_bytes(), self.before)
 
     def test_legacy_pending_stays_visible_without_pdf_or_confirmed(self):
         with self.workspace.use() as db:

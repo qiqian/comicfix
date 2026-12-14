@@ -35,7 +35,7 @@ _ELIGIBLE = """
 """
 # 旧库可从同一内容版本的完整扫描计数确认单图。页序失败时不放宽，
 # EPUB 还要有严格正文检查的成功记录，复核取图不额外打开书脊文档。
-_CANDIDATES = """
+_FIELDS = """
     SELECT q.id,q.name,q.path_key,q.review_token,q.spread_edit,q.partner,q.pair_info,
            q.pair_checked OR (q.pair_info IS NULL AND q.spread_edit IS NULL
                AND (SELECT pages FROM results r WHERE r.sha256=f.sha256)=1
@@ -43,7 +43,8 @@ _CANDIDATES = """
                    AND s.sha256=f.sha256), lower(substr(f.path,-5))<>'.epub')) AS pair_checked,
            f.path,f.stamp AS current_stamp,
            f.sha256 AS current_sha
-""" + _ELIGIBLE
+"""
+_CANDIDATES = _FIELDS + _ELIGIBLE
 
 
 @serialized
@@ -423,7 +424,23 @@ def _submit_pair(db, row, d):
                        review_sending=0,review_reason=? WHERE id=?""", (reason, row["id"]))
 
 
+def _apply_decision(db, row, d):
+    if row["pair_info"] is not None:
+        _submit_pair(db, row, d)
+        return
+    keep, angle, reason = _recommendation(d, row["spread_edit"] is not None, row["pair_checked"])
+    if keep and row["spread_edit"]:
+        # 已转正页只撤下拼接回查，不把它算作「已保留原图」。
+        db.conn.execute("DELETE FROM questions WHERE id=?", (row["id"],))
+        return
+    db.conn.execute("""UPDATE questions SET precheck=?,review_token=NULL,review_until=0,review_sending=0,review_reason=?,
+        confirmed_at=?,suggestion=?,priority=?,spread_edit=? WHERE id=?""",
+        ("kept" if keep else "manual", reason, now() if keep else None,
+         angle, int(bool(angle)), None if keep else row["spread_edit"], row["id"]))
+
+
 def _submit(db, workspace, library, scan_id, decisions):
+    from . import review_restore
     _validate_decisions(decisions)
     with db.guard:
         _check_scan(db, scan_id)
@@ -457,20 +474,8 @@ def _submit(db, workspace, library, scan_id, decisions):
                     continue
                 if not _same_page(row, fresh) or db.pending(Path(row["path"])):
                     raise ValueError("原书或复核状态已经变化")
-                if row["pair_info"] is not None:
-                    _submit_pair(db, row, d)
-                    submitted += 1
-                    continue
-                keep, angle, reason = _recommendation(d, row["spread_edit"] is not None, row["pair_checked"])
-                if keep and row["spread_edit"]:
-                    # 恢复原已接受记录，既不重新写回，也不把已转正页算作「已保留原图」。
-                    db.conn.execute("DELETE FROM questions WHERE id=?", (row["id"],))
-                    submitted += 1
-                    continue
-                db.conn.execute("""UPDATE questions SET precheck=?,review_token=NULL,review_until=0,review_sending=0,review_reason=?,
-                    confirmed_at=?,suggestion=?,priority=?,spread_edit=? WHERE id=?""",
-                    ("kept" if keep else "manual", reason, now() if keep else None,
-                     angle, int(bool(angle)), None if keep else row["spread_edit"], row["id"]))
+                with review_restore.record(db.conn, row, d):
+                    _apply_decision(db, row, d)
                 submitted += 1
             return dict(_status(db, workspace), submitted=submitted, stale=len(rows)-submitted)
     finally:
@@ -488,4 +493,8 @@ def dispatch(workspace, library, method, params):
             return _received(db, workspace, **params)
         if method == "submit":
             return _submit(db, workspace, library, **params)
+        if method in ("restore", "correct"):
+            from . import review_restore
+            handler = review_restore.restore if method == "restore" else review_restore.correct
+            return handler(db, workspace, library, **params)
         raise ValueError("无效的复核请求")
