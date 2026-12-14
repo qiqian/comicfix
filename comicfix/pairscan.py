@@ -58,6 +58,15 @@ def install(conn):
             path_key TEXT NOT NULL, first TEXT NOT NULL, second TEXT NOT NULL,
             PRIMARY KEY(path_key,first,second)
         );
+        CREATE TABLE IF NOT EXISTS pair_rejection_details(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path_key TEXT NOT NULL, first TEXT NOT NULL, second TEXT NOT NULL,
+            decided_at TEXT NOT NULL, ai INTEGER NOT NULL CHECK(ai IN (0,1)),
+            reason TEXT NOT NULL, pair_info TEXT NOT NULL,
+            UNIQUE(path_key,first,second),
+            FOREIGN KEY(path_key,first,second) REFERENCES pair_rejections(path_key,first,second)
+                ON DELETE CASCADE
+        );
         CREATE INDEX IF NOT EXISTS pair_first ON questions(path_key,pair_anchor) WHERE pair_anchor IS NOT NULL;
         CREATE INDEX IF NOT EXISTS pair_second ON questions(path_key,partner) WHERE partner IS NOT NULL;
     """)
@@ -284,7 +293,7 @@ def _activate(db, pk, matches, *, refresh=False):
     return len(rows)
 
 
-def dismiss(db, qid, *, ai=False):
+def dismiss(db, qid, *, ai=False, reason=""):
     """只否决这两页的组合。方向建议仍要由用户确认。调用方持锁和事务。"""
     from .ledger import now
     conn = db.conn
@@ -298,7 +307,13 @@ def dismiss(db, qid, *, ai=False):
         raise ValueError("所选页面已排队，请等待写回")
     if ai and any(json.loads(info)["angles"]):
         raise ValueError("配对涉及旋转，请人工判断")
-    conn.execute("INSERT OR IGNORE INTO pair_rejections VALUES(?,?,?)", (pk, a, b))
+    decided_at = now()
+    added = conn.execute("INSERT OR IGNORE INTO pair_rejections VALUES(?,?,?)", (pk, a, b))
+    if added.rowcount:
+        # 只记录本次新增的否决。旧记录缺少来源和时间，原检测理由也不是人工否决理由。
+        conn.execute("""INSERT INTO pair_rejection_details
+            (path_key,first,second,decided_at,ai,reason,pair_info) VALUES(?,?,?,?,?,?,?)""",
+            (pk, a, b, decided_at, ai, reason if ai else "", info))
     conn.execute("DELETE FROM questions WHERE id=?", (qid,))
     alternatives = [json.loads(r[0]) for r in conn.execute(
         "SELECT info FROM pair_alternatives WHERE path_key=?", (pk,))]
@@ -308,7 +323,7 @@ def dismiss(db, qid, *, ai=False):
         conn.execute("""UPDATE questions SET confirmed_at=?, precheck='kept', review_token=NULL,
             review_until=0,review_sending=0,review_reason='AI 复核两页正立，无需拼接'
             WHERE path_key=? AND name IN (?,?) AND confirmed_at IS NULL AND priority=0 AND suggestion=0
-              AND spread_edit IS NULL AND precheck='waiting' AND review_reason=''""", (now(), pk, a, b))
+              AND spread_edit IS NULL AND precheck='waiting' AND review_reason=''""", (decided_at, pk, a, b))
 
 
 

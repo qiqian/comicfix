@@ -277,6 +277,18 @@ def check(root, app_class):
                         assert pair_book.read_bytes() == unchanged
                         with app.workspace.use() as db:
                             assert history.count(db, "kept") == history.count(db, "joined") == 0
+                        panel.mode.set("不操作")
+                        panel.reset_filter()
+                        wait(lambda: not panel.busy and panel.images and panel.total == 1)
+                        assert not panel.inbox and panel.current["action"] == "rejected_pair"
+                        assert "人工" in panel.headline.get() and "不拼接" in panel.headline.get()
+                        assert "两页构图连续" not in panel.notice.get()
+                        # 即便之前按 270°、90° 试拼过，也要按记录顺序展示两张未旋转的原页。
+                        for i, name in enumerate(match["names"]):
+                            assert name in panel.captions[i].get()
+                            with Image.open(BytesIO(originals[int(name[0]) % 2])) as image:
+                                assert panel.images[i].size == image.size
+                        assert_pending(1)
                     else:
                         window.suggested_button.invoke()
                         assert window.spec["angles"] == match["angles"]
@@ -1259,7 +1271,7 @@ def check(root, app_class):
             with app.workspace.use() as db:
                 assert not db.resume()
             assert_pending(1119)
-            panel.mode.set("已保留")
+            panel.mode.set("不操作")
             panel.reset_filter()
             wait(lambda: not panel.busy and panel.images and panel.total == 1)
             assert_pending(1119)
@@ -1486,7 +1498,7 @@ def check(root, app_class):
             rotate()
             assert window.accept.instate(["!disabled"]) and panel.preview_delta == 0
             assert [p.read_bytes() for p in questions] == originals
-            panel.mode.set("已保留")
+            panel.mode.set("不操作")
             panel.load()
             wait(lambda: not panel.busy and panel.images is not None and panel.current["accepted_at"])
             assert panel.original["text"] == "退回待处理"

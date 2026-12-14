@@ -414,7 +414,7 @@ def _submit_pair(db, row, d):
     if (d.get("pair_clear") is True and d["decision"] == "keep" and d.get("join") == "none"
             and d.get("layout") in ("panels", "single", "blank")
             and _pair_spec(row)["angles"] == [0, 0]):
-        dismiss(db, row["id"], ai=True)
+        dismiss(db, row["id"], ai=True, reason=d["reason"])
         return
     # 一条配对没有唯一的旋转目标，保留本地预览角度和独立的单页转向建议。
     join = d.get("join", "unclear")

@@ -21,6 +21,12 @@ from comicfix.vision import digest
 
 
 class PreviewLockTest(TestCase):
+    def test_noop_pair_page_names(self):
+        row = dict(name="卷一/0176.JPG", partner="卷一/0177.jpg")
+        self.assertEqual(desktop.pair_page_names(row), "0176 / 0177")
+        row.update(name="封面.png", partner="目录.jpg")
+        self.assertEqual(desktop.pair_page_names(row), "封面.png / 目录.jpg")
+
     def test_join_summary_matches_spacing_and_restored_black_edges(self):
         base = dict(names=["a.png", "b.png"], positions=[1, 2], angles=[0, 0], vertical=False,
                     retained="a.png", sizes=[[20, 30], [20, 30]])
@@ -184,6 +190,117 @@ class DeferredUI(TestCase):
         self.wait(lambda: not panel.busy and self.pages.pages and self.app.queued_jobs)
         self.assertEqual(panel.current["name"], "3.png")
         self.assertEqual(panel.total, 2)
+
+    def test_noop_pairs_and_singles_share_one_list_and_reopen_separately(self):
+        panel = self.app.review
+        book = self.book.with_name("对照.cbz")
+        book.write_bytes(self.book.read_bytes())
+        match = dict(first="0.png", second="1.png", names=["1.png", "0.png"], angles=[0, 0],
+                     vertical=False, score=.95, reason="试拼")
+        result = pairscan.Result(self.original, True, "default", [match], order=[f"{i}.png" for i in range(5)])
+        reason = "两页分镜各自完整"
+        with self.app.workspace.use() as db, db.guard:
+            db.finish(book, stamp(book), self.original, "checked", Report(pages=5, review={"4.png": {}}),
+                      pairs=result)
+            items = {r["name"]: r for r in history.records(db, "inbox") if r["path"] == str(book)}
+            history.accept(db, items["4.png"]["id"])
+            pair = items["0.png"]
+            with db.conn:
+                pairscan.dismiss(db, -pair["source_id"], ai=True, reason=reason)
+                # 升级前的记录只有两个页名，不能猜测来源、时间或理由。
+                db.conn.execute("INSERT INTO pair_rejections VALUES(?,?,?)", (pair["path_key"], "2.png", "3.png"))
+        panel.mode.set("不操作")
+        panel.reset_filter()
+        self.wait(lambda: not panel.busy and panel.total == 3 and panel.images)
+        ids = {r["name"]: str(r["id"]) for r in panel.rows}
+
+        def select(name):
+            panel.table.selection_set(ids[name])
+            self.wait(lambda: not panel.busy and panel.images and panel.current["name"] == name)
+
+        select("4.png")
+        self.assertEqual(panel.table.set(ids["4.png"], "status"), "已保留")
+        self.assertIn("人工", panel.headline.get())
+        self.assertTrue(panel.neighbor_button.instate(["!disabled"]))
+        panel.turn(90)
+        self.assertEqual(panel.preview_delta, 90)
+        select("0.png")
+        self.assertEqual(panel.table.set(ids["0.png"], "page"), "0 / 1")
+        self.assertEqual(panel.table.set(ids["0.png"], "status"), "不拼接")
+        self.assertIn("AI", panel.headline.get())
+        self.assertIn(reason, panel.notice.get())
+        self.assertFalse(panel.inbox)
+        self.assertTrue(panel.split.winfo_manager())
+        self.assertFalse(panel.before_pane.winfo_manager())
+        self.assertEqual(panel.original["text"], "退回待处理")
+        self.assertTrue(panel.original.instate(["!disabled"]))
+        self.assertTrue(all(b.instate(["disabled"]) for b in (*panel.fixes, panel.neighbor_button,
+                                                              panel.trim_button, panel.accept)))
+        with patch.object(desktop, "Zoom") as zoom:
+            for i, name in enumerate(match["names"]):
+                self.assertIn(name, panel.captions[i].get())
+                self.assertEqual(panel.images[i].getpixel((0, 0))[0], 1-i)
+                panel.zoom(i)
+                zoom.assert_called_with(self.root, panel.images[i], panel.captions[i].get())
+        with patch.object(panel, "load") as load:
+            panel.turn(90)
+            panel.accept_right()
+            panel.modify("accept")
+            panel.modify("undo")
+            panel.modify("confirm", 90)
+            load.assert_not_called()
+        self.assertEqual(panel.preview_delta, 0)
+        panel.search.set("3.png")
+        panel.load()
+        self.wait(lambda: not panel.busy and panel.total == 1 and panel.images)
+        self.assertEqual(panel.headline.get(), "不拼接")
+        self.assertNotIn(reason, panel.notice.get())
+        self.assertEqual([im.getpixel((0, 0))[0] for im in panel.images], [3, 2])
+        self.assertEqual(panel.original["text"], "退回待处理")
+        # 旧记录跟随阅读方向。后台刷新后原图和两侧标题须一起换位。
+        with self.app.workspace.use() as db:
+            history.set_reading_direction(db, pair["path_key"], False)
+        panel.refresh_live()
+        self.wait(lambda: not panel.busy and not panel.live_running and panel.images)
+        self.assertEqual([im.getpixel((0, 0))[0] for im in panel.images], [2, 3])
+        self.assertIn("2.png", panel.captions[0].get())
+        self.assertIn("3.png", panel.captions[1].get())
+        panel.reset_filter()
+        self.wait(lambda: not panel.busy and panel.total == 3 and panel.images)
+        select("0.png")
+        panel.original.invoke()
+        self.wait(lambda: not panel.busy and panel.total == 2 and panel.images)
+        self.assertEqual(panel.mode.get(), "不操作")
+        self.assertNotIn(ids["0.png"], panel.table.get_children())
+        select("4.png")
+        self.assertEqual(panel.captions[0].get(), "原图")
+        self.assertTrue(panel.fixes[0].instate(["!disabled"]))
+        panel.original.invoke()
+        self.wait(lambda: not panel.busy and panel.total == 1 and panel.images)
+        self.assertEqual(panel.current["name"], "2.png")
+        with self.app.workspace.use() as db:
+            self.assertEqual(history.count(db, "kept"), 0)
+            restored = [r for r in history.records(db, "inbox") if r["path"] == str(book)]
+            self.assertEqual({r["name"] for r in restored}, {"0.png", "4.png"})
+            self.assertEqual(next(r["pair"] for r in restored if r["pair"])["names"], match["names"])
+            self.assertEqual(jobs.status(db), (0, 0, ""))
+        panel.original.invoke()
+        self.wait(lambda: not panel.busy and not panel.total)
+        self.assertIsNone(panel.current)
+        self.assertIsNone(panel.images)
+        self.assertTrue(panel.original.instate(["disabled"]))
+        self.assertEqual(panel.captions[0].get(), "原图")
+        panel.mode.set("待处理")
+        panel.search.set("3.png")
+        panel.load()
+        self.wait(lambda: not panel.busy and panel.images and self.pages.pages)
+        self.assertTrue(panel.inbox)
+        proposal = next(r for r in panel.rows if r["path"] == str(book))
+        panel.table.selection_set(str(proposal["id"]))
+        self.wait(lambda: not panel.busy and self.pages.pages and panel.current["id"] == proposal["id"])
+        self.assertEqual(panel.current["pair"]["names"], ["2.png", "3.png"])
+        self.assertTrue(self.pages.suggested_button.instate(["!disabled"]))
+        self.assertEqual(digest(book), self.original)
 
     def wait_for_preview(self):
         self.wait(lambda: self.pages.confirm_button.instate(["!disabled"]) and not self.pages.redraw)
@@ -456,7 +573,7 @@ class DeferredUI(TestCase):
             self.assertEqual(result.tobytes(), expected)
             self.assertEqual(result.getpixel((20, 5)), (0, 0, 0))
         panel = self.app.review
-        self.assertEqual(list(desktop.MODES), ["待处理", "已接受", "已保留"])
+        self.assertEqual(list(desktop.MODES), ["待处理", "已接受", "不操作"])
         panel.mode.set("已接受")
         panel.load()
         self.wait(lambda: not panel.busy and panel.total == 1 and panel.images)

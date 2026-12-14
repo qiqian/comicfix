@@ -1,4 +1,4 @@
-"""本轮 MCP 误判更正。只处理复核队列，不执行书籍编辑。"""
+"""本轮 MCP 误判更正及否决配对的人工重提。只处理复核队列，不执行书籍编辑。"""
 
 from contextlib import contextmanager, ExitStack
 from hashlib import sha256
@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
-from . import precheck
+from . import history, precheck
 from .vision import advice
 
 
@@ -25,8 +25,10 @@ def _questions(conn, pk, a, b):
 def _state(conn, original):
     pk = original["path_key"]
     a, b = original["pair_anchor"] or original["name"], original["partner"]
-    rejected = conn.execute("SELECT rowid FROM pair_rejections WHERE path_key=? AND first=? AND second=?",
-                            (pk, a, b)).fetchone()
+    # 旧版的快照只存了 rowid。新记录使用独立的递增编号，防止撤销命中重新否决的同一组页。
+    rejected = conn.execute("""SELECT coalesce(-d.id,e.rowid) FROM pair_rejections e
+        LEFT JOIN pair_rejection_details d USING(path_key,first,second)
+        WHERE e.path_key=? AND e.first=? AND e.second=?""", (pk, a, b)).fetchone()
     edit = conn.execute("SELECT accepted_at,replaced_by FROM edits WHERE id=? AND path_key=?",
                         (original["spread_edit"], pk)).fetchone()
     layout = conn.execute("""SELECT version,rtl,available,EXISTS(SELECT 1 FROM pair_unchecked
@@ -190,74 +192,89 @@ def correct(db, workspace, library, scan_id, decisions, legacy_reasons=None):
 
 def _rejected_pair(conn, book, names):
     # 旧版否决没有保留问题 ID、拼法或判定人。只认明确指定的卷和原来那条邻页边。
-    rows = [r for r in conn.execute("""SELECT j.rowid AS rejection_id,j.path_key,j.first,j.second,
-        f.path,f.stamp AS current_stamp,f.sha256 AS current_sha
-        FROM pair_rejections j JOIN files f USING(path_key)
-        JOIN pair_scans s ON s.path_key=f.path_key AND s.sha256=f.sha256 AND s.available=1
-        WHERE (j.first=? AND j.second=?) OR (j.first=? AND j.second=?)""",
+    rows = [r for r in conn.execute(history._REJECTED_SELECT + """
+        JOIN pair_scans s ON s.path_key=h.path_key AND s.sha256=h.sha256 AND s.available=1
+        WHERE (e.first=? AND e.second=?) OR (e.first=? AND e.second=?)""",
         (*names, *reversed(names))) if Path(r["path"]).name == book]
-    return rows[0] if len(rows) == 1 else None
+    return history._rejected_record(rows[0]) if len(rows) == 1 else None
 
 
 def reopen_pair(db, workspace, library, scan_id, book, names, angles, join, reason):
     """按用户指定的已否决邻页重新提出人工试拼，不把旧否决推定为 AI 决定。"""
     from comic_review_mcp import validate_reopen_pair
+    validate_reopen_pair(book, names, angles, join, reason)
+    with db.guard:
+        precheck._check_scan(db, scan_id)
+        row = _rejected_pair(db.conn, book, names)
+    done = 0
+    if row:
+        pair = dict(first=row["name"], second=row["partner"], names=names, angles=angles,
+                    vertical=join == "vertical", score=0., reason=reason)
+        note = ("检查拼接 · " + precheck.JOINS[join] + "，" + reason)[:100].rstrip()
+        done = int(requeue_pair(db, workspace, row, pair, note, library=library, scan_id=scan_id))
+    with db.guard:
+        precheck._check_scan(db, scan_id)
+        return dict(precheck._status(db, workspace), reopened=done, stale=1-done)
+
+
+def requeue_pair(db, workspace, row, pair, note="", *, library=None, scan_id=None):
+    """桌面按原记录重提，MCP 还需核对库范围、轮次和卷名唯一性。等待书锁时不占用库锁。"""
     from . import pairscan, spread
     from .ledger import now, stamp
     from .vision import digest
 
-    validate_reopen_pair(book, names, angles, join, reason)
-
-    def outcome(reopened=0):
-        with db.guard:
-            precheck._check_scan(db, scan_id)
-            return dict(precheck._status(db, workspace), reopened=reopened, stale=1-reopened)
-
-    with db.guard:
-        precheck._check_scan(db, scan_id)
-        row = _rejected_pair(db.conn, book, names)
-    if not row:
-        return outcome()
-    pk, a, b = row["path_key"], row["first"], row["second"]
+    pk, a, b = row["path_key"], row["name"], row["partner"]
+    names, angles = pair["names"], pair["angles"]
+    spread.validate(dict(names=names, angles=angles, vertical=pair["vertical"], stamp=row["current_stamp"]))
+    if (pair["first"], pair["second"]) != (a, b) or set(names) != {a, b}:
+        return False
     path = Path(row["path"])
     lock = workspace.book(path)
     if not lock.acquire(timeout=5):
         raise ValueError("书正在处理，请稍后再试")
     try:
         try:
-            precheck._source(row, library)
+            if library is None:
+                history._question_file(row)
+            else:
+                precheck._source(row, library)
             if path.suffix.lower() not in precheck.PACKAGES or digest(path) != row["current_sha"]:
-                return outcome()
+                return False
             with ZipFile(path) as z:
                 order = spread._order(z, path.suffix.lower() == ".epub")
             if (order.count(a) != 1 or order.count(b) != 1 or order.index(b) != order.index(a)+1
                     or stamp(path) != row["current_stamp"]):
-                return outcome()
+                return False
         except (OSError, ValueError, BadZipFile):
-            return outcome()
+            return False
 
         with db.guard, db.conn:
-            precheck._check_scan(db, scan_id)
-            if (row != _rejected_pair(db.conn, book, names) or db.pending(path)
+            if scan_id is not None:
+                precheck._check_scan(db, scan_id)
+                if row != _rejected_pair(db.conn, path.name, names):
+                    return False
+            elif (not history._current_rejection(db, row) or not db.conn.execute(
+                    "SELECT 1 FROM pair_scans WHERE path_key=? AND sha256=? AND available=1",
+                    (pk, row["current_sha"])).fetchone()):
+                return False
+            if (db.pending(path)
                     or db.conn.execute("""SELECT 1 FROM repair_queue WHERE path_key=?
                         AND (name IN (?,?) OR partner IN (?,?))""", (pk, a, b, a, b)).fetchone()
                     or db.conn.execute("""SELECT 1 FROM edits WHERE path_key=? AND replaced_by IS NULL
                         AND name IN (?,?)""", (pk, a, b)).fetchone()):
-                return outcome()
+                return False
             # 独立保留的单页仍可按原向提议拼接。不得接管新待办或改变已确认方向。
             for q in _questions(db.conn, pk, a, b):
                 if q["pair_info"] or not q["confirmed_at"] or angles[names.index(q["name"])]:
-                    return outcome()
-            pair = dict(first=a, second=b, names=names, angles=angles, vertical=join == "vertical",
-                        score=0., reason=reason)
-            note = ("检查拼接 · " + precheck.JOINS[join] + "，" + reason)[:100].rstrip()
-            db.conn.execute("DELETE FROM pair_rejections WHERE rowid=?", (row["rejection_id"],))
+                    return False
+            db.conn.execute("DELETE FROM pair_rejections WHERE path_key=? AND first=? AND second=?", (pk, a, b))
             db.conn.execute("""INSERT INTO questions(path_key,name,guess,score,model,opened_at,priority,
                 precheck,pair_anchor,partner,pair_info,review_reason)
-                VALUES(?,?,0,0,?,?,1,'manual',?,?,?,?)""",
-                (pk, "\0pair:" + a, pairscan.VERSION, now(), a, b, json.dumps(pair, ensure_ascii=False), note))
+                VALUES(?,?,0,?,?,?,1,'manual',?,?,?,?)""",
+                (pk, "\0pair:" + a, float(pair["score"]), pairscan.VERSION, now(), a, b,
+                 json.dumps(pair, ensure_ascii=False), note))
             db.conn.executemany("INSERT OR REPLACE INTO page_order VALUES(?,?,?)",
                                 [(pk, n, order.index(n)+1) for n in names])
-            return outcome(1)
+            return True
     finally:
         lock.release()

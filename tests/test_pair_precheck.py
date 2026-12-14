@@ -59,6 +59,7 @@ class PairPrecheckTest(unittest.TestCase):
         self.submit(item, pair_clear=True)
         with self.db.conn:
             self.db.conn.execute("DELETE FROM review_undo")
+            self.db.conn.execute("DELETE FROM pair_rejection_details")
         return dict(book=self.book.name, names=["b.png", "a.png"], angles=[0, 0],
                     join="horizontal", reason="右侧文字被切断")
 
@@ -95,11 +96,32 @@ class PairPrecheckTest(unittest.TestCase):
         row, = history.records(self.db, "inbox")
         self.assertEqual(row["pair"], other)
 
+    def test_previous_receipt_cannot_undo_a_new_manual_rejection(self):
+        self.publish()
+        item, = self.call("next")["items"]
+        self.submit(item, pair_clear=True)
+        rejected, = history.records(self.db, "noop")
+        history.reopen_rejected(self.workspace, rejected)
+        pair, = history.records(self.db, "inbox")
+        history.dismiss_pair(self.db, pair["id"])
+        second, = history.records(self.db, "noop")
+        self.assertNotEqual(second["id"], rejected["id"])
+        with self.assertRaises(ValueError):
+            history.reopen_rejected(self.workspace, rejected)
+        result = self.call("restore", tokens=[item["token"]])
+        self.assertEqual((result["restored"], result["stale"], result["inbox"]), (0, 1, 0))
+        self.assertEqual(history.records(self.db, "noop"), [second])
+
     def test_restore_dismissed_pair_and_its_weak_singles_together(self):
         self.publish(review={"a.png": {}, "b.png": {}})
         item, = self.call("next")["items"]
         self.assertEqual(self.submit(item, pair_clear=True)["kept"], 2)
+        records = history.records(self.db, "noop")
+        self.assertEqual([r["action"] for r in records].count("rejected_pair"), 1)
+        self.assertEqual([r["action"] for r in records].count("question"), 2)
+        self.assertEqual(history.count(self.db, "noop", "b.png"), 2)
         result = self.call("restore", tokens=[item["token"]])
+        self.assertEqual(history.count(self.db, "noop"), 0)
         self.assertEqual((result["restored"], result["kept"], result["pending"], result["inbox"]), (1, 0, 1, 1))
         self.assertFalse(self.db.conn.execute("SELECT 1 FROM pair_rejections").fetchone())
         singles = self.db.conn.execute("""SELECT name FROM questions WHERE pair_info IS NULL

@@ -61,6 +61,9 @@ def _filter(mode, search):
 def count(db, mode="pending", search=""):
     if mode in _INBOX_MODES:
         return count(db, "pending", search) + count(db, "review", search)
+    if mode == "noop":
+        source, args = _noop_source(search)
+        return db.conn.execute("SELECT count(*)" + source, args).fetchone()[0]
     where, values = _filter(mode, search)
     source = _QUESTIONS if mode in _QUESTION_MODES else _EDITS
     return db.conn.execute("SELECT COUNT(*)" + source + "WHERE " + where, values).fetchone()[0]
@@ -68,6 +71,11 @@ def count(db, mode="pending", search=""):
 
 @serialized
 def position(db, edit_id, mode="pending", search=""):
+    if mode == "noop":
+        source, args = _noop_source(search)
+        query = f"SELECT pos FROM (SELECT e.id,row_number() OVER ({_NOOP_ORDER})-1 AS pos {source}) WHERE id=?"
+        row = db.conn.execute(query, (*args, edit_id)).fetchone()
+        return row[0] if row else 0
     if mode in _INBOX_MODES:
         # 已移除的记录仍按原 ID 找到插入点，调用方将页码限制在最新的总页数内。
         if not edit_id:
@@ -124,6 +132,69 @@ _QUESTION_SELECT = f"""
            h.path AS basis, h.sha256 AS basis_sha, h.sha256 AS original, h.sha256 AS output,
            h.sha256 AS current_sha, h.stamp AS current_stamp
 """ + _QUESTIONS
+
+
+# 保留决定与否决配对是两种独立记录。单页继续使用负 ID，配对使用单独的字符串标识。
+# 升级前只有配对的两个页名，时间未知的旧记录排在已知记录之后。
+_REJECTION_ID = "'pair:' || coalesce(d.id, -e.rowid)"
+_REJECTIONS = " FROM pair_rejections e LEFT JOIN pair_rejection_details d USING(path_key,first,second) "
+_REJECTED_SELECT = f"""
+    SELECT {_REJECTION_ID} AS id, e.rowid AS rejection_id, e.path_key, e.first AS name, e.second AS partner,
+           d.decided_at AS accepted_at, d.ai, d.reason AS review_reason, d.pair_info AS saved_pair,
+           h.path,h.stamp AS current_stamp,h.sha256 AS current_sha,{_DIRECTION}
+    {_REJECTIONS} JOIN files h ON h.path_key=e.path_key """
+_NOOP_ORDER = "ORDER BY e.decided_at DESC, e.seq DESC, e.id"
+
+
+def _noop_source(search):
+    source = f""" FROM (
+        SELECT -id AS id, path_key, name, NULL AS partner, confirmed_at AS decided_at, id AS seq
+        FROM questions WHERE confirmed_at IS NOT NULL AND pair_info IS NULL
+        UNION ALL
+        SELECT {_REJECTION_ID},e.path_key,e.first,e.second,d.decided_at,coalesce(d.id,e.rowid)
+        {_REJECTIONS}) e JOIN files h ON e.path_key=h.path_key """
+    term = search.strip()
+    if not term:
+        return source, ()
+    return source + """ WHERE instr(lower(h.path),lower(?)) OR instr(lower(e.name),lower(?))
+                        OR instr(lower(e.partner),lower(?)) """, (term, term, term)
+
+
+def _rejected_record(record):
+    row = dict(record)
+    pair = json.loads(row["saved_pair"]) if row["saved_pair"] else None
+    names = [row["name"], row["partner"]]
+    if pair:
+        names = pair["names"]
+    elif row["reading_rtl"] != 0:
+        names.reverse()
+    when = row["accepted_at"]
+    row.update(action="rejected_pair", display_names=names, angle=0, total=0, guess=0,
+               replaced_by=None, pair=None, join_info=None, review_reason=row["review_reason"] or "",
+               source_label={None: "", 0: "人工", 1: "AI"}[row["ai"]],
+               time=datetime.fromisoformat(when).astimezone().strftime("%Y-%m-%d %H:%M") if when else "")
+    return row
+
+
+def _noop_records(db, search, limit, offset):
+    source, args = _noop_source(search)
+    ids = [r[0] for r in db.conn.execute("SELECT e.id" + source + _NOOP_ORDER + " LIMIT ? OFFSET ?",
+                                        (*args, limit, offset))]
+    rows = {}
+    singles = [-i for i in ids if isinstance(i, int)]
+    if singles:
+        query = _QUESTION_SELECT + " WHERE e.id IN (SELECT value FROM json_each(?))"
+        for r in db.conn.execute(query, (json.dumps(singles),)):
+            row = _decode(r, "kept")
+            row["source_label"] = "AI" if row["review_stage"] == "kept" else "人工"
+            row["time"] = datetime.fromisoformat(row["accepted_at"]).astimezone().strftime("%Y-%m-%d %H:%M")
+            rows[row["id"]] = row
+    pairs = [i for i in ids if isinstance(i, str)]
+    if pairs:
+        query = _REJECTED_SELECT + f" WHERE {_REJECTION_ID} IN (SELECT value FROM json_each(?))"
+        for record in db.conn.execute(query, (json.dumps(pairs),)):
+            rows[record["id"]] = _rejected_record(record)
+    return [rows[i] for i in ids]
 
 
 def focus_pair(row, name):
@@ -228,6 +299,8 @@ def inbox(db: Ledger, search="", limit=100, focus=None, anchor=None, *, offset=0
 @serialized
 def records(db: Ledger, mode="pending", search="", limit=100, offset=0) -> list[dict]:
     """历史及旧接口保持按记录 ID 倒序，桌面待处理列表使用 inbox。"""
+    if mode == "noop":
+        return _noop_records(db, search, limit, offset)
     if mode in _INBOX_MODES:
         rows = []
         offset = max(0, offset)
@@ -302,8 +375,24 @@ def _other_page_source(db, row, pending):
     return backup if backup.stem == pending["original"] else None
 
 
+def _current_rejection(db, row):
+    record = db.conn.execute(_REJECTED_SELECT + " WHERE e.path_key=? AND e.first=? AND e.second=?",
+                             (row["path_key"], row["name"], row["partner"])).fetchone()
+    if record:
+        fresh = _rejected_record(record)
+        if all(row[k] == fresh[k] for k in ("id", "path", "current_sha", "current_stamp", "display_names")):
+            return fresh
+    return None
+
+
 def preview_row(db, row):
     """按不变的记录 ID 刷新预览源，避免同书另一页写回时一直拿着过期的文件时间戳。"""
+    if row["action"] == "rejected_pair":
+        with db.guard:
+            current = _current_rejection(db, row)
+            if current is None:
+                raise ValueError("这组不拼接记录已变化，请刷新列表")
+            return current
     if row["action"] != "question":
         with db.guard:
             current = db.conn.execute(_SELECT + " WHERE e.id=?", (row["id"],)).fetchone()
@@ -366,6 +455,13 @@ def accept(db, edit_id, accepted=True):
 
 def comparison(row, *, original=False):
     """从现书推算方向。左图可取首次原向或该次操作前的方向，右图始终是该次操作结果。"""
+    if row["action"] == "rejected_pair":
+        path = _question_file(row)
+        with ExitStack() as stack:
+            images = tuple(stack.enter_context(read_page(path, name)) for name in row["display_names"])
+            _question_file(row)
+            stack.pop_all()
+            return images
     if row["action"] == "question":
         image = read_page(_question_file(row), row["name"])
         _question_file(row)
@@ -677,6 +773,22 @@ def repair(engine: Engine, library: Path, edit_id: int, clockwise: int) -> int:
     with db.guard:
         return db.conn.execute("SELECT id FROM edits WHERE path_key=? AND name=? ORDER BY id DESC LIMIT 1",
                                (pk, items[0]["name"])).fetchone()[0]
+
+
+def reopen_rejected(workspace, row):
+    """将否决的两页整组退回人工待处理，不修改书或独立的单页记录。"""
+    from .review_restore import requeue_pair
+    if row["action"] != "rejected_pair":
+        raise ValueError("请选择不拼接记录")
+    with workspace.use() as db:
+        current = preview_row(db, row)
+        if current["saved_pair"]:
+            pair = json.loads(current["saved_pair"])
+        else:
+            pair = dict(first=current["name"], second=current["partner"], names=current["display_names"],
+                        angles=[0, 0], vertical=False, score=0., reason="旧记录未保存拼法，请核对两页顺序和方向")
+        if not requeue_pair(db, workspace, current, pair):
+            raise ValueError("原书或配对已变化，或这两页已有其他待办。请刷新并核对待处理列表。")
 
 
 @serialized
