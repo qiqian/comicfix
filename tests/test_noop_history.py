@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from comicfix import history, pairscan
+from comicfix import history, jobs, pairscan
 from comicfix.ledger import Workspace, key, stamp
 from comicfix.pages import Report
 from comicfix.vision import digest
@@ -70,6 +70,36 @@ class NoopHistoryTests(TestCase):
             self.assertEqual(history.count(self.db, "noop", name), 1)
             self.assertEqual(history.records(self.db, "noop", name), [rows[2]])
             self.assertEqual(history.position(self.db, rows[2]["id"], "noop", name), 0)
+
+    def test_queued_partner_turn_is_searchable_even_after_failure(self):
+        self.publish([self.pair], review={"3.png": {}, "4.png": {}, "5.png": {}})
+        self.legacy("6.png", "7.png")
+        ids = {r["name"]: r["id"] for r in history.records(self.db, "inbox")}
+        pair, = history.records(self.db, "inbox", "2.png")
+        jobs.enqueue_pair_turn(self.db, pair, 90)
+        history.accept(self.db, ids["3.png"])
+        jobs.enqueue(self.db, ids["3.png"], 270, accept_after=True)
+        jobs.enqueue(self.db, ids["4.png"], 180)  # 旧请求写回后还要确认。
+        history.accept(self.db, ids["5.png"])
+        self.assertEqual(history.count(self.db, "accepted"), 0)
+        kept = history.records(self.db, "noop")
+        self.assertEqual([r["name"] for r in kept], ["5.png", "6.png"])
+        self.assertEqual(history.position(self.db, kept[1]["id"], "noop"), 1)
+        for term in ("1.png", "2.png", "3.png"):
+            self.assertEqual(history.count(self.db, "noop", term), 0)
+            self.assertEqual(history.records(self.db, "noop", term), [])
+        (turn,), total, full = history.accepted_page(self.db, " 2.PNG ")
+        self.assertEqual((turn["name"], turn["angle"], total, full), ("2.png", 90, 1, 2))
+        self.assertEqual(history.accepted_page(self.db, "1.png"), ([], 0, 2))
+        first, total, full = history.accepted_page(self.db, "测试.cbz", limit=1)
+        self.assertEqual((first[0]["name"], total, full), ("3.png", 2, 2))
+        self.assertEqual(history.accepted_page(self.db, limit=1, focus=turn["id"])[0], first + [turn])
+        jobs._fail(self.db, [{"id": turn["job_id"]}], "文件占用")
+        failed = history.accepted_page(self.db, "2.png")[0][0]
+        self.assertEqual(failed["error"], "文件占用")
+        self.assertEqual(history.records(self.db, "noop"), kept)
+        self.assertEqual(jobs.retry(self.db), 1)
+        self.assertEqual(history.preview_row(self.db, failed), turn)
 
     def test_pair_preview_reads_unrotated_originals_and_reopens_one_manual_pair(self):
         self.publish([self.pair])

@@ -207,6 +207,9 @@ def pair_page_names(row):
 
 def record_labels(row):
     book = Path(row["path"]).name
+    if row["action"] == "queued_turn":
+        state = "写回失败" if row["error"] is not None else "待写回"
+        return (book, Path(row["name"]).name, state, TURNS[row["angle"]]), "question"
     if row["action"] == "rejected_pair":
         return (book, pair_page_names(row), "不拼接", "—"), "done"
     question = row["action"] == "question"
@@ -267,6 +270,9 @@ def history_task(workspace, mode, search, limit, action=None,
         if mode == "inbox":
             rows, total = history.inbox(db, search, limit, focus, anchor)
             full = pending = history.count(db, "inbox") if search.strip() else total
+        elif mode == "accepted":
+            pending = history.count(db, "inbox")
+            rows, total, full = history.accepted_page(db, search, limit, focus)
         else:
             pending = history.count(db, "inbox")
             full = history.count(db, mode)
@@ -1902,6 +1908,8 @@ class Review:
 
     def keep_original(self):
         row = self.current
+        if row["action"] == "queued_turn":
+            return
         if row["action"] == "rejected_pair":
             self.modify("reopen_rejected")
             return
@@ -1930,8 +1938,8 @@ class Review:
             or any(self.inline.angles[i] != self.inline.neighbor_default(i) for i in (0, 2))))
 
     def turn(self, angle):
-        if (self.busy or self.app.closing or not self.images or self.current["replaced_by"]
-                or self.current["action"] == "rejected_pair"
+        if (self.busy or self.app.closing or not self.images or self.current.get("replaced_by")
+                or self.current["action"] in ("rejected_pair", "queued_turn")
                 or self.inline.spread is not None or self.inline.shifted or self.inline.move_future):
             return
         # 仅转动内存预览。数据库中的建议和已写回角度保持不变。
@@ -1944,6 +1952,11 @@ class Review:
 
     def preview_labels(self):
         row = self.current
+        if row["action"] == "queued_turn":
+            text = ("转向已保存，同书待办处理完会自动写回。无需重复确认。" if row["error"] is None else
+                    f"转向已保存，可点「重试失败」。{row['error']}")
+            self.notice.set(f"{self.page_label}    {text}".strip())
+            return
         if row["action"] == "rejected_pair":
             text = "点击原页可放大。退回待处理后可重新试拼。"
             if reason := row.get("review_reason"):
@@ -2046,7 +2059,7 @@ class Review:
 
     def accept_right(self):
         row = self.current
-        if not row or row["action"] == "rejected_pair":
+        if not row or row["action"] in ("rejected_pair", "queued_turn"):
             return
         if row["action"] == "question":
             angle = (row["guess"] + self.preview_delta) % 360
@@ -2063,17 +2076,18 @@ class Review:
     def buttons(self, enabled):
         row = self.current
         enabled = enabled and not self.app.stopping
-        active = bool(enabled and not self.app.closing and row and not row["replaced_by"] and self.images)
+        queued = bool(row and row["action"] == "queued_turn")
+        active = bool(enabled and not self.app.closing and row and not queued and not row["replaced_by"] and self.images)
         rejected = bool(row and row["action"] == "rejected_pair")
         enable_inline = active and self.inbox and not rejected
         if self.inline.enabled != enable_inline:
             self.inline.enabled = enable_inline
             self.inline.resize()
         active = active and not self.inbox and not row.get("pair")
-        turned = bool(row and row["total"])
-        undo = rejected or bool(row and row["accepted_at"])
+        turned = bool(row and row.get("total"))
+        undo = rejected or bool(row and row.get("accepted_at"))
         joined = row and row.get("join_info")
-        self.original.configure(text="拼接详情" if joined else "恢复原图" if turned else
+        self.original.configure(text="现书方向" if queued else "拼接详情" if joined else "恢复原图" if turned else
                                 "退回待处理" if undo else "保留原图",
                                 state="normal" if active or joined and not self.app.closing else "disabled")
         active = active and not rejected
@@ -2095,7 +2109,8 @@ class Review:
         can_accept = bool(active and (turned or row.get("guess") or self.preview_delta))
         if can_accept and undo and row["action"] == "question" and not (row["guess"] + self.preview_delta) % 360:
             can_accept = False
-        self.accept.configure(text="退回待处理" if undo and turned and not self.preview_delta else "接受修改",
+        self.accept.configure(text="已确认转向" if queued else
+                              "退回待处理" if undo and turned and not self.preview_delta else "接受修改",
                               state="normal" if can_accept else "disabled")
         for btn in self.fixes:
             btn.configure(state="normal" if active else "disabled")
@@ -2391,6 +2406,8 @@ class Review:
         if (self.busy or not self.current or not self.images
                 or self.table.selection() != (str(self.current["id"]),)):
             return
+        if self.current["action"] == "queued_turn":
+            return
         if (self.current["action"] == "rejected_pair") != (action == "reopen_rejected"):
             return
         if bool(self.current.get("pair")) != (action in ("dismiss_pair", "pair_turn")):
@@ -2398,6 +2415,14 @@ class Review:
         self.load(action, angle, turn_name=turn_name)
 
     def describe(self, row):
+        if row["action"] == "queued_turn":
+            status = "写回失败" if row["error"] is not None else "待写回"
+            turn = TURNS[row["angle"]]
+            self.headline.set(f"已接受转向   ·   {turn}   ·   {status}   ·   {row['time']}")
+            self.details.set(f"{row['path']}    /    {row['name']}")
+            self.captions[0].set("现书方向")
+            self.captions[1].set(f"已确认转向 · {turn}（{status}）")
+            return
         if row["action"] == "rejected_pair":
             parts = ("不拼接", row.get("source_label"), row["time"])
             self.headline.set("   ·   ".join(filter(None, parts)))
@@ -2477,7 +2502,7 @@ class Review:
         self.buttons(False)
         self.draw()
         self.describe(row)
-        if not rejected:
+        if not rejected and row["action"] != "queued_turn":
             self.comparison_labels(row["action"] == "question", row.get("guess"))
         if row.get("join_info"):
             self.arrange_originals(row)
@@ -2493,8 +2518,12 @@ class Review:
         def show(result):
             if self.app.closing:
                 return
+            if isinstance(result, str):
+                self.preview_labels()
+                self.notice.set(f"{self.notice.get()}    {result}")
+                return
             a, b, number, source = result
-            if rejected or source.get("join_info"):
+            if rejected or source["action"] == "queued_turn" or source.get("join_info"):
                 self.current = source
                 self.describe(source)
             self.images = (a, b)
@@ -2527,7 +2556,16 @@ class Review:
                         self.page_label = future.result()
                         self.preview_labels()
                 self.root.after(100, fill)
-        self.task(lambda: pictures(self.app.workspace, row), show, page=row["id"])
+        def read():
+            try:
+                return pictures(self.app.workspace, row)
+            except (OSError, ValueError, KeyError) as exc:
+                # 打开队列预览时，后台可能刚替换现书。由队列通知刷新，避免弹窗打断操作。
+                if row["action"] != "queued_turn":
+                    raise
+                return str(exc)
+
+        self.task(read, show, page=row["id"])
 
     def resize(self, event):
         if self.redraw:

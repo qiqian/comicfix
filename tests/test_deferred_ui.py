@@ -79,6 +79,7 @@ class DeferredUI(TestCase):
         with ZipFile(self.book, "w") as z:
             for i, name in enumerate(review):
                 with BytesIO() as buf, Image.new("RGB", (20, 30), (i, 17, 35)) as im:
+                    im.putpixel((4, 7), (i, 91, 35))  # 非对称标记，区分左转和右转。
                     im.save(buf, "PNG")
                     z.writestr(name, buf.getvalue())
         self.original = digest(self.book)
@@ -241,6 +242,55 @@ class DeferredUI(TestCase):
         self.assertEqual(panel.current["name"], "0.png")
         self.assertEqual(pages.reserved(2), "已排队旋转")
         self.assertEqual(panel.total, 4)
+
+    def test_accepted_pair_turn_stays_visible_until_written(self):
+        panel = self.app.review
+        pair = dict(first="0.png", second="1.png", names=["1.png", "0.png"], angles=[0, 0],
+                    vertical=False, score=.95, reason="试拼")
+        with self.app.workspace.use() as db, db.guard, db.conn:
+            pairscan._activate(db, panel.current["path_key"], [pair])
+        panel.load()
+        self.wait(lambda: not panel.busy and self.pages.pages and panel.current.get("pair"))
+        before = self.pages.images[1].copy()
+        after = before.transpose(Image.Transpose.ROTATE_270)
+        self.pages.rotate_buttons[1].invoke()
+        self.assertEqual(self.pages.accept["text"], "接受转向")
+        self.pages.accept.invoke()
+        self.wait(lambda: not panel.busy and self.app.queued_jobs == 1 and panel.total == 4)
+        self.assertEqual(digest(self.book), self.original)
+        panel.mode.set("不操作")
+        panel.reset_filter()
+        self.wait(lambda: not panel.busy)
+        self.assertEqual(panel.total, 0)
+        self.assertFalse(panel.table.get_children())
+
+        def check_turn(status):
+            self.assertEqual(panel.total, 1)
+            item, = panel.table.get_children()
+            self.assertEqual(panel.table.set(item, "page"), "0.png")
+            self.assertEqual(panel.table.set(item, "status"), status)
+            self.assertEqual(panel.table.set(item, "turn"), "右 90°")
+            self.assertEqual(panel.images, (before, after))
+
+        panel.mode.set("已接受")
+        panel.search.set("0.png")
+        panel.load()
+        self.wait(lambda: not panel.busy and panel.images)
+        check_turn("待写回")
+        self.assertTrue(all(b.instate(["disabled"]) for b in (*panel.fixes, panel.accept, panel.original)))
+        with patch.object(panel, "load") as load:
+            panel.turn(90)
+            panel.accept_right()
+            panel.modify("confirm", 90)
+            load.assert_not_called()
+        self.assertEqual(panel.preview_delta, 0)
+        self.app.run.cancel.invoke()
+        self.wait(lambda: not self.app.stopping and not panel.busy and panel.images
+                  and panel.current["action"] == "manual")
+        check_turn("已接受")
+        with ZipFile(self.book) as book, Image.open(BytesIO(book.read("0.png"))) as saved:
+            self.assertEqual(saved.size, after.size)
+            self.assertEqual(saved.tobytes(), after.tobytes())
 
     def test_noop_pairs_and_singles_share_one_list_and_reopen_separately(self):
         panel = self.app.review

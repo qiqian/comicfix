@@ -146,18 +146,58 @@ _REJECTED_SELECT = f"""
 _NOOP_ORDER = "ORDER BY e.decided_at DESC, e.seq DESC, e.id"
 
 
+# 配对中接受一页时，队列和防止重复配对的否决同时保存，写回成功时一起清理。
+# 包括失败待重试的转向。未确认的旧请求、恢复原图和拼接仍按原规则显示。
+_CONFIRMED_TURN = "j.accept_after=1 AND j.join_info IS NULL AND j.angle<>0"
+_TURN_SELECT = f"""
+    SELECT 'turn:' || j.id AS id, j.id AS job_id, j.path_key, j.path, j.name, j.angle,
+           j.created_at AS recorded_at, j.error, 'queued_turn' AS action,
+           f.stamp AS current_stamp, f.sha256 AS current_sha
+    FROM repair_queue j LEFT JOIN files f ON f.path_key=j.path_key
+    WHERE {_CONFIRMED_TURN}"""
+
+
+@serialized
+def accepted_page(db, search="", limit=100, focus=None):
+    """桌面「已接受」先列已确认的转向队列。底层 accepted 仍只统计实际写回的修改。"""
+    term = search.strip()
+    query = _TURN_SELECT
+    if term:
+        query += " AND (instr(lower(j.path),lower(?)) OR instr(lower(j.name),lower(?)))"
+    turns = db.conn.execute(query + " ORDER BY j.id DESC", (term, term) if term else ()).fetchall()
+    total = len(turns) + count(db, "accepted", term)
+    full = total
+    if term:
+        queued = db.conn.execute(f"SELECT count(*) FROM repair_queue j WHERE {_CONFIRMED_TURN}").fetchone()[0]
+        full = queued + count(db, "accepted")
+    if limit < 0:
+        limit = total
+    if focus is not None and total > limit:
+        if isinstance(focus, str):
+            index = next((i for i, row in enumerate(turns) if row["id"] == focus), 0)
+        else:
+            index = len(turns) + position(db, focus, "accepted", term)
+        limit = max(limit, index + 1)
+    rows = [_decode(row, "queued_turn") for row in turns[:limit]]
+    if limit > len(rows):
+        rows.extend(records(db, "accepted", term, limit - len(rows)))
+    return rows, total, full
+
+
 def _noop_source(search):
     source = f""" FROM (
         SELECT -id AS id, path_key, name, NULL AS partner, confirmed_at AS decided_at, id AS seq
         FROM questions WHERE confirmed_at IS NOT NULL AND pair_info IS NULL
         UNION ALL
         SELECT {_REJECTION_ID},e.path_key,e.first,e.second,d.decided_at,coalesce(d.id,e.rowid)
-        {_REJECTIONS}) e JOIN files h ON e.path_key=h.path_key """
+        {_REJECTIONS}) e JOIN files h ON e.path_key=h.path_key
+        WHERE NOT EXISTS (SELECT 1 FROM repair_queue j WHERE {_CONFIRMED_TURN}
+                          AND j.path_key=e.path_key AND j.name IN (e.name,e.partner)) """
     term = search.strip()
     if not term:
         return source, ()
-    return source + """ WHERE instr(lower(h.path),lower(?)) OR instr(lower(e.name),lower(?))
-                        OR instr(lower(e.partner),lower(?)) """, (term, term, term)
+    return source + """ AND (instr(lower(h.path),lower(?)) OR instr(lower(e.name),lower(?))
+                        OR instr(lower(e.partner),lower(?))) """, (term, term, term)
 
 
 def _rejected_record(record):
@@ -387,6 +427,12 @@ def _current_rejection(db, row):
 
 def preview_row(db, row):
     """按不变的记录 ID 刷新预览源，避免同书另一页写回时一直拿着过期的文件时间戳。"""
+    if row["action"] == "queued_turn":
+        with db.guard:
+            current = db.conn.execute(_TURN_SELECT + " AND j.id=?", (row["job_id"],)).fetchone()
+            if not current or any(current[k] != row[k] for k in ("path_key", "name", "angle")):
+                raise ValueError("转向已写回或队列已变化，请刷新记录")
+            return _decode(current, "queued_turn")
     if row["action"] == "rejected_pair":
         with db.guard:
             current = _current_rejection(db, row)
@@ -462,10 +508,11 @@ def comparison(row, *, original=False):
             _question_file(row)
             stack.pop_all()
             return images
-    if row["action"] == "question":
+    if row["action"] in ("question", "queued_turn"):
         image = read_page(_question_file(row), row["name"])
         _question_file(row)
-        return image, image.rotate(-row["guess"], expand=True)
+        angle = row["angle"] if row["action"] == "queued_turn" else row["guess"]
+        return image, image.rotate(-angle, expand=True)
     if "absorbed" in row.keys() and row["absorbed"]:
         raise ValueError("此页已拼接，无法从合并图恢复原先的单页")
     if row["other_book"] or row["current_total"] not in (0, 90, 180, 270):
