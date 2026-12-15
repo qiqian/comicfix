@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from comicfix import history, pairscan, precheck
+from comicfix import history, jobs, pairscan, precheck
 from comicfix.engine import Engine
 from comicfix.ledger import Workspace, key, stamp
 from comicfix.pages import Report
@@ -38,6 +38,9 @@ class PairPrecheckTest(unittest.TestCase):
 
     def publish(self, *, vertical=False, angles=(0, 0), review=None):
         self.db.finish(self.book, stamp(self.book), self.sha, "checked", Report(pages=3, review=review or {}))
+        self.publish_pair(vertical, angles)
+
+    def publish_pair(self, vertical, angles):
         pair = dict(first="a.png", second="b.png", names=["b.png", "a.png"], angles=list(angles),
                     score=.95, reason="测试候选", vertical=vertical)
         with self.db.guard, self.db.conn:
@@ -95,6 +98,49 @@ class PairPrecheckTest(unittest.TestCase):
         self.assertEqual((result["reopened"], result["stale"]), (0, 1))
         row, = history.records(self.db, "inbox")
         self.assertEqual(row["pair"], other)
+
+    def rejected_after_turns(self):
+        self.db.finish(self.book, stamp(self.book), self.sha, "checked",
+                       Report(pages=3, review={"a.png": {}, "b.png": {}}))
+        for row in history.records(self.db, "inbox"):
+            jobs.enqueue(self.db, row["id"], 90, accept_after=True)
+        batch = [dict(r) for r in self.db.conn.execute("SELECT * FROM repair_queue")]
+        history.repair_batch(Engine(self.db, self.root, None, None), self.root, batch)
+        self.sha = digest(self.book)
+        self.publish_pair(True, (0, 0))
+        item, = self.call("next")["items"]
+        self.submit(item, pair_clear=True)
+        rejected, = history.records(self.db, "noop")
+        return rejected
+
+    def test_reopen_after_accepted_turns_preserves_current_orientation(self):
+        rejected = self.rejected_after_turns()
+        edits = history.records(self.db, "accepted")
+        self.assertEqual([e["total"] for e in edits], [90, 90])
+        history.reopen_rejected(self.workspace, rejected)
+        row, = history.records(self.db, "inbox")
+        self.assertEqual(row["review_stage"], "manual")
+        self.assertEqual(row["pair"], json.loads(rejected["saved_pair"]))
+        self.assertEqual(row["pair"]["angles"], [0, 0])
+        self.assertEqual(history.records(self.db, "accepted"), edits)
+        self.assertEqual(history.count(self.db, "noop"), 0)
+        self.assertEqual(digest(self.book), self.sha)
+        jobs.enqueue_join(self.db, row["id"], dict(names=row["pair"]["names"], angles=[0, 0],
+                                                   vertical=True, stamp=stamp(self.book)))
+        batch = [dict(r) for r in self.db.conn.execute("SELECT * FROM repair_queue")]
+        history.repair_batch(Engine(self.db, self.root, None, None), self.root, batch)
+        self.assertEqual(history.count(self.db, "joined"), 1)
+
+    def test_reopen_cannot_override_accepted_or_pending_turn(self):
+        rejected = self.rejected_after_turns()
+        args = dict(book=self.book.name, names=["b.png", "a.png"], join="vertical", reason="核对跨页")
+        for angles in ([90, 0], [0, 90]):
+            self.assertEqual(self.call("reopen_pair", **args, angles=angles)["stale"], 1)
+        history.accept(self.db, history.records(self.db, "accepted")[0]["id"], False)
+        with self.assertRaises(ValueError):
+            history.reopen_rejected(self.workspace, rejected)
+        self.assertEqual(history.records(self.db, "noop"), [rejected])
+        self.assertEqual(digest(self.book), self.sha)
 
     def test_previous_receipt_cannot_undo_a_new_manual_rejection(self):
         self.publish()

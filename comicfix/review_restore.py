@@ -259,11 +259,19 @@ def requeue_pair(db, workspace, row, pair, note="", *, library=None, scan_id=Non
                 return False
             if (db.pending(path)
                     or db.conn.execute("""SELECT 1 FROM repair_queue WHERE path_key=?
-                        AND (name IN (?,?) OR partner IN (?,?))""", (pk, a, b, a, b)).fetchone()
-                    or db.conn.execute("""SELECT 1 FROM edits WHERE path_key=? AND replaced_by IS NULL
-                        AND name IN (?,?)""", (pk, a, b)).fetchone()):
+                        AND (name IN (?,?) OR partner IN (?,?))""", (pk, a, b, a, b)).fetchone()):
                 return False
-            # 独立保留的单页仍可按原向提议拼接。不得接管新待办或改变已确认方向。
+            # 已接受的旋转已经写入现书。与扫描时一样，允许按现方向试拼，不能再次试转。
+            edits = db.conn.execute(history._SELECT + """ WHERE e.path_key=? AND e.replaced_by IS NULL
+                AND e.name IN (?,?)""", (pk, a, b)).fetchall()
+            if any(not e["accepted_at"] or angles[names.index(e["name"])] for e in edits):
+                return False
+            try:
+                history._check_history(db, path, edits, row["current_sha"])
+                history._check_joinable(db, pk, names)
+            except ValueError:
+                return False
+            # 独立保留的单页也只能按现方向提议拼接，不接管新待办。
             for q in _questions(db.conn, pk, a, b):
                 if q["pair_info"] or not q["confirmed_at"] or angles[names.index(q["name"])]:
                     return False
