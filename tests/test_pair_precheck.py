@@ -359,9 +359,10 @@ class PairPrecheckTest(unittest.TestCase):
         self.assertNotEqual(fresh["token"], old["token"])
         self.assertEqual(self.call("received", tokens=[old["token"]])["stale"], 1)
         self.assertEqual(self.submit(old, pair_clear=True)["stale"], 1)
-        self.assertEqual(precheck.release(self.db), 1)
+        pair, = history.records(self.db, "inbox")
+        history.dismiss_pair(self.db, pair["id"])
         self.assertEqual(self.submit(fresh, pair_clear=True)["stale"], 1)
-        self.assertEqual(self.call("status")["manual"], 1)
+        self.assertEqual(self.call("status")["inbox"], 0)
 
     def test_expiry_during_delivery_returns_retry_without_image(self):
         self.publish()

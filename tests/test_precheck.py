@@ -228,8 +228,10 @@ class PrecheckTest(unittest.TestCase):
             with db.conn:
                 db.conn.execute("UPDATE questions SET model='old'")
             self.assertEqual(len(db.recheck(self.book, digest(self.book))), 4)
-            precheck.release(db)
-            self.assertFalse(db.recheck(self.book, digest(self.book)))
+            active = db.conn.execute("SELECT -id FROM questions WHERE review_token=?", (token,)).fetchone()[0]
+            history.accept(db, active, False)
+            self.assertEqual(len(db.recheck(self.book, digest(self.book))), 4)
+            self.assertEqual(precheck.waiting(db), 4)
         self.assertEqual(self.call("received", tokens=[token])["stale"], 1)
 
     def test_spreads_on_either_axis_remain_manual_even_when_upright(self):
@@ -393,10 +395,11 @@ class PrecheckTest(unittest.TestCase):
             self.call("received", tokens=[new["token"]])
         self.scan_id = self.call("status")["scan_id"]
         with self.workspace.use() as db:
-            self.assertEqual(precheck.release(db), 5)
+            page = history.records(db, "inbox")[0]
+            history.accept(db, page["id"])
         self.assertEqual(self.call("submit", decisions=[decision(new)])["stale"], 1)
-        self.assertEqual(self.call("status")["manual"], 5)
-        self.assertFalse(self.call("next")["items"])
+        self.assertEqual(self.call("status")["pending"], 4)
+        self.assertEqual(len(self.call("next", limit=5)["items"]), 4)
 
     def test_received_once_delivery_and_ack_expire_independently(self):
         batch = self.call("next", limit=6)
@@ -431,8 +434,11 @@ class PrecheckTest(unittest.TestCase):
         self.assertEqual((len(retry["items"]), retry["sending"], retry["in_flight"]), (3, 3, 5))
         self.assertFalse(set(tokens).intersection(i["token"] for i in retry["items"]))
         with self.workspace.use() as db:
-            self.assertEqual(precheck.release(db), 5)
-        self.assertEqual(self.call("received", tokens=[i["token"] for i in retry["items"]])["stale"], 3)
+            current = retry["items"][0]["token"]
+            page = db.conn.execute("SELECT -id FROM questions WHERE review_token=?", (current,)).fetchone()[0]
+            history.accept(db, page)
+        ack = self.call("received", tokens=[i["token"] for i in retry["items"]])
+        self.assertEqual((ack["stale"], ack["received"], ack["in_flight"]), (1, 2, 4))
 
     def test_large_jpegs_respect_transport_budget_and_release_unsent(self):
         # 逼真高噪点图片，单页 Base64 超过 450 KiB。两页直接拼接会超出上限。

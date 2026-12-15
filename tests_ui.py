@@ -1156,12 +1156,10 @@ def check(root, app_class):
                 wait(lambda: panel.current["review_stage"] == "waiting" and not panel.live_running)
                 assert "剩余" not in panel.headline.get() and panel.preview_delta == 90
                 assert panel.table.set(str(panel.current["id"]), "status") == "等 AI 复核"
-                app.transfer_button.invoke()
-                wait(lambda: app.waiting_count == 0 and panel.total == 3 and not panel.live_running)
+                assert not hasattr(app, "transfer_button") and not hasattr(app, "transfer")
                 assert_pending(3)
-                assert panel.preview_delta == 90 and app.transfer_button.instate(["disabled"])
                 status = call("status")
-                assert status["kept"] == 1 and status["manual"] == 3 and not status["pending"]
+                assert (status["kept"], status["manual"], status["pending"]) == (1, 2, 1)
                 assert all(page.read_bytes() == raw for page, raw in sources.items())
             finally:
                 resume.set()

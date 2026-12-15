@@ -103,14 +103,6 @@ def waiting(db):
     return db.conn.execute("SELECT count(*)" + _ELIGIBLE).fetchone()[0]
 
 
-@serialized
-def release(db):
-    """用户主动接管时撤销已发出的令牌。不修改确认记录和已排队操作。"""
-    with db.conn:
-        return db.conn.execute("UPDATE questions SET precheck='manual',review_token=NULL,review_until=0,review_sending=0 "
-                               "WHERE id IN (SELECT q.id" + _ELIGIBLE + ")").rowcount
-
-
 def _scan_id(db):
     return db.conn.execute("SELECT scan_id FROM review_scan WHERE id=1").fetchone()[0]
 

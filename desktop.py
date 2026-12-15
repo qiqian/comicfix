@@ -2627,7 +2627,6 @@ class App:
                        if precheck and os.name == "nt" else None)
         self.bridge_warning = ""
         self.waiting_count = 0
-        self.transfer_future = None
         self.job_future = None
         self.had_jobs = False
         self.queued_jobs = 0
@@ -2651,8 +2650,6 @@ class App:
         self.retry_button = ttk.Button(strip, text="重试失败", state="disabled", command=self.retry_jobs)
         self.retry_button.pack(side="right")
         self.cancel_joins = ttk.Button(strip, text="撤回失败拼接", command=self.cancel_failed_joins)
-        self.transfer_button = ttk.Button(strip, text="转给我处理", state="disabled", command=self.transfer)
-        self.transfer_button.pack(side="right", padx=(0, 8))
         self.job_label = ttk.Label(strip, textvariable=self.job_text, width=1, anchor="w")
         self.job_label.pack(side="left", fill="x", expand=True)
         self.tabs.pack(fill="both", expand=True)
@@ -2769,15 +2766,6 @@ class App:
                 return history.count(db, "inbox"), job_counts(db), precheck.waiting(db)
         self.job_future = self.review.pool.submit(read)
 
-    def transfer(self):
-        if self.closing or self.transfer_future or not self.waiting_count:
-            return
-        self.transfer_button.configure(state="disabled")
-        def move():
-            with self.workspace.use() as db:
-                return precheck.release(db)
-        self.transfer_future = self.review.pool.submit(move)
-
     def begin_stop(self):
         # 先停扫描并等前台最后一次确认入库，再排空持久队列。不接管未确认的待办。
         self.stopping = "saving"
@@ -2835,13 +2823,6 @@ class App:
         if self.bridge and self.bridge.last_error and not self.bridge_warning:
             self.bridge_warning = "  ·  AI 连接失败，可手动处理"
             self.job_changed.set()
-        if self.transfer_future and self.transfer_future.done():
-            future, self.transfer_future = self.transfer_future, None
-            try:
-                future.result()
-            except Exception as exc:
-                messagebox.showerror("漫画校正", f"转入待处理失败，{exc}", parent=self.root)
-            self.job_changed.set()
         if self.job_future and self.job_future.done():
             future, self.job_future = self.job_future, None
             try:
@@ -2870,8 +2851,6 @@ class App:
     def show_pending(self, pending, waiting=None):
         if waiting is not None:
             self.waiting_count = waiting
-        allow = self.waiting_count and not self.closing and not self.transfer_future
-        self.transfer_button.configure(state="normal" if allow else "disabled")
         counts = f"待处理 {pending}  ·  其中等 AI 复核 {self.waiting_count}"
         self.tabs.tab(self.history_tab, text=f"  修改记录  ·  {counts}{self.bridge_warning}  ")
         self.run.update_counts(pending, self.waiting_count)
@@ -2909,7 +2888,6 @@ class App:
         self.root.after_cancel(self.job_poll)
         self.retry_button.configure(state="disabled")
         self.cancel_joins.configure(state="disabled")
-        self.transfer_button.configure(state="disabled")
         self.job_text.set("正在保存进度并完成当前写回，其余操作下次打开时继续")
         if self.run.busy:
             self.run.request_stop()
@@ -2922,7 +2900,6 @@ class App:
                 or (self.review.order_future and not self.review.order_future.done())
                 or not self.restore.done()
                 or (self.bridge and self.bridge.is_alive())
-                or (self.transfer_future and not self.transfer_future.done())
                 or self.worker.is_alive() or (self.job_future and not self.job_future.done())):
             self.root.title("正在保存进度，完成后自动关闭")
             self.root.after(100, self.wait_for_close)
