@@ -172,7 +172,8 @@ class TrimJobsTest(TestCase):
                     jobs.enqueue_trim(db, row["id"], dict(spec, trim=trim))
             jobs.enqueue_trim(db, row["id"], dict(spec, trim=[5, 6]))
             self.drain(db, fail=True)
-            self.assertEqual(jobs.cancel_failed_joins(db), 1)
+            failed, = jobs.failed_joins(db)
+            self.assertEqual(jobs.cancel_failed_join(db, failed["id"]), 1)
             self.assertEqual(row["current_sha"], digest(self.book))
             self.assertEqual(history.records(db, "joined"), [row])
 
@@ -195,7 +196,9 @@ class TrimJobsTest(TestCase):
             with patch.object(db, "finish", side_effect=OSError("模拟替换后中断")):
                 self.drain(db, fail=True)
             self.assertIsNotNone(db.pending(self.book))
-            self.assertEqual(jobs.cancel_failed_joins(db), 0)
+            job_id = db.conn.execute("SELECT id FROM repair_queue LIMIT 1").fetchone()[0]
+            self.assertFalse(jobs.failed_joins(db))
+            self.assertEqual(jobs.cancel_failed_join(db, job_id), 0)
             saved = stamp(self.book)
         with self.workspace.use() as db:
             self.assertEqual(jobs.retry(db), 1)

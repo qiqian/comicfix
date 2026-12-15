@@ -146,7 +146,9 @@ def _queue_pair(db, edit_id, row, join_spec):
             (edit_id,path_key,path,name,angle,created_at,accept_after,partner,join_info)
             VALUES(?,?,?,?,0,?,1,?,?)""",
             (edit_id, pk, row["path"], row["name"], now(), partner, json.dumps(join_spec, ensure_ascii=False)))
-        db.conn.execute("""UPDATE questions SET precheck='manual',review_token=NULL,review_until=0,review_sending=0
+        # 排队期间由 repair_queue 屏蔽两页及关联配对。保留原复核状态，撤回后自动恢复，
+        # 但已在传输或判断中的旧令牌不能再次生效。
+        db.conn.execute("""UPDATE questions SET review_token=NULL,review_until=0,review_sending=0
                            WHERE path_key=? AND (name IN (?,?) OR pair_anchor IN (?,?) OR partner IN (?,?))""",
                         (pk, *names, *names, *names))
         return saved.lastrowid
@@ -176,13 +178,17 @@ _CAN_CANCEL = """join_info IS NOT NULL AND error IS NOT NULL AND NOT EXISTS (
 
 @serialized
 def failed_joins(db):
-    return db.conn.execute(f"SELECT count(*) FROM repair_queue WHERE {_CAN_CANCEL}").fetchone()[0]
+    return db.conn.execute(f"""SELECT id,path,name,partner,error FROM repair_queue
+                               WHERE {_CAN_CANCEL} ORDER BY id""").fetchall()
 
 
 @serialized
-def cancel_failed_joins(db):
+def cancel_failed_join(db, job_id):
+    """只释放指定任务。重新排队、已完成或出现暂存事务时不做修改。"""
+    if type(job_id) is not int or not 0 < job_id < 2**63:
+        raise ValueError("请选择一项失败的拼接或去白边任务")
     with db.conn:
-        return db.conn.execute(f"DELETE FROM repair_queue WHERE {_CAN_CANCEL}").rowcount
+        return db.conn.execute(f"DELETE FROM repair_queue WHERE id=? AND {_CAN_CANCEL}", (job_id,)).rowcount
 
 
 @serialized

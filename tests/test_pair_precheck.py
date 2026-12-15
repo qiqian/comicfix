@@ -364,6 +364,25 @@ class PairPrecheckTest(unittest.TestCase):
         self.assertEqual(self.submit(fresh, pair_clear=True)["stale"], 1)
         self.assertEqual(self.call("status")["inbox"], 0)
 
+    def test_cancel_failed_pair_reclaims_with_new_token_only(self):
+        self.publish(review={"a.png": {}, "b.png": {}})
+        old, = self.call("next")["items"]
+        self.call("received", tokens=[old["token"]])
+        pair, = history.records(self.db, "inbox")
+        job = jobs.enqueue_join(self.db, pair["id"], dict(
+            names=pair["pair"]["names"], angles=[0, 0], vertical=False, stamp=stamp(self.book)))
+        self.assertEqual(self.call("status")["in_flight"], 0)
+        self.assertFalse(self.call("next")["items"])
+        self.assertEqual(jobs.cancel_failed_join(self.db, job), 0)
+        jobs._fail(self.db, [{"id": job}], "模拟失败")
+        self.assertEqual(jobs.cancel_failed_join(self.db, job), 1)
+        self.assertEqual(self.call("status")["pending"], 1)
+        self.assertEqual(self.submit(old, pair_clear=True)["stale"], 1)
+        fresh, = self.call("next")["items"]
+        self.assertNotEqual(old["token"], fresh["token"])
+        self.assertEqual(self.submit(fresh, pair_clear=True)["submitted"], 1)
+        self.assertEqual(self.book.read_bytes(), self.original)
+
     def test_expiry_during_delivery_returns_retry_without_image(self):
         self.publish()
         render = precheck._pair_thumbnail

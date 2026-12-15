@@ -243,6 +243,51 @@ class JoinTest(TestCase):
             self.assertEqual(stamp(self.book), written)
             self.check_originals(history.records(db, "joined")[0])
 
+    def test_cancel_one_failure_preserves_other_book_and_original_stages(self):
+        other = self.book.with_name("另一本.cbz")
+        other.write_bytes(self.book.read_bytes())
+        with self.workspace.use() as db:
+            scan = precheck._status(db, self.workspace)["scan_id"]
+            items = precheck._next(db, self.workspace, self.root, scan, 5)["items"]
+            tokens = dict(db.conn.execute("SELECT name,review_token FROM questions"))
+            self.assertEqual(len(items), 5)
+            precheck._submit(db, self.workspace, self.root, scan, [
+                dict(token=tokens["10.png"], decision="right", layout="panels",
+                     join="none", reason="原来的转向建议")])
+            first = jobs.enqueue_join(db, self.ids["1.png"], self.spec("1.png", "10.png"))
+            self.drain(db)
+            selected, = jobs.failed_joins(db)
+            self.assertEqual(selected["id"], first)
+            self.engine(db).process(other, apply=True)
+            second = jobs.enqueue_neighbor_join(db, other, "1.png",
+                         dict(self.spec("1.png", "10.png"), stamp=stamp(other)))
+            self.drain(db)
+            self.assertEqual([r["id"] for r in jobs.failed_joins(db)], [first, second])
+            self.assertEqual(precheck.waiting(db), 6)
+        # 重开后仍按原任务 ID 撤回，另一本书的同名页保持排队。
+        with self.workspace.use() as db:
+            for invalid in (None, True, 0, -1, "1"):
+                with self.assertRaises(ValueError):
+                    jobs.cancel_failed_join(db, invalid)
+            self.assertEqual(jobs.cancel_failed_join(db, first), 1)
+            self.assertEqual(jobs.cancel_failed_join(db, first), 0)
+            remaining, = jobs.failed_joins(db)
+            self.assertEqual(remaining["id"], second)
+            self.assertEqual(precheck.waiting(db), 7)
+            rows = {r["name"]: r for r in history.records(db, "inbox") if r["path"] == str(self.book)}
+            self.assertEqual(rows["1.png"]["review_stage"], "waiting")
+            self.assertEqual(rows["10.png"]["review_stage"], "manual")
+            self.assertEqual(rows["10.png"]["review_reason"], "原来的转向建议")
+            self.assertEqual(rows["10.png"]["suggestion"], 90)
+            stale = precheck._submit(db, self.workspace, self.root, scan, [
+                dict(token=tokens["1.png"], decision="manual", reason="迟到的判断")])
+            self.assertEqual(stale["stale"], 1)
+            self.assertEqual(jobs.retry(db), 1)
+            self.assertEqual(jobs.cancel_failed_join(db, second), 0)
+            self.assertEqual(jobs.status(db)[:2], (1, 0))
+        self.assertEqual(digest(self.book), self.original)
+        self.assertEqual(digest(other), self.original)
+
     def test_shifted_join_rejects_invalid_or_stale_request(self):
         with self.workspace.use() as db:
             for path, center, spec in ((self.book, "11.png", self.spec()),
@@ -253,8 +298,9 @@ class JoinTest(TestCase):
             self.assertEqual(jobs.status(db), (0, 0, ""))
             jobs.enqueue_neighbor_join(db, self.book, "1.png", self.spec("1.png", "10.png"))
             self.drain(db)
-            self.assertEqual(jobs.failed_joins(db), 1)
-            self.assertEqual(jobs.cancel_failed_joins(db), 1)
+            self.assertEqual(len(jobs.failed_joins(db)), 1)
+            failed, = jobs.failed_joins(db)
+            self.assertEqual(jobs.cancel_failed_join(db, failed["id"]), 1)
             self.assertEqual(digest(self.book), self.original)
             self.assertEqual(history.count(db, "inbox"), 5)
 
@@ -318,14 +364,15 @@ class JoinTest(TestCase):
             jobs.enqueue_join(db, self.ids["1.png"], self.spec("1.png", "10.png"))
             self.drain(db)
             self.assertEqual(digest(self.book), self.original)
-            self.assertEqual(jobs.failed_joins(db), 1)
-            self.assertEqual(jobs.cancel_failed_joins(db), 1)
+            self.assertEqual(len(jobs.failed_joins(db)), 1)
+            failed, = jobs.failed_joins(db)
+            self.assertEqual(jobs.cancel_failed_join(db, failed["id"]), 1)
             self.assertEqual(history.count(db, "inbox"), 5)
             jobs.enqueue_join(db, self.ids["2.png"], self.spec())
             self.book.write_bytes(b"external replacement")
             self.drain(db)
             self.assertEqual(self.book.read_bytes(), b"external replacement")
-            self.assertEqual(jobs.failed_joins(db), 1)
+            self.assertEqual(len(jobs.failed_joins(db)), 1)
 
     def test_resume_after_replace(self):
         with self.workspace.use() as db:
@@ -334,7 +381,9 @@ class JoinTest(TestCase):
                 self.drain(db)
             self.assertIsNotNone(db.pending(self.book))
             saved = digest(self.book), stamp(self.book)
-            self.assertEqual(jobs.cancel_failed_joins(db), 0)
+            job_id = db.conn.execute("SELECT id FROM repair_queue LIMIT 1").fetchone()[0]
+            self.assertFalse(jobs.failed_joins(db))
+            self.assertEqual(jobs.cancel_failed_join(db, job_id), 0)
             self.assertEqual(jobs.retry(db), 1)
             with patch.object(history, "_join", side_effect=AssertionError("不能二次写回")):
                 self.drain(db)

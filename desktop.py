@@ -2649,7 +2649,17 @@ class App:
         self.job_text = tk.StringVar(value="正在读取后台写回队列…")
         self.retry_button = ttk.Button(strip, text="重试失败", state="disabled", command=self.retry_jobs)
         self.retry_button.pack(side="right")
-        self.cancel_joins = ttk.Button(strip, text="撤回失败拼接", command=self.cancel_failed_joins)
+        self.failed_tasks = {}
+        self.cancel_notice = ""
+        self.stop_queue_error = None
+        self.failure_bar = ttk.Frame(root, padding=(14, 3))
+        ttk.Label(self.failure_bar, text="失败任务").pack(side="left")
+        self.cancel_joins = ttk.Button(self.failure_bar, text="撤回所选任务", state="disabled",
+                                       command=self.cancel_failed_join)
+        self.cancel_joins.pack(side="right")
+        self.failed_choice = ttk.Combobox(self.failure_bar, state="readonly", width=1)
+        self.failed_choice.pack(side="left", fill="x", expand=True, padx=8)
+        self.failed_choice.bind("<<ComboboxSelected>>", self.update_cancel_button)
         self.job_label = ttk.Label(strip, textvariable=self.job_text, width=1, anchor="w")
         self.job_label.pack(side="left", fill="x", expand=True)
         self.tabs.pack(fill="both", expand=True)
@@ -2705,24 +2715,45 @@ class App:
         self.job_text.set(f"无法处理后台队列，{error}")
         self.retry_button.configure(state="disabled" if self.stopping else "normal")
 
+    def show_failed_tasks(self, rows):
+        tasks = {}
+        for row in rows:
+            pages = (f"拼接  {row['name']}  +  {row['partner']}" if row["partner"] is not None
+                     else f"去白边  {row['name']}")
+            label = f"#{row['id']}  ·  {Path(row['path']).name}  ·  {pages}  ·  {row['path']}"
+            tasks[label] = row
+        if tasks == self.failed_tasks:
+            self.update_cancel_button()
+            return
+        selected = self.failed_choice.get()
+        self.failed_tasks = tasks
+        self.failed_choice.configure(values=list(tasks))
+        self.failed_choice.set(selected if selected in tasks else "请选择要撤回的任务")
+        if tasks:
+            self.failure_bar.pack(side="bottom", fill="x", before=self.tabs)
+        else:
+            self.failure_bar.pack_forget()
+        self.update_cancel_button()
+
+    def update_cancel_button(self, event=None):
+        enabled = (not self.closing and not self.stopping and not self.job_future
+                   and self.failed_choice.get() in self.failed_tasks)
+        self.cancel_joins.configure(state="normal" if enabled else "disabled")
+
     def show_jobs(self, status):
         queued, failed, error, cancellable, deferred = status
         changed = bool(self.queued_jobs) != bool(queued)
         self.queued_jobs = queued
         if changed:
             self.run.refresh()
-        if cancellable:
-            self.cancel_joins.configure(state="disabled" if self.stopping else "normal",
-                                        text=f"撤回失败拼接 ({cancellable})")
-            self.cancel_joins.pack(side="right", padx=(0, 8), before=self.retry_button)
-        else:
-            self.cancel_joins.pack_forget()
+        self.show_failed_tasks(cancellable)
         if self.worker.last_error:
             self.show_job_error(self.worker.last_error)
             return
         self.retry_button.configure(state="normal" if failed and not self.stopping else "disabled")
         self.job_label.configure(foreground=theme.ERROR if failed else theme.ACCENT)
         if queued or failed:
+            self.cancel_notice = ""
             self.had_jobs = True
             text = f"后台写回  ·  剩余 {queued} 项"
             if deferred and not self.stopping:
@@ -2733,6 +2764,8 @@ class App:
                 text += "  ·  正在完成已确认的操作"
             elif not deferred:
                 text += "  ·  操作已保存，关闭后下次打开会继续"
+        elif self.cancel_notice:
+            text = self.cancel_notice
         elif self.had_jobs:
             text = "后台写回完成  ·  可在“修改记录”查看结果"
         else:
@@ -2748,22 +2781,37 @@ class App:
             return
         self.read_jobs(retry=True)
 
-    def cancel_failed_joins(self):
-        if self.closing or self.stopping or self.job_future:
+    def cancel_failed_join(self):
+        label = self.failed_choice.get()
+        task = self.failed_tasks.get(label)
+        if task is None or self.closing or self.stopping or self.job_future:
+            return
+        if not messagebox.askyesno("撤回所选任务", f"只撤回以下任务？\n\n{label}\n\n其他任务保持不变。",
+                                   parent=self.root, default=messagebox.NO):
+            return
+        # 确认框打开期间后台可能刷新列表，绝不按列表下标改选其他任务。
+        if self.closing or self.stopping:
+            return
+        if self.job_future or self.failed_choice.get() != label or self.failed_tasks.get(label) != task:
+            messagebox.showinfo("撤回所选任务", "任务列表正在更新或选择已变化，请重新确认。", parent=self.root)
             return
         self.cancel_joins.configure(state="disabled")
-        self.read_jobs(cancel=True)
+        self.read_jobs(cancel_id=task["id"])
 
-    def read_jobs(self, retry=False, cancel=False):
+    def read_jobs(self, retry=False, cancel_id=None):
         def read():
             with self.workspace.use() as db, db.guard:
-                if cancel:
-                    jobs.cancel_failed_joins(db)
+                notice = ""
+                if cancel_id is not None:
+                    if jobs.cancel_failed_join(db, cancel_id):
+                        notice = f"已撤回任务 #{cancel_id}，原书未改动"
+                    else:
+                        notice = f"任务 #{cancel_id} 状态已变化，未撤回"
                 elif retry:
                     jobs.retry(db)
                     self.worker.last_error = ""
                     self.worker.wake()
-                return history.count(db, "inbox"), job_counts(db), precheck.waiting(db)
+                return history.count(db, "inbox"), job_counts(db), precheck.waiting(db), notice
         self.job_future = self.review.pool.submit(read)
 
     def begin_stop(self):
@@ -2826,7 +2874,7 @@ class App:
         if self.job_future and self.job_future.done():
             future, self.job_future = self.job_future, None
             try:
-                pending, status, waiting = future.result()
+                pending, status, waiting, notice = future.result()
             except Exception as exc:
                 if self.stopping == "checking":
                     self.finish_stop("无法确认后台写回结果，请重试")
@@ -2838,7 +2886,15 @@ class App:
                              f"还有 {queued + failed} 项未写回，其中 {failed} 项失败，操作已保存，请重试"
                              if queued or failed else "")
                     self.finish_stop(issue)
+                    self.stop_queue_error = issue if issue and self.run.phase == issue else None
+                if notice:
+                    self.cancel_notice = notice
+                    if self.stop_queue_error and self.run.phase == self.stop_queue_error:
+                        self.run.phase = f"{notice}  ·  仍有 {sum(status[:2])} 项未写回"
+                        self.stop_queue_error = self.run.phase if any(status[:2]) else None
                 self.show_jobs(status)
+                if notice and any(status[:2]):
+                    self.job_text.set(f"{notice}  ·  {self.job_text.get()}")
                 self.show_pending(pending, waiting)
                 self.review.refresh_live()
         if self.stopping and not self.job_future:

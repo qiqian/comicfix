@@ -105,11 +105,25 @@ class JoinBatch(TestCase):
         with self.workspace.use() as db:
             self.queue(db, invalid=True)
             self.drain(db)
-            self.assertEqual(jobs.failed_joins(db), 2)
+            self.assertEqual(len(jobs.failed_joins(db)), 2)
             self.assertIn("3.png", jobs.status(db)[2])
             self.assertEqual(history.count(db, "joined"), 0)
             self.assertEqual(self.original, digest(self.path))
             self.assertIsNone(db.pending(self.path))
+
+    def test_cancel_only_second_failed_join_in_same_book(self):
+        self.workspace.precheck = True
+        with self.workspace.use() as db:
+            self.queue(db, invalid=True)
+            self.drain(db)
+            first, second = jobs.failed_joins(db)
+            self.assertEqual(jobs.cancel_failed_join(db, second["id"]), 1)
+            self.assertEqual(jobs.failed_joins(db), [first])
+            self.assertEqual(history.count(db, "kept"), 1)
+            self.assertEqual(jobs.cancel_failed_join(db, first["id"]), 1)
+            self.assertEqual(history.count(db, "kept"), 1)
+            self.assertEqual({r["review_stage"] for r in history.records(db, "inbox")}, {"waiting"})
+            self.assertEqual(digest(self.path), self.original)
 
     def test_resume_before_replace(self):
         with self.workspace.use() as db:
@@ -129,7 +143,9 @@ class JoinBatch(TestCase):
             with patch.object(db, "finish", side_effect=OSError("模拟替换后中断")):
                 self.drain(db)
             self.assertEqual(digest(self.path), db.pending(self.path)["expected"])
-            self.assertEqual(jobs.cancel_failed_joins(db), 0)
+            job_id = db.conn.execute("SELECT id FROM repair_queue LIMIT 1").fetchone()[0]
+            self.assertFalse(jobs.failed_joins(db))
+            self.assertEqual(jobs.cancel_failed_join(db, job_id), 0)
         with self.workspace.use() as db:
             self.assertEqual(jobs.retry(db), 2)
             with patch.object(spread, "render_joins", side_effect=AssertionError("不能重复合成")):

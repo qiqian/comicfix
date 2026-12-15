@@ -651,10 +651,21 @@ def check(root, app_class):
                     window.confirm_button.invoke()
                     flush_confirmed()
                     assert "失败" in app.run.live.get()
-                    wait(lambda: app.cancel_joins.winfo_manager() and not app.job_future and not panel.busy)
+                    wait(lambda: app.failure_bar.winfo_manager() and not app.job_future and not panel.busy)
                     assert "模拟不支持拼接" in app.job_text.get()
-                    app.cancel_joins.invoke()
-                    wait(lambda: not app.cancel_joins.winfo_manager() and not panel.busy and panel.total == 3)
+                    assert app.cancel_joins.instate(["disabled"]) and app.failed_choice.current() == -1
+                    app.failed_choice.current(0)
+                    app.failed_choice.event_generate("<<ComboboxSelected>>")
+                    wait(lambda: app.cancel_joins.instate(["!disabled"]))
+                    with patch("tkinter.messagebox.askyesno", return_value=False) as confirm:
+                        app.cancel_joins.invoke()
+                        assert confirm.call_args.kwargs["default"] == "no"
+                        assert joined.name in confirm.call_args.args[1] and not app.job_future
+                        confirm.return_value = True
+                        app.cancel_joins.invoke()
+                    wait(lambda: not app.failure_bar.winfo_manager() and not panel.busy and panel.total == 3)
+                    assert "已撤回任务" in app.job_text.get() and "写回完成" not in app.job_text.get()
+                    assert "已撤回任务" in app.run.live.get() and "失败 1 项" not in app.run.live.get()
                     assert joined.read_bytes() == original_book
                 panel.table.selection_set(panel.table.get_children()[1])
                 wait(lambda: not panel.busy and panel.images and panel.current["name"] == "1.png")
