@@ -33,18 +33,21 @@ class NeighborPages:
     names: tuple[str | None, str, str | None]
     sizes: tuple[tuple[int, int] | None, tuple[int, int], tuple[int, int] | None]
     reserved: tuple[str, str, str] = ("", "", "")
+    turn_notes: tuple[str, str, str] = ("", "", "")
 
 
 def _body(z):
     pictures = set(_picture_names(z, _preview_members(z, ".epub")))
     # 同页内重复引用只算一张。未引用的封面、插图不能按文件名补入。
-    return tuple(page for page, _ in groupby(_spine(z, pictures, strict=True)))
+    hints = {}
+    pages = tuple(page for page, _ in groupby(_spine(z, pictures, strict=True, hints=hints)))
+    return pages, frozenset(name for name, angle in hints.items() if angle == 90)
 
 
 @lru_cache(maxsize=8)
 def _body_by_version(path, version):
     # 列表连续换页时复用已核验的书脊，避免每页重新解析整本 EPUB 的正文。
-    # 只缓存文件名，拼接、旋转写回改变版本后必须重新读取。
+    # 只缓存文件名及正文方向标记，拼接、旋转写回改变版本后必须重新读取。
     with ZipFile(path) as z:
         return _body(z)
 
@@ -112,10 +115,11 @@ def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False
         return None, None
     if type(max_side) is not int or max_side < 1:
         raise ValueError("预览最长边必须为正整数")
+    marked = ()
     with ZipFile(path) as z:
         if suffix == ".epub":
             try:
-                pages = _body_by_version(path, version) if version else _body(z)
+                pages, marked = _body_by_version(path, version) if version else _body(z)
                 pages, reserved, previews = _project_queue(pages, name, queue, version)
                 before, after = _adjacent(pages, name)
             except (ET.ParseError, ValueError, LookupError, AssertionError) as exc:
@@ -142,8 +146,11 @@ def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False
         with z.open(name) as fp, Image.open(fp, formats=FORMATS) as page:
             size = page.size[::-1] if page.getexif().get(ORIENTATION, 1) >= 5 else page.size
         names = (before, name, after)
+        sizes[name] = size
+        notes = tuple("书内标记右 90°" if n in marked and n not in reserved and sizes[n][0] < sizes[n][1]
+                      else "" for n in names)
         return NeighborPages(images, names, (sizes.get(before), size, sizes.get(after)),
-                             tuple(reserved.get(n, "") for n in names))
+                             tuple(reserved.get(n, "") for n in names), notes)
 
 
 def spread_preview(images, sizes, vertical, max_side=2200):

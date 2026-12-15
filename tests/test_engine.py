@@ -79,6 +79,27 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(analyze(path, None, earlier={"0.png", "1.png"}, **weak).changes,
                          {"3.png": 90})
 
+    def test_epub_sideways_spread_with_only_upright_glyphs_needs_review(self):
+        from comicfix import history
+        path = self.path.with_suffix(".epub")
+        with ZipFile(path, "w") as z:
+            z.writestr("mimetype", "application/epub+zip")
+            for i in range(6):
+                z.writestr(f"{i}.png", png((150, 115) if i == 1 else (110, 150)))
+                z.writestr(f"{i}.xhtml", f'<img src="{i}.png" kmoetag="rotate:{int(i != 2)}"/>')
+        glyphs = dict(kind="glyphs", angle=0, chars=0, lines=2, glyph=.89, read_at=90, visual_guess=90)
+        self.detector.side_effect = [
+            Decision(0, 0, .913, check=.918, lettering=glyphs) for _ in range(3)
+        ] + [Decision(0, 0, .913, check=.918, lettering=dict(glyphs, kind="short", chars=3)),
+             Decision(0, 0, .913, check=.58, lettering=glyphs),
+             Decision(0, 0, .913, check=.918, lettering=glyphs, document=(.82, .05, .06, .07))]
+        before = digest(path)
+        result = self.engine.process(path, apply=True)
+        self.assertEqual(result.report.changes, {})
+        self.assertEqual(digest(path), before)
+        row, = history.records(self.db, "inbox")
+        self.assertEqual((row["name"], row["guess"]), ("0.png", 90))
+
     def test_old_epub_reviews_upgrade_without_rechecking_corrected_pages(self):
         from comicfix import history
         from comicfix.ledger import key

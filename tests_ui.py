@@ -389,7 +389,7 @@ def check(root, app_class):
                         assert window.angles == [0, 0, 90] and "单页建议右 90°" in window.labels[2]
                         assert window.images[2].size == (20, 14)
                         window.rotate_buttons[0].invoke()
-                        assert not window.side_accept[0].winfo_manager()
+                        assert window.side_accept[0].winfo_manager() and window.side_accept[0].instate(["!disabled"])
                         button = window.side_accept[2]
                     assert button.winfo_manager() and button.instate(["!disabled"])
                     with app.workspace.use() as db:
@@ -554,7 +554,8 @@ def check(root, app_class):
                         assert window.pages.names[1] == f"{center:04}.png"
                         assert panel.current["id"] == anchor and panel.table.selection() == (str(anchor),)
                         assert window.shifted == (center != 85)
-                        assert window.accept.instate(["disabled" if window.shifted else "!disabled"])
+                        enabled = not window.shifted or window.angles[1]
+                        assert window.accept.instate(["!disabled" if enabled else "disabled"])
 
                     for i in range(3):
                         for _ in range(i+1):
@@ -563,7 +564,7 @@ def check(root, app_class):
                     move(1, 84)
                     assert window.pages.names == ("0083.png", "0084.png", "0085.png")
                     assert window.angles == [0, 90, 180]
-                    window.accept.invoke()
+                    assert window.accept["text"] == "接受转向"
                     window.rotate_buttons[1].invoke()
                     window.rotate_buttons[2].invoke()
                     assert window.angles == [0, 180, 270]

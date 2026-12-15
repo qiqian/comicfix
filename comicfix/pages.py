@@ -119,10 +119,17 @@ def _combine_hints(report, candidates, earlier=0):
     supporting = earlier + sum(d.angle == 90 for d in votes)
     consistent = supporting >= 2 and earlier + sum(d.guess == 90 for d in votes) >= .8 * (earlier + len(votes))
     for name, (d, (width, height)) in candidates.items():
-        # 文字已经确认原向时，旧标记不能让页面重新进入待复核或被转走。
         if d.lettering:
-            # 整图、多处字形或二次复读的对白、同卷方向及本页标记须一致。
             evidence = d.lettering
+            # 只有零散字形、没有读出文字时，原向票不能独自否决书内标记和两次视觉判断。
+            # 保留字形分歧供复核，即便同卷方向一致也不自动写回。
+            if (height > width >= 96 and evidence.get("kind") == "glyphs"
+                    and evidence.get("chars") == 0 and evidence.get("angle") == 0
+                    and evidence.get("visual_guess") == 90 and d.score >= .90 and (d.check or 0) >= .85
+                    and (not d.document or max(d.document[:3]) < .60)):
+                report.review[name] = dict(asdict(d), angle=0, guess=90, review=True, hint=90)
+                continue
+            # 整图、多处字形或二次复读的对白、同卷方向及本页标记须一致。
             matching_text = (
                 (evidence.get("kind") == "glyphs" and evidence.get("lines", 0) >= 2
                  and evidence.get("glyph", 0) >= .78) or

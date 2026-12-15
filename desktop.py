@@ -3,7 +3,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 import os
@@ -252,6 +252,9 @@ def history_task(workspace, mode, search, limit, action=None,
         elif action == "pair_turn":
             jobs.enqueue_pair_turn(db, turn_row, angle)
             wake()
+        elif action == "neighbor_turn":
+            jobs.enqueue_neighbor_turn(db, *neighbor, angle)
+            wake()
         elif action in ("repair", "confirm"):
             jobs.enqueue(db, edit_id, angle, accept_after=action == "confirm")
             wake()
@@ -343,20 +346,29 @@ def book_preview(pool, workspace, path, read, *args):
 def load_neighbors(workspace, path, name, signature):
     if stamp(path) != signature:
         raise ValueError("书已变更，请刷新后重新打开前后页")
-    # 在书锁内只短暂读取本书队列。解码相邻页期间不能占用登记库。
+    # 解码前一次取出本书的队列和方向记录。解码时窗口可能关闭，之后不能重新打开登记库。
     with workspace.use() as db, db.guard:
+        pk = key(path)
         queue = db.conn.execute("""
             SELECT q.name, q.partner, q.join_info, q.error,
                    CASE WHEN q.angle=0 THEN (360-e.total)%360 ELSE q.angle END AS delta
             FROM repair_queue q LEFT JOIN edits e ON e.id=q.edit_id WHERE q.path_key=?""",
-                                (key(path),)).fetchall()
+                                (pk,)).fetchall()
+        turns = dict(db.conn.execute("""
+            SELECT name, CASE WHEN confirmed_at IS NULL AND spread_edit IS NULL THEN suggestion ELSE 0 END
+            FROM questions WHERE path_key=? AND pair_info IS NULL
+            UNION ALL SELECT name,0 FROM edits WHERE path_key=? AND replaced_by IS NULL
+            """, (pk, pk)))
     options = {"version": signature} if path.suffix.lower() == ".epub" or queue else {}
     if queue:
         options["queue"] = queue
     pages = neighbors.read_neighbors(path, name, details=True, **options)
     if stamp(path) != signature:
         raise ValueError("书已变更，请刷新后重新打开前后页")
-    return pages
+    # 邻页仍按现书展示。已复核或改过的页不再提示可能过时的书内标记。
+    notes = tuple(note if n not in turns else f"单页建议{TURNS[turns[n]]}" if turns[n] else ""
+                  for n, note in zip(pages.names, pages.turn_notes))
+    return replace(pages, turn_notes=notes)
 
 
 def trim_result(trim, vertical, seam=None, *, label="接缝去白边"):
@@ -1159,7 +1171,7 @@ class InlinePages(PageComparison):
         self.pair_mode = False
         self.pair_turn = False
         self.hide_toggle = False
-        self.turn_side = None
+        self.turn_sides = ()
         self.layout_center()
         self.arrange(True)
         self.clear()
@@ -1185,7 +1197,7 @@ class InlinePages(PageComparison):
             self.accept.grid(row=3 if stacked else 1, column=0 if stacked else 1, columnspan=2 if stacked else 1,
                              sticky="ew", padx=1, pady=(4, 0))
         for i, button in self.side_accept.items():
-            show = i == self.turn_side
+            show = i in self.turn_sides
             self.rotate_buttons[i].grid_configure(columnspan=1 if show and not stacked else 2)
             if show:
                 button.grid(row=3 if stacked else 0, column=0 if stacked else 1, columnspan=2 if stacked else 1,
@@ -1341,10 +1353,8 @@ class InlinePages(PageComparison):
         self.preview(next(i for i in order if i != 1), pair["vertical"], order=order)
 
     def page_title(self, i):
-        if self.shifted:
-            if self.pages.names[i] == self.review.current["name"]:
-                return "待办页  ·  " + clockwise_label(self.angles[i])
-            return super().page_title(i)
+        if self.shifted and self.pages.names[i] == self.review.current["name"]:
+            return "待办页  ·  " + clockwise_label(self.angles[i])
         order = self.suggested_order()
         if i in order:
             row = self.review.current
@@ -1354,14 +1364,24 @@ class InlinePages(PageComparison):
             single = row.get("single_turns", {}).get(self.pages.names[i])
             hint = f"单页建议{TURNS[single]}" if single else f"拼接建议{side}侧 {TURNS[pair['angles'][k]]}"
             return f"{super().page_title(i)}  ·  {hint}"
-        if i != 1:
-            return super().page_title(i)
+        if i != 1 or self.shifted:
+            note = self.pages.turn_notes[i] if self.pages else ""
+            return super().page_title(i) + ("  ·  " + note if note else "")
         angle = self.review.display_angle()
         if not angle:
             return "当前页  ·  原向 0°" + ("（待判断）" if direction_check(self.review.current) else "")
         source = ("试转" if self.review.preview_delta else
                   "建议" if self.review.current["action"] == "question" else "已写回")
         return f"当前页  ·  {source} {clockwise_label(angle)}"
+
+    def can_confirm_neighbor(self, i):
+        if not self.pages or not self.images[i] or not self.angles[i] or self.reserved(i):
+            return False
+        row = self.review.current
+        name = self.pages.names[i]
+        if not name or name == row["name"]:
+            return False
+        return name != row.get("partner") or i in self.suggested_order()
 
     def update_controls(self):
         super().update_controls()
@@ -1371,13 +1391,13 @@ class InlinePages(PageComparison):
         pair_mode = bool(pair and not self.shifted)
         pair_turn = bool(pair_mode and self.angles[1])
         order = self.suggested_order()
-        turn_side = next((i for i in order if i != 1 and self.angles[i]), None)
+        turn_sides = tuple(i for i in (0, 2) if self.can_confirm_neighbor(i))
         check = join_check(row) if not self.shifted else ""
         hide_toggle = bool((check or (not self.shifted and direction_check(row)))
                            and not self.angles[1] and not self.review.initial_angle())
-        layout = pair_mode, pair_turn, turn_side, hide_toggle
-        if (self.pair_mode, self.pair_turn, self.turn_side, self.hide_toggle) != layout:
-            self.pair_mode, self.pair_turn, self.turn_side, self.hide_toggle = layout
+        layout = pair_mode, pair_turn, turn_sides, hide_toggle
+        if (self.pair_mode, self.pair_turn, self.turn_sides, self.hide_toggle) != layout:
+            self.pair_mode, self.pair_turn, self.turn_sides, self.hide_toggle = layout
             self.layout_center()
         axis = check_axis(check, self.angles[1])
         for (_, vertical), button in self.join_buttons.items():
@@ -1386,7 +1406,7 @@ class InlinePages(PageComparison):
             label = ("预览纵拼" if vertical else "预览横拼") if highlight else ("纵向拼接" if vertical else "横向拼接")
             button.configure(text=label, style="Primary.TButton" if highlight else "TButton")
         for i in (0, 2):
-            self.side_accept[i].configure(state="normal" if available and i == turn_side else "disabled")
+            self.side_accept[i].configure(state="normal" if available and i in turn_sides else "disabled")
             self.headers[i].configure(background=theme.TINT if i in order else theme.PANEL,
                                       foreground=theme.ACCENT if i in order else theme.TEXT)
         for direction, button in self.arrows.items():
@@ -1399,9 +1419,10 @@ class InlinePages(PageComparison):
         if row and Path(row.get("path", "")).suffix.lower() not in PACKAGES:
             for button in self.order_buttons.values():
                 button.configure(state="disabled")
-        action = "接受转向" if pair_turn else "接受" if self.shifted else single_action(row, self.angles[1])
+        action = "接受转向" if pair_turn or self.shifted else single_action(row, self.angles[1])
+        can_accept = available and self.can_confirm_neighbor(1) if self.shifted else active and (not pair or pair_turn)
         self.accept.configure(text=action, style="TButton" if check else "Primary.TButton",
-                              state="normal" if active and (not pair or pair_turn) else "disabled")
+                              state="normal" if can_accept else "disabled")
         self.dismiss_button.configure(state="normal" if active and pair else "disabled")
         self.suggested_button.configure(state="normal" if active and order and self.submit else "disabled")
         if pair_mode:
@@ -1425,13 +1446,12 @@ class InlinePages(PageComparison):
             self.review.turn(90)
         else:
             super().turn(index)
-            if self.review.current and self.review.current.get("pair"):
-                self.review.preview_labels()
             if self.shifted and self.pages.names[index] == self.review.current["name"]:
                 # 原待办在侧栏时也可试转，返回时保持同一画面。
                 review = self.review
                 review.preview_delta = (self.angles[index] + review.current["total"] - review.initial_angle()) % 360
                 review.images = review.images[0], self.images[index]
+            self.review.preview_labels()
 
     def toggle(self):
         if self.shifted:
@@ -1442,12 +1462,22 @@ class InlinePages(PageComparison):
         self.review.turn((target - angle) % 360)
 
     def accept_partner(self, i):
-        if (self.enabled and not self.move_future and self.spread is None and i in (0, 2)
-                and i in self.suggested_order() and self.angles[i]
-                and self.pages.names[i] == self.review.current["partner"]):
-            self.review.modify("pair_turn", self.angles[i], turn_name=self.pages.names[i])
+        review = self.review
+        if (not self.enabled or self.move_future or self.spread is not None or review.busy
+                or not self.can_confirm_neighbor(i)):
+            return
+        name = self.pages.names[i]
+        if i in self.suggested_order():
+            review.modify("pair_turn", self.angles[i], turn_name=name)
+        elif (review.table.selection() == (str(review.current["id"]),)
+              and review.preview_stamp == self.signature):
+            review.load("neighbor_turn", self.angles[i],
+                        neighbor=(Path(review.current["path"]), name, self.signature))
 
     def accept_page(self):
+        if self.shifted:
+            self.accept_partner(1)
+            return
         if (self.enabled and self.images[1] and self.spread is None and not self.shifted
                 and not self.move_future and not self.reserved(1)):
             # 角度相对现书。0° 时只登记接受，未写回的原图会归到「不操作」。
@@ -1961,8 +1991,7 @@ class Review:
                 pending = Path(row["name"]).name
                 text = ("中图已排队，可继续翻页或点「返回待办」。" if self.inline.reserved(1) else
                         "只提交预览中的两页，按 Esc 返回。" if self.inline.spread else
-                        "可与任一侧拼接。点「返回待办」查看配对建议。" if row.get("pair") else
-                        "可与任一侧拼接。单页确认请先点「返回待办」。")
+                        "试转后点该页的「接受转向」只提交这一页。点「返回待办」回到原页。")
                 self.notice.set(f"中图 {center}  ·  待办 {pending}  ·  {text}")
                 return
             if self.inline.spread is not None:
@@ -1973,7 +2002,7 @@ class Review:
                 dismiss = "返回列表" if self.deferred_list else "不拼接"
                 if self.inline.pages and not order:
                     text = "建议的两页已不相邻或暂时不能拼接，请核对后重新扫描本书。"
-                elif self.book_delta() or self.inline.turn_side is not None:
+                elif self.book_delta() or any(i in order for i in self.inline.turn_sides):
                     text = f"只改一页，点该页「接受转向」并取消配对。要合并，点「{preview}」按配对方向试拼。"
                     if len(row.get("single_turns", {})) == 2:
                         text += "另一页仍可单独确认。"
@@ -2011,6 +2040,8 @@ class Review:
                     text = "点「接受」只确认中间页。拼接请点相邻页下方的按钮，预览后再确认。"
                 else:
                     text = "散图只处理当前页。试转后点「接受」确认当前朝向。"
+            if not self.inline.spread and any(i not in self.inline.suggested_order() for i in self.inline.turn_sides):
+                text = "邻页试转未提交，点该页的「接受转向」只提交这一页。    " + text
         self.notice.set(f"{self.page_label}    {text}".strip())
 
     def accept_right(self):
@@ -2151,12 +2182,12 @@ class Review:
         query = self.query
         mode = MODES[self.mode.get()]
         inbox = mode == "inbox"
-        focus = edit if live or action == "trim" else None
+        focus = edit if live or action in ("trim", "neighbor_turn") else None
         # 当前条目消失后，按原书的正文位置续看。不沿用旧列表的下一条 ID，
         # 否则会越过刚从配对中恢复的方向建议，或在 AI 同时移除条目时跳页。
         anchor = self.current.get("inbox_key") if inbox and self.current and (action or live) else None
         # 去白边直接更新已有拼接记录，保留正在查看的列表及筛选。
-        writing = action in ("repair", "confirm", "join", "pair_turn")
+        writing = action in ("repair", "confirm", "join", "pair_turn", "neighbor_turn")
         turn_row = (history.focus_pair(self.current, turn_name or self.current["name"])
                     if action == "pair_turn" else None)
         rejected = self.current if action == "reopen_rejected" else None
@@ -2248,7 +2279,8 @@ class Review:
                          "basis", "join_info", "pair", "partner", "display_names")))
             keep = (same and not reload_sides and self.preview_stamp == rows[index_in_list].get("current_stamp")
                     and self.current.get("single_turns") == rows[index_in_list].get("single_turns"))
-            untouched = (neighbor and rows and self.current and self.current["name"] not in join_spec["names"]
+            untouched = (neighbor and rows and self.current
+                         and (action == "neighbor_turn" or self.current["name"] not in join_spec["names"])
                          and self.current["id"] == rows[index_in_list]["id"])
             trial = self.inline.snapshot() if self.inbox and (untouched or same and not keep and self.adjusting()) else None
             if not keep:

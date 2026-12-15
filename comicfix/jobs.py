@@ -55,19 +55,41 @@ def enqueue_pair_turn(db, preview, angle):
         if conn.execute("SELECT 1 FROM questions WHERE path_key=? AND ? IN (pair_anchor,partner)",
                         (pk, name)).fetchone():
             raise ValueError("此页已有新配对，请刷新")
-        current = conn.execute("""SELECT id FROM edits WHERE path_key=? AND name=?
-            AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""", (pk, name)).fetchone()
-        if current:
-            # 该页可能曾经转过。继续使用原修改链，增量角度相对现书。
-            edit_id = current["id"]
-        else:
-            # 拼接检测可独立命中，没有单页记录时为持久队列建立普通待办。
-            conn.execute("""INSERT OR IGNORE INTO questions
-                (path_key,name,guess,score,model,opened_at,priority,suggestion,precheck)
-                VALUES(?,?,?,1,'manual',?,1,?,'manual')""", (pk, name, angle, now(), angle))
-            edit_id = -conn.execute("SELECT id FROM questions WHERE path_key=? AND name=?",
-                                    (pk, name)).fetchone()["id"]
-        return _queue_rotation(db, edit_id, angle, True)
+        return _queue_page_turn(db, pk, name, angle)
+
+
+@serialized
+def enqueue_neighbor_turn(db, path, name, signature, angle):
+    """只确认预览中的一页，不能借邻页操作取消另一组配对。"""
+    if not name or type(angle) is not int or angle not in (90, 180, 270):
+        raise ValueError("请先试转要确认的页面")
+    with db.conn as conn:
+        row = history._neighbor_record(db, path, name)
+        if row["current_stamp"] != signature:
+            raise ValueError("书的版本已变化，请重新预览")
+        if db.pending(path):
+            raise ValueError("本书正在写回，请稍后再试")
+        pk = row["path_key"]
+        if conn.execute("SELECT 1 FROM questions WHERE path_key=? AND ? IN (pair_anchor,partner)",
+                        (pk, name)).fetchone():
+            raise ValueError("此页另有配对，请在待处理中打开该配对再确认转向")
+        return _queue_page_turn(db, pk, name, angle)
+
+
+def _queue_page_turn(db, pk, name, angle):
+    # 优先沿用已有修改链。没有独立记录的漏检页在同一事务中补建单页记录。
+    conn = db.conn
+    current = conn.execute("""SELECT id FROM edits WHERE path_key=? AND name=?
+        AND replaced_by IS NULL ORDER BY id DESC LIMIT 1""", (pk, name)).fetchone()
+    if current:
+        edit_id = current["id"]
+    else:
+        conn.execute("""INSERT OR IGNORE INTO questions
+            (path_key,name,guess,score,model,opened_at,priority,suggestion,precheck)
+            VALUES(?,?,?,1,'manual',?,1,?,'manual')""", (pk, name, angle, now(), angle))
+        edit_id = -conn.execute("SELECT id FROM questions WHERE path_key=? AND name=?",
+                                (pk, name)).fetchone()["id"]
+    return _queue_rotation(db, edit_id, angle, True)
 
 
 def _queue_rotation(db, edit_id, angle, accept_after):

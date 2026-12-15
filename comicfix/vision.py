@@ -38,6 +38,10 @@ def advice(detail):
             and detail.get("layout_hint") == guess):
         return True, guess
     if evidence:
+        if (detail.get("hint") == guess == evidence.get("visual_guess") == 90
+                and evidence.get("kind") == "glyphs" and evidence.get("chars") == 0
+                and evidence.get("angle") == 0):
+            return True, guess
         if (regular and evidence.get("kind") == "conflict" and evidence.get("visual_guess") == 0
                 and evidence.get("angle") in (90, 270) and max(doc[1:]) < .60):
             return False, 0

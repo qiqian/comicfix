@@ -1,6 +1,5 @@
 """只读预览。书内路径只在 ZIP 中查找，不访问外部资源。"""
 
-from html.parser import HTMLParser
 import math
 from pathlib import Path
 import re
@@ -9,7 +8,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from .epub import _target, check_epub
+from .epub import _Hints, _target, check_epub
 from .pages import MAX_ITEM, PACKAGES, PICTURES, _is_picture, _members
 from .rotation import prepare_image
 
@@ -26,24 +25,22 @@ _SPINE_BYTES = 32 * 1024**2
 _MARKUP = {".xhtml", ".xht", ".html", ".htm", ".svg", ".xml"}
 
 
-class _Images(HTMLParser):
+class _Images(_Hints):
     def __init__(self):
         super().__init__()
         self.links = []
-        self.has_base = False
 
     def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
         keys = {"img": ("src",), "image": ("href", "xlink:href"), "object": ("data",)}
         attrs = dict(attrs)
-        if tag == "base" or "xml:base" in attrs:
-            self.has_base = True
         for key in keys.get(tag.split(":")[-1], ()):
             if attrs.get(key):
                 self.links.append(attrs[key])
                 break
 
 
-def _spine(z: ZipFile, pictures: set[str], *, strict=False, metadata=None):
+def _spine(z: ZipFile, pictures: set[str], *, strict=False, metadata=None, hints=None):
     """按正文出现次序列图。保留跨页重复引用，方便相邻页查询识别歧义。"""
     remaining = _SPINE_BYTES
     documents_left = 4096
@@ -72,6 +69,11 @@ def _spine(z: ZipFile, pictures: set[str], *, strict=False, metadata=None):
         html.close()
         if html.has_base:
             raise ValueError("页面使用了自定义基址")
+        if hints is not None:
+            for src, angle in html.images:
+                target = _target(name, src)
+                if target in pictures and hints.setdefault(target, angle) != angle:
+                    hints[target] = None
         for link in html.links:
             target = _target(name, link)
             if not target:  # 不访问外部资源、跨出书根的链接或文内锚点

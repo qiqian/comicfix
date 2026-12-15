@@ -288,6 +288,30 @@ class JoinTest(TestCase):
         self.assertEqual(digest(self.book), self.original)
         self.assertEqual(digest(other), self.original)
 
+    def test_neighbor_turn_rejects_stale_preview_other_pair_and_duplicate(self):
+        from comicfix import pairscan
+        signature = stamp(self.book)
+        with self.workspace.use() as db:
+            pk = history.records(db, "inbox")[0]["path_key"]
+            with db.conn:
+                db.conn.execute("DELETE FROM questions WHERE name='12.png'")
+                pair = dict(first="1.png", second="2.png", names=["2.png", "1.png"],
+                            angles=[0, 0], vertical=False, score=.95, reason="试拼")
+                pairscan._activate(db, pk, [pair])
+            for name, version, angle in (("12.png", "stale", 90), ("12.png", signature, 0),
+                                         ("1.png", signature, 90), ("2.png", signature, 90)):
+                with self.assertRaises(ValueError):
+                    jobs.enqueue_neighbor_turn(db, self.book, name, version, angle)
+            self.assertFalse(db.conn.execute("SELECT 1 FROM questions WHERE name='12.png'").fetchone())
+            self.assertEqual(jobs.status(db), (0, 0, ""))
+            jobs.enqueue_neighbor_turn(db, self.book, "12.png", signature, 270)
+            with self.assertRaises(ValueError):
+                jobs.enqueue_neighbor_turn(db, self.book, "12.png", signature, 90)
+            self.assertEqual(jobs.status(db), (1, 0, ""))
+            self.assertEqual(self.batch(db)[0]["angle"], 270)
+            self.assertTrue(any(r["pair"] == pair for r in history.records(db, "inbox")))
+        self.assertEqual(digest(self.book), self.original)
+
     def test_shifted_join_rejects_invalid_or_stale_request(self):
         with self.workspace.use() as db:
             for path, center, spec in ((self.book, "11.png", self.spec()),

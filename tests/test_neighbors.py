@@ -77,7 +77,7 @@ class NeighborTests(unittest.TestCase):
                 <itemref idref="text"/><itemref idref="svg"/>{extra}</spine></package>""")
             z.writestr("OEBPS/text/doc.xhtml", """<html><body>
                 <img src="https://example.invalid/cover.png"/><img src="../../../outside.png"/>
-                <img src="../images/1%20p.png#one"/><img src="../images/1%20p.png#again"/>
+                <img src="../images/1%20p.png#one" kmoetag="rotate:1"/><img src="../images/1%20p.png#again"/>
                 <svg:image xlink:href="../images/25.png"/><object data="nested.svg"/>
                 </body></html>""")
             z.writestr("OEBPS/text/nested.svg", '<svg><image href="../images/10.png"/></svg>')
@@ -105,6 +105,7 @@ class NeighborTests(unittest.TestCase):
             for name, expected in (("1 p", (90, 25)), ("25", (1, 10))):
                 pair = read_neighbors(self.book, f"OEBPS/images/{name}.png", details=True, version="v1")
                 self.assertEqual(values(pair.images), expected)
+                self.assertEqual(pair.turn_notes[pair.names.index("OEBPS/images/1 p.png")], "书内标记右 90°")
             self.assertEqual(parse.call_count, 1)
             self.epub('<itemref idref="text"/>')
             with self.assertRaisesRegex(ValueError, "无法确定 EPUB 的相邻页"):

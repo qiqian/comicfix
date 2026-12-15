@@ -191,6 +191,57 @@ class DeferredUI(TestCase):
         self.assertEqual(panel.current["name"], "3.png")
         self.assertEqual(panel.total, 2)
 
+    def test_turn_missed_right_neighbor_preserves_center_and_left_trials(self):
+        panel, pages = self.app.review, self.pages
+        with self.app.workspace.use() as db, db.guard, db.conn:
+            db.conn.execute("DELETE FROM questions WHERE name='0.png'")
+            db.conn.execute("UPDATE questions SET suggestion=90 WHERE name IN ('1.png','2.png')")
+        panel.load()
+        self.wait(lambda: not panel.busy and pages.pages and pages.pages.names[1] == "1.png")
+        self.assertTrue(pages.rtl)
+        self.assertIn("单页建议右 90°", pages.labels[2])
+        self.assertEqual(pages.angles, [0, 90, 0])
+        pages.rotate_buttons[1].invoke()
+        pages.rotate_buttons[2].invoke()
+        pages.rotate_buttons[0].invoke()
+        self.assertTrue(all(btn.winfo_manager() for btn in pages.side_accept.values()))
+        right = pages.images[0].copy()
+        pages.side_accept[0].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and self.app.queued_jobs == 1)
+        self.assertEqual(panel.current["name"], "1.png")
+        self.assertEqual(panel.total, 4)
+        self.assertEqual(pages.angles, [0, 180, 90])
+        self.assertEqual(pages.images[0], right)
+        self.assertTrue(pages.reserved(0))
+        self.assertFalse(pages.side_accept[0].winfo_manager())
+        pages.side_accept[2].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and self.app.queued_jobs == 2)
+        self.assertEqual(panel.total, 3)
+        self.assertEqual(pages.angles, [0, 180, 0])
+        self.assertEqual(digest(self.book), self.original)
+        with self.app.workspace.use() as db, db.guard:
+            self.assertEqual(dict(db.conn.execute("SELECT name,angle FROM repair_queue")),
+                             {"0.png": 90, "2.png": 90})
+        for remaining in (2, 1, 0):
+            pages.accept.invoke()
+            self.wait(lambda: not panel.busy and panel.total == remaining and (not remaining or pages.pages))
+        self.wait(lambda: self.app.queued_jobs == 0 and digest(self.book) != self.original)
+        with ZipFile(self.book) as z, Image.open(BytesIO(z.read("0.png"))) as img:
+            self.assertEqual(img.convert("RGB"), right)
+
+    def test_accept_shifted_middle_turn_does_not_accept_original_task(self):
+        panel, pages = self.app.review, self.pages
+        pages.arrows[-1].invoke()
+        self.wait(lambda: not pages.move_future and pages.shifted)
+        self.assertTrue(pages.accept.instate(["disabled"]))
+        pages.rotate_buttons[1].invoke()
+        self.assertEqual(pages.accept["text"], "接受转向")
+        pages.accept.invoke()
+        self.wait(lambda: not panel.busy and pages.pages and self.app.queued_jobs == 1)
+        self.assertEqual(panel.current["name"], "0.png")
+        self.assertEqual(pages.reserved(2), "已排队旋转")
+        self.assertEqual(panel.total, 4)
+
     def test_noop_pairs_and_singles_share_one_list_and_reopen_separately(self):
         panel = self.app.review
         book = self.book.with_name("对照.cbz")
