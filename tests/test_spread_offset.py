@@ -134,6 +134,30 @@ class SpreadOffsetTests(TestCase):
             self.assertEqual(written.size, (588, 617))
             self.assert_restored(written, updated)
 
+    def test_joint_estimate_replaces_horizontal_suggestion_within_pixel_limit(self):
+        spec = self.book(pair())
+        # 两页 215×151，移动 19 后高 162；上限为 222×162 时最多加 7 像素间距。
+        for cap, gap, joint, expected in ((None, 3, (19, 7), (19, 7)), (222*162, 3, (19, 7), (19, 7)),
+                                          (222*162, 3, (19, 8), (0, 3)), (215*151, 0, (19, 0), (0, 0))):
+            with self.subTest(cap=cap, joint=joint), \
+                    patch.object(spread, "MAX_PIXELS", cap or spread.MAX_PIXELS), \
+                    patch.object(spread, "choose_alignment", return_value=(0, 0)), \
+                    patch.object(spread, "choose_spacing", return_value=([6, 5], gap)), \
+                    patch.object(spread, "choose_joint", return_value=joint) as choose:
+                preview, _, trim = spread.preview_join(self.src, spec)
+                self.assertEqual(choose.call_args.args[2:4], (trim, (0, gap)))
+                self.assertEqual((preview.info.get("offset", 0), preview.info.get("gap", 0)), expected)
+                if expected[1]:
+                    self.assertEqual(preview.info["spaced"].info.get("offset", 0), expected[0])
+
+    def test_joint_estimate_skips_fixed_offsets_vertical_black_and_sloped_seams(self):
+        for pages, vertical, extra in ((pair(), False, {"offset": 4}), (pair(True), True, {}),
+                                       (ruled_pair(8, black=True), False, {}), (complementary(), False, {})):
+            with self.subTest(vertical=vertical, extra=extra), \
+                    patch.object(spread, "choose_joint", return_value=(19, 7)) as choose:
+                spread.preview_join(self.src, dict(self.book(pages, vertical), **extra))
+                choose.assert_not_called()
+
     def test_pixel_limit_accounts_for_offset_before_gap(self):
         spec = self.book(pair())
         for cap, offset, gap_limit in ((215*151, 0, 0), (222*162, 19, 7)):

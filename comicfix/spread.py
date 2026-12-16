@@ -19,13 +19,14 @@ from PIL import Image
 from .pages import MAX_ITEM, PACKAGES, _members, _write_package
 from .rotation import MAX_PIXELS, _open, prepare_image
 from .seam_fit import MAX_OFFSET, choose_alignment, choose_spacing
+from .seam_joint import choose_joint
 from .seam_rim import black_edges, clear_rim, faded_edges
 from .viewer import _natural, _picture_names, _spine
 
 
 MAX_GAP = 96
 # 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
-SEAM_VERSION = "seam-3"
+SEAM_VERSION = "seam-4"
 _REQUIRED = {"names", "angles", "vertical", "stamp"}
 _OPTIONAL = {"trim", "gap", "gap_color", "offset", "tuning"}
 
@@ -550,6 +551,13 @@ def preview_join(path, spec, max_side=2200):
         suggested, gap = choose_spacing(images, vertical, trim, bands, black=black,
                                         max_gap=max(0, min(MAX_GAP, available)), offset=offset,
                                         fallback_gap=fallback_gap)
+        if not (bands or black or vertical or "offset" in spec):
+            # 联合估计只在有把握时改写，移动后仍须满足像素上限。
+            joint = choose_joint(images, vertical, trim, (offset, gap), max(0, min(MAX_GAP, available)))
+            if joint:
+                moved, _ = layout(sizes, [0, 0], vertical, base, offset=joint[0])
+                if moved[0]*moved[1] <= MAX_PIXELS and joint[1] <= MAX_PIXELS // moved[1-axis] - moved[axis]:
+                    offset, gap = joint
 
         def thumbnail(cuts, seam=(), **extra):
             # 逐一合成、缩小，窗口只同时保留当前组合的缩略图。
