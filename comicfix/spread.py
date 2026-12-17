@@ -28,7 +28,7 @@ MAX_GAP = 96
 # 手调位移上限（原图像素）。自动推荐只在 ±MAX_OFFSET 内搜索。
 MAX_SHIFT = 300
 # 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
-SEAM_VERSION = "seam-6"
+SEAM_VERSION = "seam-7"
 _REQUIRED = {"names", "angles", "vertical", "stamp"}
 _OPTIONAL = {"trim", "gap", "gap_color", "offset", "tuning"}
 

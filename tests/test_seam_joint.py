@@ -107,6 +107,22 @@ def slants(gap, slope, rows=(200, 520, 830, 1150), grain=70):
     return pages
 
 
+def blank_seam(shift, slopes, blank=10):
+    """几组斜率不同的跨缝直线，第二页下移 shift、间距 0，但第二页贴缝 blank 行是白纸（扫描歪斜留下的白边）。"""
+    y, x = np.ogrid[:1400, :120]
+    pages = []
+    for i in range(2):
+        depth = x if i else 119 - x
+        pos = depth + 1 if i else -depth
+        ink = np.zeros((1400, 120))
+        for row, slope in zip(range(120, 1300, 70), slopes * 40):
+            ink = np.maximum(ink, np.clip(2.1 - abs(y + i*shift - row - pos*slope), 0, 1))
+        if i:
+            ink = np.where(depth < blank, 0, ink)
+        pages.append(Image.fromarray(np.rint(235 - 200*ink).astype("uint8")).convert("RGB"))
+    return pages
+
+
 def estimate(pages, suggestion=(0, 0), max_gap=96, flipped=False):
     if flipped:
         # 纵拼：整体右转 90°，第一页在上。
@@ -191,6 +207,24 @@ class JointTests(TestCase):
         # 横贯两页的黑带错开二三十像素时，放宽间距后照样接得上，仍只改位移。
         for shift in (20, 30):
             self.assertEqual(estimate(banners([shift] * 4)), (shift, 0))
+
+    def test_lines_that_pin_the_gap_shift_across_blank_rows_at_the_seam(self):
+        # 第二页贴缝十行是白纸，浅层和贴缝的密集相关都看不到画面；几种斜率的线只在原间距同时接上，
+        # 加宽间距票数明显下降，间距已由线条定下，只改位移，位移大也不必放宽间距后仍接得上。
+        for slopes in ([.9, -.5, .3], [.6, -.6]):
+            for shift in (20, -25, 40):
+                with self.subTest(slopes=slopes, shift=shift):
+                    pages = blank_seam(shift, slopes)
+                    self.assertEqual(estimate(pages), (shift, 0))
+                    self.assertEqual(estimate(pages, flipped=True), (-shift, 0))
+                    # 只看各深度领先量时，浅层看不到画面、贴缝的密集相关印证不了，不改。
+                    with mock.patch.object(seam_joint, "_RIDGE_MARGIN", np.inf):
+                        self.assertIsNone(estimate(pages))
+        # 两侧内缘去掉过较宽的白边时同样只改位移。
+        white = np.full((1400, 10, 3), 235, "uint8")
+        first, second = (np.asarray(p) for p in blank_seam(20, [.9, -.5, .3]))
+        pages = [Image.fromarray(np.hstack(x)) for x in ((first, white), (white, second))]
+        self.assertEqual(seam_joint.choose_joint(pages, False, [10, 10], (0, 0), 96), (20, 0))
 
     def test_offset_only_fix_needs_adjacent_inner_edges(self):
         # 扫描留下一两像素白边照常改位移；去掉较宽的白边后两侧画面原本不相邻，不单独改位移。
