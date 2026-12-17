@@ -40,7 +40,12 @@ class SpreadOffsetTests(TestCase):
         self.assertEqual(spread.cross_layout(20, 27, 48), (72, 0, 45))
         self.assertEqual(spread.cross_layout(20, 27, -48), (71, 51, 0))
         spec = self.book(pair())
-        for bad in (-49, 49, True, 0.0, "2", None):
+        # 手调位移可超出自动搜索范围。
+        self.assertGreater(spread.MAX_SHIFT, spread.MAX_OFFSET)
+        for good in (66, -spread.MAX_SHIFT, spread.MAX_SHIFT):
+            spread.validate(dict(spec, offset=good))
+        self.assertEqual(spread.cross_layout(20, 27, 66), (90, 0, 63))
+        for bad in (-spread.MAX_SHIFT-1, spread.MAX_SHIFT+1, True, 0.0, "2", None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 spread.validate(dict(spec, offset=bad))
         first, _, legacy = spread.render_join(self.src, self.dst, spec)

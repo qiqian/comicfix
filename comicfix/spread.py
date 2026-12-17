@@ -25,6 +25,8 @@ from .viewer import _natural, _picture_names, _spine
 
 
 MAX_GAP = 96
+# 手调位移上限（原图像素）。自动推荐只在 ±MAX_OFFSET 内搜索。
+MAX_SHIFT = 300
 # 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
 SEAM_VERSION = "seam-4"
 _REQUIRED = {"names", "angles", "vertical", "stamp"}
@@ -36,8 +38,8 @@ def _check_gap(gap):
         raise ValueError("拼接间距无效")
 
 
-def _check_offset(offset):
-    if type(offset) is not int or abs(offset) > MAX_OFFSET:
+def _check_offset(offset, limit=MAX_SHIFT):
+    if type(offset) is not int or abs(offset) > limit:
         raise ValueError("拼接偏移量无效")
 
 
@@ -53,7 +55,7 @@ def _check_tuning(spec):
                 or type(item["auto"]) is not int or type(item["final"]) is not int
                 or (not item["manual"] and item["auto"] != item["final"])):
             raise ValueError("拼接微调数值或来源无效")
-    _check_offset(tuning["offset"]["auto"])
+    _check_offset(tuning["offset"]["auto"], MAX_OFFSET)
     spacing = tuning["spacing"]
     # 先去白边再加缝时裁量与间距并存，历史上还可能追加去白边。
     if (not -MAX_PIXELS <= spacing["auto"] <= MAX_GAP

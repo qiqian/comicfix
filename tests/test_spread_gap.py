@@ -69,6 +69,8 @@ class SpreadGapTests(TestCase):
         spec = dict(names=["1.png", "2.png"], angles=[0, 0], vertical=False, stamp="stamp",
                     trim=[1, 2], offset=2)
         spread.validate(dict(spec, tuning=tuning))
+        # 手调位移可超出自动搜索范围，自动值仍须在搜索范围内。
+        spread.validate(dict(spec, offset=66, tuning=dict(tuning, offset=dict(offset, final=66, manual=True))))
         for bad in (None, {}, dict(tuning, spacing=dict(spacing, manual=1)),
                     dict(tuning, spacing=dict(spacing, final=-4)), dict(tuning, spacing=dict(spacing, final=1)),
                     dict(tuning, offset=dict(offset, auto=1)), dict(tuning, offset=dict(offset, auto=False)),

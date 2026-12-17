@@ -699,8 +699,8 @@ class PageComparison:
         self.spacing_plus.configure(state="normal" if adjustable and self.spacing < spread.MAX_GAP else "disabled")
         movable = adjustable and self.can_offset
         self.offset_entry.configure(state="normal" if movable else "disabled")
-        self.offset_minus.configure(state="normal" if movable and self.offset > -spread.MAX_OFFSET else "disabled")
-        self.offset_plus.configure(state="normal" if movable and self.offset < spread.MAX_OFFSET else "disabled")
+        self.offset_minus.configure(state="normal" if movable and self.offset > -spread.MAX_SHIFT else "disabled")
+        self.offset_plus.configure(state="normal" if movable and self.offset < spread.MAX_SHIFT else "disabled")
         auto = self.spacing_choice is None and self.offset_choice is None and self.spacing_valid
         self.trim_auto.configure(state="normal" if adjustable and not auto else "disabled",
                                  style="Primary.TButton" if auto else "TButton")
@@ -954,10 +954,10 @@ class PageComparison:
             value = int(text)
         except ValueError:
             value = None
-        if value is None or abs(value) > spread.MAX_OFFSET:
+        if value is None or abs(value) > spread.MAX_SHIFT:
             self.spacing_valid = False
             self.confirm_button.configure(state="disabled")
-            self.trim_status.configure(text=f"偏移请输入 {-spread.MAX_OFFSET} 至 {spread.MAX_OFFSET}，0 居中",
+            self.trim_status.configure(text=f"偏移请输入 {-spread.MAX_SHIFT} 至 {spread.MAX_SHIFT}，0 居中",
                                        foreground=theme.AMBER)
             self.update_controls()
         else:
@@ -966,7 +966,7 @@ class PageComparison:
         return True
 
     def adjust_offset(self, step):
-        if self.enabled and self.spacing_views and self.can_offset and abs(self.offset + step) <= spread.MAX_OFFSET:
+        if self.enabled and self.spacing_views and self.can_offset and abs(self.offset + step) <= spread.MAX_SHIFT:
             self.offset_choice = self.offset + step
             self.apply_spacing()
 
