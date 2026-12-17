@@ -28,7 +28,7 @@ MAX_GAP = 96
 # 手调位移上限（原图像素）。自动推荐只在 ±MAX_OFFSET 内搜索。
 MAX_SHIFT = 300
 # 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
-SEAM_VERSION = "seam-5"
+SEAM_VERSION = "seam-6"
 _REQUIRED = {"names", "angles", "vertical", "stamp"}
 _OPTIONAL = {"trim", "gap", "gap_color", "offset", "tuning"}
 
@@ -125,6 +125,123 @@ def _ink_start(ink):
     return cut
 
 
+def _skip_specks(ink, cut, light, colored):
+    """白边里散落的尘点、污渍会让第一笔停在缝边。逐块判断，只越过孤立、浅淡、紧凑的污点
+    和贴着页端的扫描灰边，遇到像笔迹的墨块就停下。结果不小于 cut。"""
+    length = ink.shape[1]
+    # 页端几行常有扫描灰边贯穿整个白边，统计空白行时不计入。
+    rim = max(2, length // 300)
+    # 缝边很快就要出现几乎空白的纸，否则可能是画面本身而不是白边。
+    quiet = np.flatnonzero(np.count_nonzero(ink[:length // 60 + 1, rim:-rim], axis=1) <= rim)
+    if not quiet.size:
+        return cut
+    paper = int(quiet[0])
+    # 白纸之后第一笔所在行已有成片墨迹，前面没有要越过的污点。
+    if paper < cut and np.count_nonzero(ink[cut, rim:-rim]) >= .02 * length:
+        return cut
+    dense = np.flatnonzero(np.count_nonzero(ink[paper:, rim:-rim], axis=1) >= .02 * length)
+    if not dense.size:
+        return cut
+    stop = paper + int(dense[0])
+    gap = max(3, length // 300)
+    if stop - cut <= gap:
+        return cut
+
+    from scipy import ndimage
+    labels, count = ndimage.label(ink[:stop], structure=np.ones((3, 3)))
+    # 碎块太多通常是网点或纹理，不逐块判断。
+    if not count or count > 2000:
+        return cut
+    box = np.array([(d.start, d.stop, a.start, a.stop) for d, a in ndimage.find_objects(labels)])
+    flat = labels.ravel()
+
+    def total_of(values):
+        return np.bincount(flat, values.ravel(), count + 1)[1:]
+
+    area = np.bincount(flat, minlength=count + 1)[1:]
+    deep, along = box[:, 1] - box[:, 0], box[:, 3] - box[:, 2]
+    extent = np.maximum(deep, along)
+    span = min(5, 1 + length // 200)
+    big = max(span, length // 100)
+    dust = extent < span
+    # 污点是一团，细长的多半是线条。只有贴着缝边的浅条可以稍长，那是纸边的污渍。
+    shape = ~dust & (((extent <= big) & (deep <= 2 * along) & (along <= 4 * deep)
+                      & (area >= .25 * deep * along))
+                     | ((box[:, 0] == 0) & (deep < 2 * span) & (along <= 2 * big)))
+    # 印刷的页码、标点与画面一样黑，尘点和透印则明显更淡。极小的点不论深浅。
+    drawing = light[stop:stop + 2 * span][ink[stop:stop + 2 * span]]
+    black = np.percentile(drawing, 10) if drawing.size else 0
+    window = light[:stop]
+    dark = total_of(window <= black + 20) / area
+    tint = total_of(colored[:stop])
+    tiny = (extent <= length // 300) & (area <= (length // 400) ** 2)
+    faint = ((dark <= .12) | tiny) & (tint == 0)
+    page_rim = faint & (((box[:, 2] == 0) & (box[:, 3] <= rim))
+                        | ((box[:, 3] == length) & (box[:, 2] >= length - rim)))
+    # 网点、排线、雪花等成片出现。附近墨块多、不计微尘也多，或墨量大，就不算孤立。
+    centre = (box[:, 2] + box[:, 3]) / 2
+
+    def crowd(member):
+        order = np.sort(centre[member])
+        return (np.searchsorted(order, centre + 2 * big, "right")
+                - np.searchsorted(order, centre - 2 * big, "left") - member)
+
+    near, blobs = crowd(~page_rim), crowd(~page_rim & ~dust)
+    total = np.zeros((stop + 1, length + 1), np.int32)
+    total[1:, 1:] = ink[:stop].cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+    d0, d1 = np.maximum(box[:, 0] - big, 0), np.minimum(box[:, 1] + big, stop)
+    a0, a1 = np.maximum(box[:, 2] - big, 0), np.minimum(box[:, 3] + big, length)
+    cover = ((total[d1, a1] - total[d0, a1] - total[d1, a0] + total[d0, a0] - area)
+             / ((d1 - d0) * (a1 - a0)))
+    lone = (near <= 8) & (blobs <= 3) & (cover <= .15)
+    # 句号、0、6、8、9 这类带孔的笔画即使印得浅，也不是污点。
+    for i in np.flatnonzero(shape & faint & lone):
+        spot = labels[box[i, 0]:box[i, 1], box[i, 2]:box[i, 3]] == i + 1
+        filled = int(np.count_nonzero(ndimage.binary_fill_holes(spot)))
+        if filled - area[i] >= max(9, .15 * filled):
+            shape[i] = False
+    speck = shape & faint & lone
+    # 大小、深浅相近且沿缝对齐、向页内依次排开的几块像一行小字，都保留。
+    pick = np.flatnonzero(speck)
+    if 1 < pick.size <= 200:
+        lo, hi, size = box[pick, 2], box[pick, 3], along[pick]
+        mass, tone = area[pick], (total_of(window) / area)[pick]
+        larger = np.maximum(size[:, None], size)
+        smaller = np.minimum(size[:, None], size)
+        apart = (np.maximum(box[pick, 0][:, None], box[pick, 0])
+                 - np.minimum(box[pick, 1][:, None], box[pick, 1]))
+        row = ((np.minimum(hi[:, None], hi) - np.maximum(lo[:, None], lo) >= .5 * smaller)
+               & (smaller >= .5 * larger) & (apart <= larger)
+               & (np.minimum(mass[:, None], mass) >= .25 * np.maximum(mass[:, None], mass))
+               & (np.abs(tone[:, None] - tone) <= .15 * (np.median(light[0]) - black)))
+        np.fill_diagonal(row, False)
+        speck[pick[row.any(axis=1)]] = False
+    skip = page_rim | (dust & lone) | speck
+    # 伸到画面里的墨块是笔尖，不论大小都保留。
+    solid = ~skip | ((box[:, 1] == stop) & (extent >= 2) & ~page_rim)
+    start = int(box[solid, 0].min()) if solid.any() else stop
+    keep = np.r_[False, ~skip]
+    heavy = np.flatnonzero((ink[:stop] & keep[labels]).sum(axis=1) >= .02 * length)
+    if heavy.size:
+        start = min(start, int(heavy[0]))
+
+    # 紧挨切线外侧笔迹的污点可能是笔迹的一部分，连同它一起保留。
+    def beside(i):
+        a, b = max(0, box[i, 2] - big), box[i, 3] + big
+        other = ink[start:start + gap, a:b].copy()
+        own = labels[start:start + gap, a:b] == i + 1
+        other[:len(own)] &= ~own
+        return other.any()
+
+    while True:
+        hold = [i for i in np.flatnonzero(speck & (box[:, 0] < start) & (box[:, 1] > start - gap))
+                if beside(i)]
+        if not hold:
+            break
+        start = int(box[hold, 0].min())
+    return max(cut, start)
+
+
 def _scan_rims(light, rgb):
     """扫描仪有时在最外一行留下浅灰线。仅豁免从角点开始、紧邻白纸的单像素段。"""
     if light.shape[1] < 200:
@@ -186,10 +303,10 @@ def _jpeg_paper_end(light, tint, cut):
 
 
 def _paper_width(light, rgb, jpeg, rims):
-    """纸面亮度、色差分开估计，避免把浅色彩印当成低对比度的灰纸。"""
+    """纸面亮度、色差分开估计，避免把浅色彩印当成低对比度的灰纸。返回原有宽度和跳过污点后的宽度。"""
     paper = np.median(light[0])
     if paper < 224 or np.ptp(np.median(rgb[0], axis=0)) > 8:
-        return 0
+        return 0, 0
     red, green, blue = rgb.transpose(2, 0, 1)
     tint = np.maximum(np.maximum(red, green), blue) - np.minimum(np.minimum(red, green), blue)
     # 边缘亮度下分位数和色差的中位绝对偏差对零散尘点不敏感。
@@ -199,26 +316,33 @@ def _paper_width(light, rgb, jpeg, rims):
     ink = (light < paper - contrast) | (tint > saturation)
     for edge, length in rims.items():
         ink[:length, edge] = False
+
+    def settle(cut):
+        if jpeg and paper >= 248:
+            cut = _jpeg_paper_end(light, tint, cut)
+        if not cut:
+            return 0
+        clean = cut
+        if jpeg:
+            # JPEG 色度抽样可能把深色画面的颜色带进相邻亮纸像素。只放过位置吻合的窄色晕。
+            for edge in range(cut, min(cut+3, len(ink))):
+                dark = (light[edge] < paper - 48) & (tint[edge] > 48)
+                halo = (light[cut:edge] >= paper - 24) & (tint[cut:edge] <= 64) & dark
+                if dark.mean() >= .02 and np.all(~ink[cut:edge] | halo):
+                    cut, clean = edge, max(0, edge-2)
+                    break
+        # 连续偏离纸色通常是渐变画面，只有个别行偏离则可能是 JPEG 振铃。
+        shifted = ((np.abs(light[:clean].mean(axis=1) - paper) > contrast / 2) |
+                   (tint[:clean].mean(axis=1) > base + .7 * (saturation - base)))
+        if np.any(shifted[:-1] & shifted[1:]):
+            return 0
+        return cut
+
     cut = _ink_start(ink)
-    if jpeg and paper >= 248:
-        cut = _jpeg_paper_end(light, tint, cut)
-    if not cut:
-        return 0
-    clean = cut
-    if jpeg:
-        # JPEG 色度抽样可能把深色画面的颜色带进相邻亮纸像素。只放过位置吻合的窄色晕。
-        for edge in range(cut, min(cut+3, len(ink))):
-            dark = (light[edge] < paper - 48) & (tint[edge] > 48)
-            halo = (light[cut:edge] >= paper - 24) & (tint[cut:edge] <= 64) & dark
-            if dark.mean() >= .02 and np.all(~ink[cut:edge] | halo):
-                cut, clean = edge, max(0, edge-2)
-                break
-    # 连续偏离纸色通常是渐变画面，只有个别行偏离则可能是 JPEG 振铃。
-    shifted = ((np.abs(light[:clean].mean(axis=1) - paper) > contrast / 2) |
-               (tint[:clean].mean(axis=1) > base + .7 * (saturation - base)))
-    if np.any(shifted[:-1] & shifted[1:]):
-        return 0
-    return cut
+    plain = settle(cut)
+    wider = _skip_specks(ink, cut, light, tint > saturation)
+    # 跳过污点只能在原有结果上加宽，已确认的拼接重新核对时不会变窄。
+    return plain, max(plain, settle(wider)) if wider > cut else plain
 
 
 _MAX_BANDS = 16
@@ -228,7 +352,7 @@ _MAX_SLOPE = 16
 def _margin(page, vertical, first, limit):
     """测量直边，再逐行测量剩下的窄条白纸。没有发现可靠画面边界时不直切。"""
     if limit <= 0:
-        return 0, None
+        return 0, 0, None
     w, h = page.size
     end = min(limit + 5, h if vertical else w)
     if vertical:
@@ -244,15 +368,16 @@ def _margin(page, vertical, first, limit):
         light, rgb = light[::-1], rgb[::-1]
     jpeg = page.format == "JPEG" or "jfif" in page.info
     rims = _scan_rims(light, rgb)
-    cut = _paper_width(light, rgb, jpeg, rims)
+    cut, wider = _paper_width(light, rgb, jpeg, rims)
     if cut >= limit:
-        return (cut if cut == limit else 0), None
+        cut = cut if cut == limit else 0
+        return cut, cut, None
     # 斜边额外让出的部分比普通纸边更严格，不能包含画线、彩色或尘点。
     band = rgb[cut:min(limit, cut + _MAX_SLOPE)]
     blank = (band.min(axis=2) >= (239 if jpeg else 255)) & (np.ptp(band, axis=2) <= 8)
     for edge, length in rims.items():
         blank[:max(0, length - cut), edge] = True
-    return cut, np.logical_and.accumulate(blank, axis=0).sum(axis=0)
+    return cut, (wider if wider < limit else cut), np.logical_and.accumulate(blank, axis=0).sum(axis=0)
 
 
 def _sloped_seam(left, right):
@@ -288,16 +413,24 @@ def _sloped_seam(left, right):
     return extra, bands
 
 
-def _plan(pages, vertical, previous=(0, 0)):
-    result, runs = [], []
+def _measure_edges(pages, vertical, previous=(0, 0)):
+    """返回原有裁量、斜缝，以及跳过白边污点后的直切量。"""
+    result, wider, runs = [], [], []
     for i, (page, old) in enumerate(zip(pages, previous)):
         limit = _limit(page.size[int(vertical)] + old) - old
-        amount, remaining = _margin(page, vertical, i == 0, limit)
+        amount, more, remaining = _margin(page, vertical, i == 0, limit)
         result.append(old + amount)
+        wider.append(old + more)
         runs.append(remaining)
     extra, bands = _sloped_seam(*runs) if all(result) else (0, [])
     result[1] += extra
-    return result, bands
+    return result, bands, wider
+
+
+def _plan(pages, vertical, previous=(0, 0)):
+    # 斜缝只按原有直边判断，跳过污点不改变斜缝裁量。
+    result, bands, wider = _measure_edges(pages, vertical, previous)
+    return (result, bands) if bands else (wider, bands)
 
 
 def _detect(pages, vertical, previous=(0, 0)):
@@ -306,7 +439,7 @@ def _detect(pages, vertical, previous=(0, 0)):
 
 def _join_edges(pages, vertical):
     """取可裁上限，沿用旧白边优先级，已入队的斜边参数不会改变。"""
-    trim, bands = _plan(pages, vertical)
+    trim, bands, wider = _measure_edges(pages, vertical)
     if bands:
         return trim, bands, False
     least = 0
@@ -318,7 +451,9 @@ def _join_edges(pages, vertical):
             black = black_edges(pages, vertical)
             if any(black):
                 return black, [], True
-    clean = [max(least, clear_rim(page, vertical, i == 0, cut)) for i, (page, cut) in enumerate(zip(pages, trim))]
+    # 跳过污点后的裁量与原有结果各自再清理纸边，取较宽者，保证不比原来少裁。
+    clean = [max(least, *(clear_rim(page, vertical, i == 0, edge) for edge in {old, cut}))
+             for i, (page, old, cut) in enumerate(zip(pages, trim, wider))]
     return clean, [], False
 
 
