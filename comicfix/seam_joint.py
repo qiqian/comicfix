@@ -6,6 +6,8 @@ s 为沿缝斜率。单看一条线只能确定一条直线上的 (o, g)，不�
 几组线各在一处接上时真实间距多半超出范围，这两种组合不唯一的情况不作判断。新组合可信后，
 在同样接得上、原先接上的线大多不断开的组合里，取黑缝宽度和两页错开量中较大者最小的一个：
 黑缝和错位都显眼，两者都不宜过大。
+只改位移、间距不变时，浅层满是网点也不应否决深层几条长直线给出的位移，改由密集相关在原间距上印证；
+位移超过十几像素时还要求放宽间距后仍接得上，否则多半是斜线隔着丢失的装订边碰巧接上。
 没有任何组合能接上、原位贴合又明显断开时，判为扫描丢了一条装订边，按常见宽度留缝。
 这要求两页贴缝处都有线条、是同一片画面，而且画面在页内十几像素外仍相似，否则对不上不足为证。
 """
@@ -18,7 +20,7 @@ from .seam_fit import AUTO_MAX_GAP, MAX_OFFSET, _strip
 _OFFSETS = np.arange(-MAX_OFFSET, MAX_OFFSET + 1)
 _GAPS = np.arange(AUTO_MAX_GAP + 1)
 _PAD = 24
-# 首行、行数、平滑尺度。两种深度分别计票，都须支持新组合。
+# 首行、行数、平滑尺度。两种深度分别计票，都须支持新组合（只改位移时另见下文）。
 _SCALES = ((1, 8, 1.0), (3, 24, 1.5))
 _SLOPES = np.arange(-2.4, 2.41, .1)
 _DEPTH = 48
@@ -48,6 +50,29 @@ _KEEP_GAP_MARGIN = 25.0
 _NULL_MARGIN = 5.0
 # 计票最高的间距上，相距至少 _MIN_CHANGE 的另一位移在两种深度都达到最高票的这一比例时，组合不唯一。
 _RIVAL = 1 / 3
+
+# 只改位移：计票最高处的间距与原建议相差不超过 _SHIFT_GAP、位移至少差 _MIN_SHIFT 时，不要求两种深度都领先。
+# 满屏网点时浅层有几百条线在偶然水平上投票，它的领先量只是噪声，不应否决深层少数几条长直线给出的位移；
+# 所以深层领先 _STRONG_MARGIN、浅层落后不超过 _OPPOSE 即可，对照组领先量也放宽到 _SHIFT_NULL。
+# 只有浅层领先不算：几十处细碎边缘可能碰巧对齐，丢了一条装订边时斜线也会在错开的位移上接上。
+# 再由密集相关作第二个独立证据：原间距上相关最高处与计票相差不超过 _SHIFT_AGREE，
+# 相关度不低于 _SHIFT_DENSE，且比原位高出 _SHIFT_GAIN。
+# 与原位比较时位移只取 ±1：新位置只差三五像素时，它的半边峰会落进原建议附近的 ±3 范围。
+# 两页内缘去掉的白边超过 _SHIFT_TRIM 像素时，两侧画面原本隔着一段白纸，几条线隔空碰巧对齐不足为证。
+_SHIFT_GAP = 6
+_MIN_SHIFT = 3
+_STRONG_MARGIN = 2.25
+_OPPOSE = 1.0
+_SHIFT_NULL = 2.5
+_SHIFT_AGREE = 3
+_SHIFT_DENSE = .3
+_SHIFT_GAIN = .15
+_SHIFT_TRIM = 3
+# 只改位移超过 _WIDE_SHIFT 像素时，原间距再加 _SHIFT_SPAN 处同一位移的相关也须不低于 _SHIFT_DENSE。
+# 近乎水平的线放宽间距后仍接得上；斜线隔着一条丢失的装订边、在错开十几像素处碰巧接上时，加宽间距就对不上。
+# 这时缺的是间距，位移过大又不留缝观感差，不单独改位移。
+_WIDE_SHIFT = 15
+_SHIFT_SPAN = 10
 
 # 缺条判断：密集相关的取样行、平滑尺度、可外推的斜率上限、对照位移。
 _DENSE_ROWS = 10
@@ -240,9 +265,28 @@ def _shifted(lines, shift, length):
     return dict(lines, y=(lines["y"] + shift) % length)
 
 
-def _crossing_vote(a, b, old, max_gap):
-    """返回 (新组合或 None, 计票图, 原位配对比例, 各尺度两页的线权重、比值和配对)。
+def _leads(maps, gi, oi, old, og, oo, adjacent):
+    """计票最高处 (gi, oi) 是否明显胜过原建议。返回 None（不胜过）、"joint"（联合改写）或 "shift"（只改位移）。"""
+    if abs(_OFFSETS[oi] - old[0]) >= _MIN_CHANGE or abs(gi - old[1]) >= _MIN_CHANGE:
+        # 新组合须在每种深度都明显胜过原建议附近（间距 ±6、位移 ±3）的最好组合。
+        margins = [float(m[gi, oi] - maximum_filter(m, size=(13, 7), mode="nearest")[og, oo]) for m in maps]
+        if (min(margins) >= _SCALE_MARGIN and sum(margins) >= _TOTAL_MARGIN
+                and (old[1] == 0 or sum(margins) >= _KEEP_GAP_MARGIN)):
+            return "joint"
+    if not adjacent or abs(gi - og) > _SHIFT_GAP or abs(_OFFSETS[oi] - old[0]) < _MIN_SHIFT:
+        return None
+    near = slice(max(0, og - _SHIFT_GAP), og + _SHIFT_GAP + 1), slice(max(0, oo - 1), oo + 2)
+    shallow, deep = (float(m[gi, oi] - m[near].max()) for m in maps)
+    if (deep >= _STRONG_MARGIN and shallow >= -_OPPOSE
+            and (old[1] == 0 or shallow + deep >= _KEEP_GAP_MARGIN)):
+        return "shift"
+    return None
 
+
+def _crossing_vote(a, b, old, max_gap, adjacent):
+    """返回 (新组合或 None, 是否只改位移, 计票图, 原位配对比例, 各尺度两页的线权重、比值和配对)。
+
+    adjacent 为假时两页内缘去掉过较宽的白边，不单独改位移；只改位移的组合还须由 _shift_offset 用密集相关确认。
     配对为本页线序号、位置差、平均斜率和两侧斜率之差，供 _held 推算各组合下的落点。
     """
     length = a.shape[1]
@@ -251,7 +295,7 @@ def _crossing_vote(a, b, old, max_gap):
         la, lb = _crossings(a, start, depth, sigma), _crossings(b, start, depth, sigma)
         voted = _score(la, lb, length)
         if voted is None:
-            return None, None, None, None
+            return None, False, None, None, None
         (i, j, d, s, _), ratios, votes = voted
         maps.append(votes)
         turn = abs(la["s"][i] + lb["s"][j])
@@ -264,35 +308,43 @@ def _crossing_vote(a, b, old, max_gap):
     total = sum(maps)
     if gi > max_gap:
         # 最可信的间距超出可加范围时，范围内的次优点往往只对上部分线条。
-        return None, total, matched, lines
-    new = int(_OFFSETS[oi]), int(gi)
-    if abs(new[0] - old[0]) < _MIN_CHANGE and abs(new[1] - old[1]) < _MIN_CHANGE:
-        return None, total, matched, lines
-    # 新组合须在每种深度都明显胜过原建议附近（间距 ±6、位移 ±3）的最好组合。
+        return None, False, total, matched, lines
     og = int(np.clip(old[1], 0, max_gap))
     oo = int(np.clip(old[0], _OFFSETS[0], _OFFSETS[-1])) - _OFFSETS[0]
-    margins = [float(m[gi, oi] - maximum_filter(m, size=(13, 7), mode="nearest")[og, oo]) for m in maps]
-    if min(margins) < _SCALE_MARGIN or sum(margins) < _TOTAL_MARGIN:
-        return None, total, matched, lines
-    if old[1] > 0 and sum(margins) < _KEEP_GAP_MARGIN:
-        return None, total, matched, lines
+    lead = _leads(maps, gi, oi, old, og, oo, adjacent)
+    if lead is None:
+        return None, False, total, matched, lines
     # 计票最高的组合所在间距上，另有位移也得到相当的票数，说明线条并不指向唯一的组合：
     # 网点、排线按周期重复，或几组斜率不同的线各在一处接上（真实间距超出可加范围）。
     # 不计间距代价：几组线在范围内相交时，交点票数最高且只有一处接得上。
     pg, po = np.unravel_index(np.argmax(total), total.shape)
     far = abs(_OFFSETS - _OFFSETS[po]) >= _MIN_CHANGE
     if all(m[pg, far].max() >= _RIVAL * m[pg, po] for m in maps):
-        return None, total, matched, lines
+        return None, False, total, matched, lines
     # 把第二页的线沿缝错开，得分须明显高于这种偶然配对。错开后配对过多时同样不作判断。
     chance = -np.inf
     for f in _SHIFTS:
         voted = [_score(la, _shifted(lb, f * length, length), length) for la, lb in scales]
         if any(v is None for v in voted):
-            return None, total, matched, lines
+            return None, False, total, matched, lines
         chance = max(chance, float(sum(votes for _, _, votes in voted)[:max_gap + 1].max()))
-    if total[gi, oi] - chance < _NULL_MARGIN:
-        return None, total, matched, lines
-    return new, total, matched, lines
+    if total[gi, oi] - chance < (_SHIFT_NULL if lead == "shift" else _NULL_MARGIN):
+        return None, False, total, matched, lines
+    return (int(_OFFSETS[oi]), int(gi)), lead == "shift", total, matched, lines
+
+
+def _shift_offset(dense, new, old):
+    """密集相关在原间距上的最高处与计票相符、明显高于原位时，返回 (该位移, 原间距)，否则返回 None。"""
+    row = dense[:, old[1]]
+    best = int(np.argmax(row))
+    offset = int(_OFFSETS[best])
+    if (abs(offset - new[0]) > _SHIFT_AGREE or abs(offset - old[0]) < _MIN_SHIFT
+            or row[best] < _SHIFT_DENSE or row[best] - row[old[0] - _OFFSETS[0]] < _SHIFT_GAIN):
+        return None
+    wider = dense[best, min(old[1] + _SHIFT_SPAN, dense.shape[1] - 1)]
+    if abs(offset - old[0]) > _WIDE_SHIFT and wider < _SHIFT_DENSE:
+        return None
+    return offset, old[1]
 
 
 def _matched_share(a, b, ratios, length, offset):
@@ -475,20 +527,24 @@ def _balanced(votes, dense, new, lines):
     return int(_OFFSETS[ridge[gaps[best]]]), int(gaps[best])
 
 
-def _decide(a, b, old, max_gap):
-    """a、b 为两页内缘条带（第 0 行贴缝，取值 0~1）。返回新组合，没有把握时返回 None。"""
+def _decide(a, b, old, max_gap, adjacent=True):
+    """a、b 为两页内缘条带（第 0 行贴缝，取值 0~1）。返回新组合，没有把握时返回 None。
+
+    adjacent 为假时两页内缘去掉过较宽的白边，不单独改位移。
+    """
     old = int(np.clip(old[0], -MAX_OFFSET, MAX_OFFSET)), int(np.clip(old[1], 0, max_gap))
-    new, votes, matched, lines = _crossing_vote(a.mean(axis=2), b.mean(axis=2), old, max_gap)
-    if new is None and (old[1] or matched is None or matched >= _MATCHED or max_gap < MISSING_GAP):
+    new, shift, votes, matched, lines = _crossing_vote(a.mean(axis=2), b.mean(axis=2), old, max_gap, adjacent)
+    strip = not old[1] and matched is not None and matched < _MATCHED and max_gap >= MISSING_GAP
+    if new is None and not strip:
         return None
     dense, chance = _dense_maps(a, b, max_gap)
-    if new is not None:
+    if new is not None and not shift:
         return _balanced(votes, dense, new, lines)
-    if dense[old[0] - _OFFSETS[0], 0] < _BROKEN and dense.max() - chance < _CHANCE:
+    if strip and dense[old[0] - _OFFSETS[0], 0] < _BROKEN and dense.max() - chance < _CHANCE:
         apart = _apart(a, b)
         if apart is not None and apart >= _MIN_APART:
             return old[0], MISSING_GAP
-    return None
+    return None if new is None else _shift_offset(dense, new, old)
 
 
 def choose_joint(pages, vertical, trim, suggestion, max_gap):
@@ -508,4 +564,4 @@ def choose_joint(pages, vertical, trim, suggestion, max_gap):
                 strips.append(_strip(rgb, vertical, i == 0, cut, length, min(_DEPTH, room)))
         else:
             strips.append(_strip(page, vertical, i == 0, cut, length, min(_DEPTH, room)))
-    return _decide(*strips, suggestion, max_gap)
+    return _decide(*strips, suggestion, max_gap, max(trim) <= _SHIFT_TRIM)
