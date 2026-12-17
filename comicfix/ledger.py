@@ -29,6 +29,10 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+class Busy(RuntimeError):
+    """另一进程正持有登记库。"""
+
+
 @contextmanager
 def single_writer(home: Path):
     """进程退出时系统自动释放锁。"""
@@ -43,7 +47,7 @@ def single_writer(home: Path):
                 import fcntl
                 fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise RuntimeError("已有校正任务正在运行") from exc
+            raise Busy("记录库正被另一个窗口或复核服务使用，请稍后重试") from exc
         yield
 
 

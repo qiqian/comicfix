@@ -1,5 +1,6 @@
 """仅使用临时 CBZ，检查三页预览、同书连续确认及安全停止。"""
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import ExitStack
 from io import BytesIO
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ from PIL import Image
 
 import desktop
 from comicfix import history, jobs, pairscan, spread
-from comicfix.ledger import Workspace, stamp
+from comicfix.ledger import Workspace, single_writer, stamp
 from comicfix.pages import Report
 from comicfix.vision import digest
 
@@ -771,3 +772,40 @@ class DeferredUI(TestCase):
             self.assertEqual(history.count(db, "inbox"), 3)
             self.assertEqual(history.count(db, "joined"), 1)
             self.assertEqual(jobs.status(db), (0, 0, ""))
+
+
+class StartupLockTest(TestCase):
+    def test_window_loads_after_other_process_releases_records(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        root.withdraw()
+        errors = []
+        root.report_callback_exception = lambda kind, error, trace: errors.append(error)
+        base = Path(self.enterContext(TemporaryDirectory()))
+        state = base / "state"
+        # 另开句柄持锁，与复核服务等其他进程直接占用登记库相同。
+        held = ExitStack()
+        held.enter_context(single_writer(state))
+        self.addCleanup(held.close)
+        app = desktop.App(root, state=state, home=base, library=base)
+
+        def wait(check):
+            end = monotonic() + 8
+            while not check():
+                root.update()
+                self.assertFalse(errors, errors)
+                self.assertLess(monotonic(), end, app.run.live.get())
+                sleep(.01)
+
+        wait(lambda: "释放后自动载入" in app.run.live.get())
+        sleep(1.5)
+        root.update()
+        self.assertFalse(app.worker.is_alive())
+        self.assertNotIn("无法", app.job_text.get())
+        held.close()
+        wait(app.worker.is_alive)
+        app.close()
+        wait(lambda: app.closed)
+        app.review.pool.shutdown(wait=True)

@@ -16,7 +16,7 @@ from tkinter import messagebox, ttk
 
 from comicfix import HOME, LIBRARY, PROJECT
 from comicfix import history, inbox_order, jobs, neighbors, precheck, spread, theme
-from comicfix.ledger import Workspace, key, stamp
+from comicfix.ledger import Busy, Workspace, key, stamp
 from comicfix.pages import PACKAGES
 from comicfix.review_bridge import Bridge
 from comicfix.viewer import page_names
@@ -2748,6 +2748,8 @@ class App:
         self.job_poll = root.after(120, self.poll_jobs)
 
     def restore_targets(self):
+        if self.closing:
+            return
         def read():
             # 窗口存续期间共用同一连接，避免在网络盘上为每次点击重新打开数据库。
             db = self.resources.enter_context(self.workspace.use())
@@ -2762,6 +2764,11 @@ class App:
                 return
             try:
                 targets, pending, status, waiting = self.restore.result()
+            except Busy:
+                # 复核服务在窗口复核桥就绪前会直接占用登记库，每次只占几秒。取得后复核请求改由窗口代办。
+                self.run.live.set("记录库正被另一个窗口或复核服务使用，释放后自动载入…")
+                self.root.after(1000, self.restore_targets)
+                return
             except Exception as exc:
                 self.run.live.set(f"无法读取上次进度，{exc}")
                 self.show_job_error(exc)
