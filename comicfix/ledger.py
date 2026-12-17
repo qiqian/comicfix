@@ -47,7 +47,7 @@ def single_writer(home: Path):
                 import fcntl
                 fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise Busy("记录库正被另一个窗口或复核服务使用，请稍后重试") from exc
+            raise Busy("记录库正被另一个窗口、校正任务或复核服务使用，请稍后重试") from exc
         yield
 
 

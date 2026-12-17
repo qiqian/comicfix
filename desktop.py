@@ -2766,7 +2766,7 @@ class App:
                 targets, pending, status, waiting = self.restore.result()
             except Busy:
                 # 复核服务在窗口复核桥就绪前会直接占用登记库，每次只占几秒。取得后复核请求改由窗口代办。
-                self.run.live.set("记录库正被另一个窗口或复核服务使用，释放后自动载入…")
+                self.run.live.set("记录库正被另一个窗口、校正任务或复核服务使用，释放后自动载入…")
                 self.root.after(1000, self.restore_targets)
                 return
             except Exception as exc:
