@@ -345,8 +345,23 @@ def _inset_distance(sides, gaps, original, *, trimmed=False):
     return _confirm_expansion(a, b, gaps, original, peak)
 
 
+# 证据较弱时至少要移这么多像素才采用。几像素的移动在各取样的误差之内，还会让调距按斜线补出窄缝。
+_WEAK_SHIFT = 4
+# 只在贴合的一列里比较时竞争者少了间距这一自由度，远处的峰须更弱，以免重复纹理凑出错位。
+_FLUSH_RIVAL = .65
+
+
+class _Fit(NamedTuple):
+    offset: int
+    gap: int
+    clear: bool  # 各项检验都通过
+    flush: bool  # 最高票就在贴合处
+    unique: bool  # 最高票在贴合处，且贴合的一列里位移明确
+
+
 def _shallow_fit(a, b, scales):
-    """用近平行于拼接方向的轮廓测错位，同时尝试多种间距，分离斜线引起的高差。"""
+    """用近平行于拼接方向的轮廓测错位，同时尝试多种间距，分离斜线引起的高差。
+    返回选定的位移和间距及其可信程度，线索不足时返回 None。"""
     pairs = list(_line_pairs(a, b, scales, .12, .06, shallow=True))
     if not pairs:
         return None
@@ -360,16 +375,25 @@ def _shallow_fit(a, b, scales):
     error = expected[:, None, :] - offsets[:, None]
     score = np.minimum(weight, .25)[:, None, None] * np.exp(-.5*(error/2)**2)
     votes, total = _section_votes(y, z, score, a.shape[1])
+    support = max(v.max(axis=(1, 2)).sum() for v in votes)
+
+    def clear(i, j, rivals, limit=.7):
+        value = total[i, j]
+        rival = rivals[abs(offsets-offsets[i]) > 6].max()
+        return bool(value >= .65 and all(np.count_nonzero(v[:, i, j] > .06) >= 4 for v in votes)
+                    and value >= .4 * support and rival <= limit*value)
+
     i, j = np.unravel_index(total.argmax(), total.shape)
-    best = total[i, j]
-    if (best < .65 or any(np.count_nonzero(v[:, i, j] > .06) < 4 for v in votes)
-            or best < .4 * max(v.max(axis=(1, 2)).sum() for v in votes)
-            or total[abs(offsets-offsets[i]) > 6].max() > .7*best):
-        return None
+    k = int(total[:, 0].argmax())
+    # 斜率相近的一组线可以用少移位、加宽缝换一种解释。最高票本身就在贴合处（间距每 3 像素
+    # 取一格，含相邻一格）时，远处的这种峰不说明位移含糊，可只在贴合的一列里比较位移。
+    flush = bool(j <= 1)
+    fit = _Fit(int(offsets[i]), int(gaps[j]), clear(i, j, total), flush,
+               flush and clear(k, 0, total[:, 0], _FLUSH_RIVAL))
     # 平行线只能证明错位。贴合也能接得好时，间距仍交给斜轮廓判断。
-    if total[:, 0].max() >= .85*best:
-        i, j = total[:, 0].argmax(), 0
-    return int(offsets[i]), int(gaps[j])
+    if total[:, 0].max() >= .85*total[i, j]:
+        fit = fit._replace(offset=int(offsets[k]), gap=0)
+    return fit
 
 
 def choose_alignment(pages, vertical, trim):
@@ -382,14 +406,17 @@ def choose_alignment(pages, vertical, trim):
         return 0, 0
     a, b = [_strip(p, vertical, i == 0, cut, length, 40).mean(axis=2)
             for i, (p, cut) in enumerate(zip(pages, trim))]
-    fits = []
-    for scales in (_NORMAL, _FINE, _SOFT):
-        fit = _shallow_fit(a, b, scales)
-        if fit is None:
-            return 0, 0
-        fits.append(fit)
-    shifts, gaps = map(sorted, zip(*fits))
+    fits = [_shallow_fit(a, b, scales) for scales in (_NORMAL, _FINE, _SOFT)]
+    if None in fits:
+        return 0, 0
+    shifts, gaps = map(sorted, zip(*((fit.offset, fit.gap) for fit in fits)))
     if shifts[2]-shifts[0] > 3:
+        return 0, 0
+    # 线条较少时某种取样可能凑不够分段。未通过的取样最高票都在贴合处、同一位移，
+    # 且至少两种明确时，仍可采用明显的移位。
+    if not all(fit.clear for fit in fits) and (
+            not all(fit.clear or fit.flush for fit in fits)
+            or sum(fit.clear or fit.unique for fit in fits) < 2 or abs(shifts[1]) < _WEAK_SHIFT):
         return 0, 0
     # 浅斜率的微小误差会被外推放大，要求三次都支持拉开，且至少两次接近。
     agreed = gaps[0] and min(gaps[2]-gaps[1], gaps[1]-gaps[0]) <= 6

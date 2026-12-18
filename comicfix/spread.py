@@ -28,7 +28,7 @@ MAX_GAP = 96
 # 手调位移上限（原图像素）。自动推荐只在 ±MAX_OFFSET 内搜索。
 MAX_SHIFT = 300
 # 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
-SEAM_VERSION = "seam-7"
+SEAM_VERSION = "seam-8"
 _REQUIRED = {"names", "angles", "vertical", "stamp"}
 _OPTIONAL = {"trim", "gap", "gap_color", "offset", "tuning"}
 
@@ -125,21 +125,25 @@ def _ink_start(ink):
     return cut
 
 
-def _skip_specks(ink, cut, light, colored):
+def _skip_specks(ink, cut, light, colored, marks=None):
     """白边里散落的尘点、污渍会让第一笔停在缝边。逐块判断，只越过孤立、浅淡、紧凑的污点
-    和贴着页端的扫描灰边，遇到像笔迹的墨块就停下。结果不小于 cut。"""
+    和贴着页端的扫描灰边，遇到像笔迹的墨块就停下。marks 是两页互相印证的透印和装订孔，
+    统计空白行和成片墨迹时不计入。结果不小于 cut。"""
     length = ink.shape[1]
+    if marks is None:
+        marks = np.zeros_like(ink)
+    counted = ink & ~marks
     # 页端几行常有扫描灰边贯穿整个白边，统计空白行时不计入。
     rim = max(2, length // 300)
     # 缝边很快就要出现几乎空白的纸，否则可能是画面本身而不是白边。
-    quiet = np.flatnonzero(np.count_nonzero(ink[:length // 60 + 1, rim:-rim], axis=1) <= rim)
+    quiet = np.flatnonzero(np.count_nonzero(counted[:length // 60 + 1, rim:-rim], axis=1) <= rim)
     if not quiet.size:
         return cut
     paper = int(quiet[0])
     # 白纸之后第一笔所在行已有成片墨迹，前面没有要越过的污点。
-    if paper < cut and np.count_nonzero(ink[cut, rim:-rim]) >= .02 * length:
+    if paper < cut and np.count_nonzero(counted[cut, rim:-rim]) >= .02 * length:
         return cut
-    dense = np.flatnonzero(np.count_nonzero(ink[paper:, rim:-rim], axis=1) >= .02 * length)
+    dense = np.flatnonzero(np.count_nonzero(counted[paper:, rim:-rim], axis=1) >= .02 * length)
     if not dense.size:
         return cut
     stop = paper + int(dense[0])
@@ -187,6 +191,10 @@ def _skip_specks(ink, cut, light, colored):
                 - np.searchsorted(order, centre - 2 * big, "left") - member)
 
     near, blobs = crowd(~page_rim), crowd(~page_rim & ~dust)
+    # 对页同一位置也有的灰团是透印或装订孔，可以比普通污点大、深。成簇的仍按原规则判断。
+    mirror = (total_of(marks[:stop]) > 0) & (blobs <= 2) & (tint == 0)
+    shape |= mirror & ~dust
+    faint |= mirror
     total = np.zeros((stop + 1, length + 1), np.int32)
     total[1:, 1:] = ink[:stop].cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
     d0, d1 = np.maximum(box[:, 0] - big, 0), np.minimum(box[:, 1] + big, stop)
@@ -217,15 +225,15 @@ def _skip_specks(ink, cut, light, colored):
         np.fill_diagonal(row, False)
         speck[pick[row.any(axis=1)]] = False
     skip = page_rim | (dust & lone) | speck
-    # 伸到画面里的墨块是笔尖，不论大小都保留。
-    solid = ~skip | ((box[:, 1] == stop) & (extent >= 2) & ~page_rim)
+    # 伸到画面里的墨块是笔尖，不论大小都保留。对页印证的整团灰印与画面不相连，不算笔尖。
+    solid = ~skip | ((box[:, 1] == stop) & (extent >= 2) & ~page_rim & ~(mirror & speck))
     start = int(box[solid, 0].min()) if solid.any() else stop
     keep = np.r_[False, ~skip]
-    heavy = np.flatnonzero((ink[:stop] & keep[labels]).sum(axis=1) >= .02 * length)
+    heavy = np.flatnonzero((counted[:stop] & keep[labels]).sum(axis=1) >= .02 * length)
     if heavy.size:
         start = min(start, int(heavy[0]))
 
-    # 紧挨切线外侧笔迹的污点可能是笔迹的一部分，连同它一起保留。
+    # 紧挨切线外侧笔迹的污点可能是笔迹的一部分，连同它一起保留。对页印证的灰印除外。
     def beside(i):
         a, b = max(0, box[i, 2] - big), box[i, 3] + big
         other = ink[start:start + gap, a:b].copy()
@@ -234,12 +242,211 @@ def _skip_specks(ink, cut, light, colored):
         return other.any()
 
     while True:
-        hold = [i for i in np.flatnonzero(speck & (box[:, 0] < start) & (box[:, 1] > start - gap))
+        hold = [i for i in np.flatnonzero(speck & ~mirror & (box[:, 0] < start) & (box[:, 1] > start - gap))
                 if beside(i)]
         if not hold:
             break
         start = int(box[hold, 0].min())
     return max(cut, start)
+
+
+def _grey_margin(ink, cut, light, colored, marks=None):
+    """白边上满是对页透印的灰斑、灰尘和纸的切边时，逐块判断找不到空白行。只在画面黑线之前
+    稀疏地散着发灰、成团的小块时，裁到画面第一笔；有任何疑似笔迹就不动。marks 是两页
+    互相印证的透印和装订孔，给出时比普通污点大的灰团都要有对页印证。结果不小于 cut。"""
+    length = ink.shape[1]
+    alone = marks is None
+    if alone:
+        marks = np.zeros_like(ink)
+    rim = max(2, length // 300)
+    span = min(5, 1 + length // 200)
+    big = max(span, length // 100)
+    paper = float(np.median(light[0]))
+    drawn = light[ink]
+    if not drawn.size:
+        return cut
+    black = float(np.percentile(drawn, 5))
+    if paper - black < 80:
+        return cut
+    # 画面从第一行成片的黑墨开始。最外几行是纸的切边，常有一串深色碎点；页端几行常有
+    # 扫描灰边贯穿白边，都不算画面。
+    strong = ink & (light <= black + .35 * (paper - black)) & ~colored
+    rows = np.flatnonzero(np.count_nonzero(strong[3:, rim:-rim], axis=1) >= .02 * length)
+    if not rows.size:
+        return cut
+    stop = 3 + int(rows[0])
+    if stop - cut <= max(3, length // 300) or stop > len(ink) - 2:
+        return cut
+    # 网点、排线和灰色底纹会铺满白边，污点只占很少一部分。
+    if np.count_nonzero((ink & ~marks)[:stop, rim:-rim]) > .03 * stop * (length - 2 * rim):
+        return cut
+
+    from scipy import ndimage
+    # 多看画面里一段，区分伸进画面的笔尖和恰好压在画面边上的灰斑。
+    depth = min(len(ink), stop + 2 * big)
+    ink = ink[:depth].copy()
+    pale = light[:depth] > black + .1 * (paper - black)
+    # 页端最外一列在白边里连成不含黑墨、彩色的线，是扫描灰边，连同它模糊的内侧不参与判断。
+    for side in (range(rim), range(-1, -rim - 1, -1)):
+        need = .8
+        for end in side:
+            line = ink[:stop, end]
+            if line[3:].mean() < need or not pale[:stop, end][line].all() or colored[:stop, end].any():
+                break
+            ink[:, end] = False
+            need = .5
+    labels, count = ndimage.label(ink, structure=np.ones((3, 3)))
+    if not count or count > 4000:
+        return cut
+    box = np.array([(d.start, d.stop, a.start, a.stop) for d, a in ndimage.find_objects(labels)])
+    front = box[:, 0] < stop
+    if np.count_nonzero(front) > 2000:
+        return cut
+    flat = labels.ravel()
+
+    def total_of(values):
+        return np.bincount(flat, values.ravel(), count + 1)[1:]
+
+    area = np.bincount(flat, minlength=count + 1)[1:]
+    deep, along = box[:, 1] - box[:, 0], box[:, 3] - box[:, 2]
+    extent = np.maximum(deep, along)
+    window = light[:depth]
+    darkest = ndimage.minimum(window, labels, np.arange(1, count + 1))
+    tone = total_of(window) / area
+    # 对页同一位置也有的灰团是透印或装订孔，可以比普通污点深一些。
+    paired = (total_of(marks[:depth]) > 0) & (total_of(colored[:depth]) == 0)
+    # 页码、文字与画面一样黑，透印和灰尘只在中心偶有几个黑点。
+    grey = ((total_of(~pale) <= .15 * area) & (total_of(colored[:depth]) == 0)) | paired
+    # 连到画面深处或与画面同样黑的是笔画本身。
+    tip = front & ((box[:, 1] == depth) | (extent > 2 * big) | (~grey & (box[:, 1] > stop)))
+    # 纸的切边只在最外三行，是一串浅灰的短段。
+    edge = front & grey & (box[:, 0] == 0) & (deep <= 3) & (extent <= 2 * big)
+    dust = front & (extent < span)
+    # 灰斑成团、大小有限。细长的只有极淡时才当作发丝，否则可能是浅色线条。
+    slim = (deep >= 4 * along) | (along >= 4 * deep)
+    mark = (front & grey & ~tip & ~edge & ~dust & (area >= .2 * deep * along)
+            & (~slim | (darkest >= paper - .35 * (paper - black))))
+    # 两页一起判断时，比普通污点大的灰团只有对页同一位置也有才越过。
+    if not alone:
+        mark &= (extent <= big) | paired
+    # 句号、0、6、8、9 这类带孔的笔画即使印得浅，也不是污点。
+    for i in np.flatnonzero(mark):
+        spot = labels[box[i, 0]:box[i, 1], box[i, 2]:box[i, 3]] == i + 1
+        filled = int(np.count_nonzero(ndimage.binary_fill_holes(spot)))
+        if filled - area[i] >= max(9, .15 * filled):
+            mark[i] = False
+    # 大小、深浅相近且沿缝对齐、向页内依次排开的几块像一行小字。
+    pick = np.flatnonzero(mark)
+    if 1 < pick.size <= 200:
+        lo, hi, size = box[pick, 2], box[pick, 3], along[pick]
+        mass = area[pick]
+        larger = np.maximum(size[:, None], size)
+        smaller = np.minimum(size[:, None], size)
+        apart = (np.maximum(box[pick, 0][:, None], box[pick, 0])
+                 - np.minimum(box[pick, 1][:, None], box[pick, 1]))
+        row = ((np.minimum(hi[:, None], hi) - np.maximum(lo[:, None], lo) >= .5 * smaller)
+               & (smaller >= .5 * larger) & (apart <= larger)
+               & (np.minimum(mass[:, None], mass) >= .25 * np.maximum(mass[:, None], mass))
+               & (np.abs(tone[pick][:, None] - tone[pick]) <= .15 * (paper - black)))
+        np.fill_diagonal(row, False)
+        mark[pick[row.any(axis=1)]] = False
+    # 成簇的碎点附近总有别的小块，透印的灰斑彼此离得较远。
+    loose = mark | dust
+    centre = (box[:, 2] + box[:, 3]) / 2
+    order = np.sort(centre[loose])
+    near = (np.searchsorted(order, centre + 2 * big, "right")
+            - np.searchsorted(order, centre - 2 * big, "left") - loose)
+    skip = edge | (loose & (near <= 3))
+    if (front & ~skip & ~tip).any():
+        return cut
+
+    # 几乎贴着保留笔迹的污点可能是笔迹断开的一部分，连同它一起保留。对页印证的灰印除外。
+    while True:
+        kept = ndimage.binary_dilation(np.r_[False, ~skip][labels], np.ones((5, 5)))
+        hold = np.flatnonzero(skip & ~edge & ~paired & (total_of(kept) > 0))
+        if not hold.size:
+            break
+        skip[hold] = False
+    keep = front & ~skip
+    start = int(box[keep, 0].min()) if keep.any() else stop
+    return max(cut, min(start, stop))
+
+
+def _pale_margin(ink, cut, light, colored, marks):
+    """两页互相印证出装订孔或透印，或页端有几行扫描灰边时，白边是扫描出的纸，只比纸稍暗的
+    细碎纹理也是纸。去掉这些浅色纹理重新找第一笔。结果不小于 cut。"""
+    length = ink.shape[1]
+    rim = max(2, length // 300)
+    paper = float(np.median(light[0]))
+    drawn = light[ink]
+    if not drawn.size:
+        return cut
+    black = float(np.percentile(drawn, 5))
+    # 纸和墨相差不到 80 时分不清浅色纹理和淡墨，不判断。
+    if paper - black < 80:
+        return cut
+    from scipy import ndimage
+    # 纸到墨的 35% 处。连同周围 3×3 一起看都比它浅的是纸色不匀和零星杂点。
+    level = paper - .35 * (paper - black)
+    around = ndimage.uniform_filter(light.astype(np.float32), 3)
+    deep = ink & (around <= level)
+    # 不含深色的墨块整块去掉，含深色、最多普通污点两倍大的小块整块保留。连成一大片的
+    # 浅色纹理只保留深色和紧挨着的一圈，那是笔画浅色的外缘。
+    labels, count = ndimage.label(ink, structure=np.ones((3, 3)))
+    size = np.array([max(d.stop - d.start, a.stop - a.start) for d, a in ndimage.find_objects(labels)])
+    span = min(5, 1 + length // 200)
+    big = max(span, length // 100)
+    whole = np.r_[False, (np.bincount(labels.ravel(), deep.ravel(), count + 1)[1:] > 0) & (size <= 2 * big)]
+    # 比普通污点长、像素都比纸到墨的 35% 处还深的横线、竖线、斜线是画面里的细线，也保留。
+    # 页端几行里的是扫描灰边，不算。
+    shade = ink & (light <= level)
+    shade[:, :rim] = shade[:, -rim:] = False
+    line = np.zeros_like(shade)
+    for stroke in (np.ones((big, 1)), np.ones((1, big)), np.eye(big), np.eye(big)[::-1]):
+        line |= ndimage.binary_opening(shade, stroke.astype(bool))
+    dark = ink & (whole[labels] | ndimage.binary_dilation(deep | line, np.ones((3, 3))) | colored)
+    # 剩下的浅色里平均不到 4 像素粗，四周的浅色碎点又不比它自己多的，是淡线、发丝或笔尖的
+    # 浅色末端，也保留。纸纹是密密一片的碎点和短纤维；贴着缝边顺缝走的是纸的切边，碰到页端
+    # 的是扫描灰边，都不算。
+    faint = ink & ~dark
+    pieces, number = ndimage.label(faint, structure=np.ones((3, 3)))
+    if number:
+        boxes = np.array([(d.start, d.stop, a.start, a.stop) for d, a in ndimage.find_objects(pieces)])
+        inward, along = boxes[:, 1] - boxes[:, 0], boxes[:, 3] - boxes[:, 2]
+        reach = np.maximum(inward, along)
+        mass = np.bincount(pieces.ravel(), minlength=number + 1)[1:]
+        edge = ((boxes[:, 0] < span) & (along > inward)) | (boxes[:, 2] == 0) | (boxes[:, 3] == length)
+        # 至少长 3 个 span（约 15 像素）才算线；印淡后断续、只剩十几像素、离画面还隔几像素的笔尖末端也在内。
+        thin = (reach >= 3 * span) & (mass <= 4 * reach) & ~edge
+        # 只数周围不成线的碎点，成排的浅色排线互相不算。
+        crumbs = faint & ~np.r_[False, thin][pieces]
+        total = np.zeros((faint.shape[0] + 1, length + 1), np.int32)
+        total[1:, 1:] = crumbs.cumsum(0, dtype=np.int32).cumsum(1, dtype=np.int32)
+        d0, d1 = np.maximum(boxes[:, 0] - big, 0), np.minimum(boxes[:, 1] + big, len(faint))
+        a0, a1 = np.maximum(boxes[:, 2] - big, 0), np.minimum(boxes[:, 3] + big, length)
+        others = total[d1, a1] - total[d0, a1] - total[d1, a0] + total[d0, a0]
+        dark |= np.r_[False, thin & (others <= mass)][pieces]
+        faint = ink & ~dark
+    start = _ink_start(dark)
+    wider = max(start, _skip_specks(dark, start, light, colored, marks),
+                _grey_margin(dark, start, light, colored, marks))
+    # 裁线前几列里，连着裁线后墨迹、比纸和墨的正中还深的像素是笔尖或画面边上的墨点，
+    # 裁线退到它前面。互相印证的透印和装订孔除外。
+    strong = ink & (light <= (paper + black) / 2) & ~ndimage.binary_dilation(marks, np.ones((3, 3)))
+    near = strong[max(0, wider - span):wider]
+    held = np.intersect1d(labels[max(0, wider - span):wider][near], labels[wider:wider + 1])
+    held = held[held > 0]
+    if held.size:
+        tips = np.isin(labels[max(0, wider - span):wider], held) & near
+        wider = max(0, wider - span) + int(np.flatnonzero(tips.any(axis=1))[0])
+    # 去掉的浅色在哪一列都只零星分布。成片的浅色可能是网点或底色，不动。
+    if wider <= cut or faint[:wider, rim:-rim].mean(axis=1).max() > .25:
+        return cut
+    # 只多裁几列时，这几列里的墨迹都要只比纸稍暗。更深的是笔画外缘或画面边上的淡墨。
+    extra = ink[cut:wider] & ~marks[cut:wider]
+    if wider < cut + span and (light[cut:wider][extra] < level).any():
+        return cut
+    return wider
 
 
 def _scan_rims(light, rgb):
@@ -257,6 +464,77 @@ def _scan_rims(light, rgb):
         if length >= 5 and (gray[:length] < 239).mean() >= .8:
             rims[edge] = length
     return rims
+
+
+def _end_rims(light, rgb):
+    """有的扫描灰边有好几行厚，在缝边白纸里整排发灰，内侧再模糊一行才露出纸。返回页端这些行。"""
+    length = light.shape[1]
+    rim = max(2, length // 300)
+    span = min(5, 1 + length // 200)
+    edge = light[:span]
+    # 比纸暗又远不到黑墨的无彩色灰。
+    grey = (edge >= 120) & (edge < 239) & (np.ptp(rgb[:span], axis=2) <= 8)
+    found = []
+    for ends in (range(rim + 2), range(-1, -rim - 3, -1)):
+        rows = 0
+        while rows <= rim and grey[:, ends[rows]].all():
+            rows += 1
+        # 至少两行、最多 rim 行贴着缝边整排发灰，更厚的可能是画面。
+        if not 2 <= rows <= rim:
+            continue
+        # 内侧模糊的一行仍有一半发灰，再下一行在缝边露出白纸。
+        blur = rows + int(grey[:, ends[rows]].mean() >= .5)
+        if (edge[:, ends[blur]] >= 239).any():
+            found += ends[:blur]
+    return found
+
+
+def _torn_corner(ink, light, colored):
+    """缝边的页角撕掉或折起时露出扫描底色，断口的灰影从缝边斜着连到页端。返回断口到页角的像素。"""
+    length = ink.shape[1]
+    rim = max(2, length // 300)
+    span = min(5, 1 + length // 200)
+    big = max(span, length // 100)
+    corner = np.zeros_like(ink)
+    drawn = light[ink]
+    if not drawn.size or len(ink) <= 2 * big or length < 10 * big:
+        return corner
+    black = float(np.percentile(drawn, 5))
+    from scipy import ndimage
+    # 页端几行常有贯穿白边的扫描灰边，从它内侧看起。灰影沿缝、向页内都不过普通污点的几倍大。
+    window = np.s_[:2 * big + span, rim:rim + 4 * big]
+    for view, shade, tinted, out in ((ink, light, colored, corner),
+                                     (ink[:, ::-1], light[:, ::-1], colored[:, ::-1], corner[:, ::-1])):
+        part = view[window]
+        labels, count = ndimage.label(part, structure=np.ones((3, 3)))
+        boxes = ndimage.find_objects(labels)
+        # 既贴着缝边又连到页端、比普通污点大的一块。完全落在窗口里，更大的可能是画面。
+        near = [i for i, (d, a) in enumerate(boxes)
+                if d.start < span and a.start == 0 and d.stop <= 2 * big and big < a.stop < part.shape[1]]
+        if len(near) != 1:
+            continue
+        shadow = labels == near[0] + 1
+        # 灰影比画面的墨淡。
+        if (shade[window][shadow] <= black + 20).mean() > .12:
+            continue
+        stop = boxes[near[0]][1].stop
+        # 断口到缝边的距离越靠近页端越大，起伏不超过 3 像素。画面里的灰块没有这种斜口。
+        outer = len(part) - shadow[::-1, :stop].argmax(axis=0)
+        if not shadow[:, :stop].any(axis=0).all() or (outer < np.maximum.accumulate(outer[::-1])[::-1] - 3).any():
+            continue
+        torn = np.zeros_like(part)
+        torn[:, :stop] = np.arange(len(part))[:, None] < outer
+        # 灰影和断口外露出的底色都没有彩色。
+        if tinted[window][torn].any():
+            continue
+        # 断口外须是干净的纸，紧邻处除尘点外没有别的墨迹。
+        ring = ndimage.binary_dilation(torn, np.ones((3, 3)), iterations=rim) & ~torn
+        around = np.unique(labels[ring & part])
+        if any(max(d.stop - d.start, a.stop - a.start) >= span for d, a in (boxes[k - 1] for k in around)):
+            continue
+        out[window] |= torn
+        out[:outer[0], :rim] = True
+    return corner
 
 
 def _jpeg_paper_end(light, tint, cut):
@@ -302,11 +580,11 @@ def _jpeg_paper_end(light, tint, cut):
     return edge
 
 
-def _paper_width(light, rgb, jpeg, rims):
-    """纸面亮度、色差分开估计，避免把浅色彩印当成低对比度的灰纸。返回原有宽度和跳过污点后的宽度。"""
+def _ink_map(light, rgb, jpeg, rims):
+    """纸面亮度、色差分开估计，避免把浅色彩印当成低对比度的灰纸。缝边不是白纸时返回 None。"""
     paper = np.median(light[0])
     if paper < 224 or np.ptp(np.median(rgb[0], axis=0)) > 8:
-        return 0, 0
+        return None
     red, green, blue = rgb.transpose(2, 0, 1)
     tint = np.maximum(np.maximum(red, green), blue) - np.minimum(np.minimum(red, green), blue)
     # 边缘亮度下分位数和色差的中位绝对偏差对零散尘点不敏感。
@@ -316,6 +594,15 @@ def _paper_width(light, rgb, jpeg, rims):
     ink = (light < paper - contrast) | (tint > saturation)
     for edge, length in rims.items():
         ink[:length, edge] = False
+    return paper, contrast, tint, base, saturation, ink
+
+
+def _paper_width(light, rgb, jpeg, rims, marks=None, limit=None):
+    """返回原有宽度和跳过污点后的宽度。marks 是两页互相印证的透印和装订孔，limit 是可裁上限。"""
+    found = _ink_map(light, rgb, jpeg, rims)
+    if found is None:
+        return 0, 0
+    paper, contrast, tint, base, saturation, ink = found
 
     def settle(cut):
         if jpeg and paper >= 248:
@@ -340,19 +627,47 @@ def _paper_width(light, rgb, jpeg, rims):
 
     cut = _ink_start(ink)
     plain = settle(cut)
-    wider = _skip_specks(ink, cut, light, tint > saturation)
-    # 跳过污点只能在原有结果上加宽，已确认的拼接重新核对时不会变窄。
-    return plain, max(plain, settle(wider)) if wider > cut else plain
+
+    def widen(more):
+        # 跳过污点只能在原有结果上加宽，已确认的拼接重新核对时不会变窄。
+        return max(plain, settle(more)) if more > cut else plain
+
+    colored = tint > saturation
+    wider = _skip_specks(ink, cut, light, colored)
+    if wider <= cut:
+        wider = _grey_margin(ink, cut, light, colored)
+    result = widen(wider)
+    # 页端几行厚的扫描灰边不是画面，只在加宽时不计入。
+    ends = _end_rims(light, rgb)
+    if ends:
+        ink = ink.copy()
+        ink[:, ends] = False
+    paired = marks is not None and bool(marks.any())
+    if ends or paired:
+        if paired:
+            # 两页互相印证出这是扫描的白边时，缝边撕掉的页角也不是画面。
+            ink = ink & ~_torn_corner(ink, light, colored)
+        else:
+            # 两页一起判断时，比普通污点大的灰团都要有对页印证。
+            marks = np.zeros_like(ink)
+        start = _ink_start(ink)
+        more = _skip_specks(ink, start, light, colored, marks)
+        if more <= start:
+            more = _grey_margin(ink, start, light, colored, marks)
+        more = widen(max(wider, more, _pale_margin(ink, start, light, colored, marks)))
+        # 对页印证和页端灰边只用来多裁，单页已能越过的污点不会因此挡住。裁到可裁上限的不采用，
+        # 以免退回原有宽度、反比单页的结果少裁。
+        if limit is None or more < limit:
+            result = max(result, more)
+    return plain, result
 
 
 _MAX_BANDS = 16
 _MAX_SLOPE = 16
 
 
-def _margin(page, vertical, first, limit):
-    """测量直边，再逐行测量剩下的窄条白纸。没有发现可靠画面边界时不直切。"""
-    if limit <= 0:
-        return 0, 0, None
+def _strip(page, vertical, first, limit):
+    """接缝一侧的条带，行按距缝由近到远。"""
     w, h = page.size
     end = min(limit + 5, h if vertical else w)
     if vertical:
@@ -367,8 +682,15 @@ def _margin(page, vertical, first, limit):
     if first:
         light, rgb = light[::-1], rgb[::-1]
     jpeg = page.format == "JPEG" or "jfif" in page.info
-    rims = _scan_rims(light, rgb)
-    cut, wider = _paper_width(light, rgb, jpeg, rims)
+    return light, rgb, jpeg, _scan_rims(light, rgb)
+
+
+def _margin(page, vertical, first, limit, strip=None, marks=None):
+    """测量直边，再逐行测量剩下的窄条白纸。没有发现可靠画面边界时不直切。"""
+    if limit <= 0:
+        return 0, 0, None
+    light, rgb, jpeg, rims = strip or _strip(page, vertical, first, limit)
+    cut, wider = _paper_width(light, rgb, jpeg, rims, marks, limit)
     if cut >= limit:
         cut = cut if cut == limit else 0
         return cut, cut, None
@@ -413,12 +735,156 @@ def _sloped_seam(left, right):
     return extra, bands
 
 
+def _blots(strip, old):
+    """缝边白纸里可能是透印或装订孔的灰团：与画面不相连、无彩色、紧凑、不带孔、不太黑。
+    同一团常断成几块，相距几像素的合成一团。返回标号图、候选编号、候选外框（深度计入
+    已裁的宽度）、面积和条带大小。"""
+    if strip is None:
+        return None
+    light, rgb, jpeg, rims = strip
+    found = _ink_map(light, rgb, jpeg, rims)
+    if found is None:
+        return None
+    paper, tint, saturation, ink = found[0], found[2], found[4], found[5]
+    length = ink.shape[1]
+    rim = max(2, length // 300)
+    span = min(5, 1 + length // 200)
+    big = max(span, length // 100)
+    drawn = light[ink]
+    if not drawn.size:
+        return None
+    black = float(np.percentile(drawn, 5))
+    # 纸和墨相差不到 80 时分不清灰团和画面，不找。
+    if paper - black < 80:
+        return None
+    # 画面从成片的深色墨迹开始。只比纸稍暗的纹理不算，否则画面起点会被提前。
+    strong = ink & (light <= (paper + black) / 2)
+    # 一列里一成长度都是深色墨迹，才算画面成片开始。
+    rows = np.flatnonzero(np.count_nonzero(strong[:, rim:-rim], axis=1) >= .1 * length)
+    if not rows.size:
+        return None
+    art = int(rows[0])
+    # 只看画面成片开始之前的白边，稍向内多取一点，让贴近画面的灰团完整。
+    reach = min(len(ink), art + big)
+    from scipy import ndimage
+    labels, count = ndimage.label(ink[:reach], structure=np.ones((3, 3)))
+    # 白边里有几千块墨迹是网点或底纹，不找灰团。
+    if not count or count > 4000:
+        return None
+    box = np.array([(d.start, d.stop, a.start, a.stop) for d, a in ndimage.find_objects(labels)])
+    flat = labels.ravel()
+    tinted = np.bincount(flat, (tint[:reach] > saturation).ravel(), count + 1)[1:]
+    extent = np.maximum(box[:, 1] - box[:, 0], box[:, 3] - box[:, 2])
+    # 单块不贴页端、无彩色，最多是普通污点的两倍大。
+    piece = ((box[:, 1] < reach) & (box[:, 2] > 0) & (box[:, 3] < length)
+             & (extent <= 2 * big) & (tinted == 0))
+    mask = np.r_[False, piece][labels]
+    # 相距两像素以内的碎块合成一团。
+    groups, count = ndimage.label(ndimage.binary_dilation(mask, np.ones((5, 5))), structure=np.ones((3, 3)))
+    groups[~mask] = 0
+    objects = ndimage.find_objects(groups)
+    index = np.array([i for i, o in enumerate(objects) if o is not None], int)
+    if not index.size:
+        return None
+    box = np.array([(objects[i][0].start, objects[i][0].stop, objects[i][1].start, objects[i][1].stop)
+                    for i in index])
+    flat = groups.ravel()
+    area = np.bincount(flat, minlength=count + 1)[1:][index]
+    # 与最黑的墨相差不到 20 的算黑点。
+    dark = np.bincount(flat, (light[:reach] <= black + 20).ravel(), count + 1)[1:][index] / area
+    deep, along = box[:, 1] - box[:, 0], box[:, 3] - box[:, 2]
+    extent = np.maximum(deep, along)
+    # 整团在普通污点到两倍大之间，不细长，至少填满外框的 15%。装订孔可能透出对页而带
+    # 几个黑点，但黑点不超过四分之一，不能像笔画那样黑。
+    pick = ((box[:, 1] < reach) & (extent >= span) & (extent <= 2 * big) & (deep <= 2 * along)
+            & (along <= 4 * deep) & (area >= .15 * deep * along) & (dark <= .25))
+    # 带孔的像句号或数字，不算。
+    for i in np.flatnonzero(pick):
+        spot = groups[box[i, 0]:box[i, 1], box[i, 2]:box[i, 3]] == index[i] + 1
+        filled = int(np.count_nonzero(ndimage.binary_fill_holes(spot)))
+        if filled - area[i] >= max(9, .15 * filled):
+            pick[i] = False
+    index = index[pick]
+    return groups, index, box[pick] + [old, old, 0, 0], area[pick], ink.shape
+
+
+# 两页互相印证的灰团至少要有两对。
+_SET_OFF = 2
+
+
+def _one_to_one(near):
+    """只取双方在容差内都只有对方的配对。网点之类成片的小点彼此混淆，不算对上。"""
+    one = near & (near.sum(axis=1, keepdims=True) == 1) & (near.sum(axis=0, keepdims=True) == 1)
+    return list(zip(*np.nonzero(one)))
+
+
+def _set_off(strips, previous):
+    """合页时夹在两页之间的污渍在对页同一位置各留一团灰印，装订孔也穿透两页，画面不会。
+    深度、大小相近，且沿缝能按同一错位一一对上的灰团才算。至少两对，只有两对时错位和
+    深度差都要几乎相同。返回两页各自的透印像素。"""
+    found = [_blots(strip, old) for strip, old in zip(strips, previous)]
+    # 候选上百团多半是网点或底纹，不配对。
+    if any(f is None or not _SET_OFF <= len(f[1]) <= 300 for f in found):
+        return [None, None]
+    (la, ia, ba, aa, sa), (lb, ib, bb, ab, sb) = found
+    na, nb = sa[1], sb[1]
+    # 沿缝的配对容差随页长放宽，至少 4 像素。
+    tol = max(4, min(na, nb) // 200)
+    # 沿缝先按拼接时的居中放置，再允许自动对齐范围内的错位，两页扫描略斜时差值会缓慢漂移。
+    whole = max(na, nb)
+    ca = (ba[:, 2] + ba[:, 3]) / 2 + (whole - na) // 2
+    cb = (bb[:, 2] + bb[:, 3]) / 2 + (whole - nb) // 2
+    shift = ca[:, None] - cb
+    overlap = np.minimum(ba[:, 1, None], bb[:, 1]) - np.maximum(ba[:, 0, None], bb[:, 0])
+    deep = np.minimum((ba[:, 1] - ba[:, 0])[:, None], bb[:, 1] - bb[:, 0])
+    # 深度范围至少重叠一半，面积相差不到三倍。
+    alike = ((overlap >= .5 * deep) & (np.minimum(aa[:, None], ab) >= np.maximum(aa[:, None], ab) / 3)
+             & (np.abs(shift) <= MAX_OFFSET + tol))
+    if np.count_nonzero(alike) < _SET_OFF:
+        return [None, None]
+    pairs = []
+    for s in sorted(range(-MAX_OFFSET, MAX_OFFSET + 1), key=abs):
+        hits = _one_to_one(alike & (np.abs(shift - s) <= tol))
+        if len(hits) > len(pairs):
+            pairs = hits
+    if len(pairs) < _SET_OFF:
+        return [None, None]
+    ra, rb = np.array(pairs).T
+    depth_a, depth_b = (ba[:, 0] + ba[:, 1]) / 2, (bb[:, 0] + bb[:, 1]) / 2
+    # 同一错位下各对之间错位和深度差的容差，至少 3 像素。
+    close = max(3, min(na, nb) // 400)
+    # 只有两对时，两对的错位和深度差都要在半个容差内。
+    if len(pairs) < 3 and (np.ptp(shift[ra, rb]) > close / 2
+                           or np.ptp(depth_a[ra] - depth_b[rb]) > close / 2):
+        return [None, None]
+    # 已对上的灰团给出沿缝各处的错位和深度差。其余灰团在预计位置附近找到对应即可，
+    # 一侧压得较淡时两团大小可以不同。
+    order = np.argsort(ca[ra])
+    where = ca[ra][order]
+    expect = np.interp(ca, where, shift[ra, rb][order])
+    sink = np.interp(ca, where, (depth_a[ra] - depth_b[rb])[order])
+    extra = ((np.abs(shift - expect[:, None]) <= close)
+             & (np.abs(depth_a[:, None] - depth_b - sink[:, None]) <= close))
+    extra[ra] = False
+    extra[:, rb] = False
+    pairs += _one_to_one(extra)
+    marks = []
+    for labels, index, used, shape in ((la, ia, [a for a, _ in pairs], sa), (lb, ib, [b for _, b in pairs], sb)):
+        mask = np.zeros(shape, bool)
+        mask[:len(labels)] = np.isin(labels, index[used] + 1)
+        marks.append(mask)
+    return marks
+
+
 def _measure_edges(pages, vertical, previous=(0, 0)):
     """返回原有裁量、斜缝，以及跳过白边污点后的直切量。"""
     result, wider, runs = [], [], []
-    for i, (page, old) in enumerate(zip(pages, previous)):
-        limit = _limit(page.size[int(vertical)] + old) - old
-        amount, more, remaining = _margin(page, vertical, i == 0, limit)
+    limits = [_limit(page.size[int(vertical)] + old) - old for page, old in zip(pages, previous)]
+    strips = [_strip(page, vertical, i == 0, limit) if limit > 0 else None
+              for i, (page, limit) in enumerate(zip(pages, limits))]
+    marks = _set_off(strips, previous)
+    for i, (page, old, limit) in enumerate(zip(pages, previous, limits)):
+        amount, more, remaining = _margin(page, vertical, i == 0, limit, strips[i], marks[i])
         result.append(old + amount)
         wider.append(old + more)
         runs.append(remaining)
