@@ -92,6 +92,41 @@ def _queue_page_turn(db, pk, name, angle):
     return _queue_rotation(db, edit_id, angle, True)
 
 
+def change_turn(workspace, path, name, signature, queued, angle):
+    """改正尚未写回的转向。queued 是预览时已排队的角度，angle 是改正后的角度，均相对现书，0 表示不转了、保留原向。"""
+    if (type(queued) is not int or queued not in (90, 180, 270) or type(angle) is not int
+            or angle not in (0, 90, 180, 270) or angle == queued):
+        raise ValueError("请先试转要改正的页面")
+    # 写回按任务编号移除队列，不再核对角度。先取书锁，改动就不会落在正在写回的旧角度后面。
+    lock = workspace.book(path)
+    if not lock.acquire(timeout=5):
+        raise ValueError("书正在处理，请稍后再试")
+    try:
+        with workspace.use() as db, db.guard, db.conn as conn:
+            row = history._neighbor_record(db, path, name)
+            if row["current_stamp"] != signature:
+                raise ValueError("书的版本已变化，请重新预览")
+            if db.pending(path):
+                raise ValueError("本书正在写回，请稍后再试")
+            job = conn.execute("""SELECT id,edit_id,angle FROM repair_queue WHERE path_key=? AND name=?
+                AND join_info IS NULL AND error IS NULL""", (row["path_key"], name)).fetchone()
+            # 旧的恢复操作存为 0°，实际角度由现书累计方向得出。
+            if not job or (job["angle"] or -row["total"] % 360) != queued:
+                raise ValueError("这一页的排队转向已变化，请重新预览")
+            if angle:
+                conn.execute("UPDATE repair_queue SET angle=?,accept_after=1,created_at=? WHERE id=?",
+                             (angle, now(), job["id"]))
+                return
+            conn.execute("DELETE FROM repair_queue WHERE id=?", (job["id"],))
+            # 漏检页的记录是排队时补建的，其中的角度就是刚撤下的转向，不能再当作建议。
+            conn.execute("UPDATE questions SET guess=0,suggestion=0 WHERE id=? AND model='manual'",
+                         (-job["edit_id"],))
+            # 转回现书方向等同于接受中图的原向。接受失败时连同撤下的任务一起回滚。
+            history.accept(db, job["edit_id"])
+    finally:
+        lock.release()
+
+
 def _queue_rotation(db, edit_id, angle, accept_after):
     if type(edit_id) is not int or not 0 < abs(edit_id) < 2**63 or type(angle) is not int:
         raise ValueError("页面记录或旋转角度无效")

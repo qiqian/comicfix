@@ -34,6 +34,7 @@ class NeighborPages:
     sizes: tuple[tuple[int, int] | None, tuple[int, int], tuple[int, int] | None]
     reserved: tuple[str, str, str] = ("", "", "")
     turn_notes: tuple[str, str, str] = ("", "", "")
+    queued: tuple[int, int, int] = (0, 0, 0)  # 待写回的转向。两侧预览已按它转好。
 
 
 def _body(z):
@@ -150,7 +151,8 @@ def read_neighbors(path: Path, name: str, max_side: int = 1600, *, details=False
         notes = tuple("书内标记右 90°" if n in marked and n not in reserved and sizes[n][0] < sizes[n][1]
                       else "" for n in names)
         return NeighborPages(images, names, (sizes.get(before), size, sizes.get(after)),
-                             tuple(reserved.get(n, "") for n in names), notes)
+                             tuple(reserved.get(n, "") for n in names), notes,
+                             tuple(previews[n] if type(previews.get(n)) is int else 0 for n in names))
 
 
 def spread_preview(images, sizes, vertical, max_side=2200):

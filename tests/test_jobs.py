@@ -1,5 +1,6 @@
 """使用临时书库验证持久队列、同书合批以及文件替换前后的恢复。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 import os
@@ -131,6 +132,142 @@ class JobTests(unittest.TestCase):
             confirmed, = history.records(db, "accepted")
             self.assertEqual(prior["event"], confirmed["event"])
             self.assertEqual((prior["total"], confirmed["total"]), (90, 180))
+
+    def change(self, queued, angle, name="0.png", signature=None):
+        jobs.change_turn(self.workspace, self.path, name, signature or stamp(self.path), queued, angle)
+
+    def queue(self, db):
+        return [tuple(r) for r in db.conn.execute("SELECT name,angle,accept_after,error FROM repair_queue ORDER BY id")]
+
+    def test_change_queued_turn_writes_only_the_new_angle(self):
+        original = self.path.read_bytes()
+        with self.workspace.use() as db:
+            jobs.enqueue(db, self.ids[0], 180, accept_after=True)
+            jobs.enqueue(db, self.ids[1], 90, accept_after=True)
+            self.change(180, 270)
+            # 再改一次时以上次确认的方向为准，旧预览不能覆盖新选择。
+            with self.assertRaisesRegex(ValueError, "已变化"):
+                self.change(180, 90)
+            self.change(270, 90)
+            self.assertEqual(self.queue(db), [("0.png", 90, 1, None), ("1.png", 90, 1, None)])
+            rows, total, _ = history.accepted_page(db)
+            self.assertEqual((total, {r["name"]: r["angle"] for r in rows}), (2, {"0.png": 90, "1.png": 90}))
+        self.assertEqual(self.path.read_bytes(), original)
+        self.start()
+        self.wait()
+        self.assert_directions(original, {"0.png": 90, "1.png": 90})
+        with self.workspace.use() as db:
+            self.assertEqual({r["name"]: r["total"] for r in history.records(db, "accepted")},
+                             {"0.png": 90, "1.png": 90})
+
+    def test_change_queued_turn_rejects_stale_preview_and_other_jobs(self):
+        with self.workspace.use() as db:
+            with self.assertRaises(ValueError):
+                self.change(90, 180)  # 没有排队的转向。
+            jobs.enqueue(db, self.ids[0], 90, accept_after=True)
+            before = self.queue(db)
+            for queued, angle in ((90, 90), (90, 45), (0, 90), (90, True), (270, 180)):
+                with self.assertRaises(ValueError):
+                    self.change(queued, angle)
+            with self.assertRaisesRegex(ValueError, "版本已变化"):
+                self.change(90, 180, signature="stale")
+            with patch.object(db, "pending", return_value={"original": "x"}), \
+                    self.assertRaisesRegex(ValueError, "正在写回"):
+                self.change(90, 180)
+            self.assertEqual(self.queue(db), before)
+            db.conn.execute("UPDATE repair_queue SET error='占用'")
+            with self.assertRaisesRegex(ValueError, "已变化"):
+                self.change(90, 180)
+            db.conn.execute("UPDATE repair_queue SET error=NULL")
+            # 失败后书锁必须归还，后续操作不受影响。
+            self.change(90, 180)
+            self.assertEqual(self.queue(db), [("0.png", 180, 1, None)])
+            db.conn.execute("DELETE FROM repair_queue")
+            jobs.enqueue_join(db, self.ids[0], dict(names=["0.png", "1.png"], angles=[0, 0], vertical=False,
+                                                    stamp=stamp(self.path)))
+            for name in ("0.png", "1.png"):
+                with self.assertRaisesRegex(ValueError, "已变化"):
+                    self.change(90, 180, name)
+
+    def test_change_queued_turn_back_keeps_page_as_is(self):
+        original = self.path.read_bytes()
+        signature = stamp(self.path)
+        with self.workspace.use() as db:
+            # 第一页有待办，第二页是漏检页，排队时才补建记录。
+            with db.conn:
+                db.conn.execute("DELETE FROM questions WHERE name='1.png'")
+            jobs.enqueue_neighbor_turn(db, self.path, "0.png", signature, 180)
+            jobs.enqueue_neighbor_turn(db, self.path, "1.png", signature, 90)
+            with patch.object(history, "accept", side_effect=OSError("模拟保存失败")), self.assertRaises(OSError):
+                self.change(180, 0)
+            self.assertEqual([r[:2] for r in self.queue(db)], [("0.png", 180), ("1.png", 90)])
+            self.change(180, 0)
+            self.change(90, 0, "1.png")
+            self.assertEqual(self.queue(db), [])
+            self.assertEqual(history.count(db, "inbox"), 0)
+            kept = {r["name"]: r for r in history.records(db, "noop")}
+            self.assertEqual(set(kept), {"0.png", "1.png"})
+            self.assertEqual(kept["1.png"]["guess"], 0)
+            self.assertTrue(all(r["accepted_at"] and r["source_label"] == "人工" for r in kept.values()))
+            # 保留后仍可退回待处理，也能重新转向。
+            history.accept(db, kept["1.png"]["id"], False)
+            row, = history.records(db, "inbox")
+            self.assertEqual((row["name"], row["guess"]), ("1.png", 0))
+            jobs.enqueue_neighbor_turn(db, self.path, "1.png", signature, 270)
+            self.assertEqual([r[:2] for r in self.queue(db)], [("1.png", 270)])
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_change_queued_turn_of_written_page_is_relative_to_current_book(self):
+        original = self.path.read_bytes()
+        with self.workspace.use() as db:
+            jobs.enqueue(db, self.ids[0], 90, accept_after=True)
+        worker = self.start()
+        self.wait()
+        self.close(worker)
+        with self.workspace.use() as db:
+            row, = history.records(db, "accepted")
+            # 恢复原图存为 0°，三页对照里显示的是实际角度 270°。
+            jobs.enqueue(db, row["id"], 0)
+            self.change(270, 180)
+            self.assertEqual(self.queue(db), [("0.png", 180, 1, None)])
+            self.change(180, 0)
+            self.assertEqual(self.queue(db), [])
+            kept, = history.records(db, "accepted")
+            self.assertEqual((kept["id"], kept["total"]), (row["id"], 90))
+            jobs.enqueue(db, row["id"], 90, accept_after=True)
+            self.change(90, 180)
+        self.start()
+        self.wait()
+        self.assert_directions(original, {"0.png": 270})
+        with self.workspace.use() as db:
+            latest, = [r for r in history.records(db, "accepted") if not r["replaced_by"]]
+            self.assertEqual((latest["angle"], latest["total"]), (180, 270))
+
+    def test_change_during_write_is_refused_instead_of_lost(self):
+        original = self.path.read_bytes()
+        signature = stamp(self.path)
+        with self.workspace.use() as db:
+            jobs.enqueue(db, self.ids[0], 90, accept_after=True)
+        writing, release = Event(), Event()
+        render = history.render
+
+        def slow(*args):
+            writing.set()
+            self.assertTrue(release.wait(5))
+            return render(*args)
+
+        with patch.object(history, "render", slow), ThreadPoolExecutor(max_workers=1) as pool:
+            self.start()
+            self.assertTrue(writing.wait(5))
+            # 写回已读入旧角度但还没登记暂存事务，此时改动必须等书锁，不能误报成功。
+            change = pool.submit(self.change, 90, 180, signature=signature)
+            with self.assertRaises(TimeoutError):
+                change.result(timeout=.3)
+            release.set()
+            with self.assertRaisesRegex(ValueError, "版本已变化"):
+                change.result(timeout=5)
+        self.wait()
+        self.assert_directions(original, {"0.png": 90})
 
     def test_interrupted_confirmed_preview_remains_accepted(self):
         self.interrupted(True, accept_after=True)

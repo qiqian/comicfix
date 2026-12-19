@@ -247,6 +247,200 @@ class DeferredUI(TestCase):
         self.assertEqual(pages.reserved(2), "已排队旋转")
         self.assertEqual(panel.total, 4)
 
+    def queue_left(self, turns):
+        """按从右往左阅读，把左侧的下一页右转若干次并接受。"""
+        pages = self.pages
+        source = pages.images[2].copy()
+        for _ in range(turns):
+            pages.rotate_buttons[2].invoke()
+        pages.side_accept[2].invoke()
+        self.wait(lambda: not self.app.review.busy and pages.pages and self.app.queued_jobs == 1)
+        self.assertEqual(pages.reserved(2), "已排队旋转")
+        return source
+
+    def queued(self):
+        with self.app.workspace.use() as db, db.guard:
+            return dict(db.conn.execute("SELECT name,angle FROM repair_queue"))
+
+    def test_queued_neighbor_turn_can_be_corrected_in_place(self):
+        panel, pages = self.app.review, self.pages
+        source = self.queue_left(2)
+        self.assertEqual(pages.images[2], source.rotate(180))
+        self.assertTrue(pages.rotate_buttons[2].instate(["!disabled"]))
+        self.assertTrue(all(pages.join_buttons[2, v].instate(["disabled"]) for v in (False, True)))
+        self.assertFalse(pages.side_accept[2].winfo_manager())
+        self.assertNotIn("改为", pages.labels[2])
+        # 中图的试转不受影响，也不会被一起提交。
+        pages.rotate_buttons[1].invoke()
+        pages.rotate_buttons[2].invoke()
+        self.assertIn("改为右 270°", pages.labels[2])
+        self.assertEqual(pages.side_accept[2]["text"], "接受转向")
+        self.assertTrue(pages.side_accept[2].instate(["!disabled"]))
+        self.assertEqual(self.queued(), {"1.png": 180})
+        shown = pages.images[2].copy()
+        pages.side_accept[2].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and pages.pages.queued[2] == 270)
+        self.assertEqual(self.queued(), {"1.png": 270})
+        self.assertEqual(self.app.queued_jobs, 1)
+        self.assertEqual(panel.current["name"], "0.png")
+        self.assertEqual(pages.angles, [0, 90, 0])
+        self.assertEqual(pages.images[2], shown)
+        self.assertEqual(shown, source.rotate(-270, expand=True))
+        self.assertFalse(pages.side_accept[2].winfo_manager())
+        self.assertEqual(digest(self.book), self.original)
+        self.app.run.cancel.invoke()
+        self.wait(lambda: not self.app.stopping and digest(self.book) != self.original)
+        with ZipFile(self.book) as z, Image.open(BytesIO(z.read("1.png"))) as img:
+            self.assertEqual(img.convert("RGB"), shown)
+
+    def test_queued_neighbor_turn_back_to_original_is_kept(self):
+        panel, pages = self.app.review, self.pages
+        source = self.queue_left(1)
+        for _ in range(3):
+            pages.rotate_buttons[2].invoke()
+        self.assertEqual(pages.images[2], source)
+        self.assertIn("改为原向 0°", pages.labels[2])
+        self.assertEqual(pages.side_accept[2]["text"], "保留原向")
+        self.assertIn("「保留原向」", panel.notice.get())
+        # 再转一次回到已排队的方向，没有改动可提交。
+        pages.rotate_buttons[2].invoke()
+        self.assertFalse(pages.side_accept[2].winfo_manager())
+        for _ in range(3):
+            pages.rotate_buttons[2].invoke()
+        pages.side_accept[2].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and self.app.queued_jobs == 0)
+        self.assertFalse(pages.reserved(2))
+        self.assertEqual(pages.side_accept[2]["text"], "接受转向")
+        self.assertEqual(pages.images[2], source)
+        self.assertEqual(pages.angles, [0, 0, 0])
+        self.assertEqual(self.queued(), {})
+        self.assertEqual(panel.total, 4)
+        self.assertEqual(digest(self.book), self.original)
+        self.assertEqual(self.app.job_text.get(), "已撤下 1.png 的转向，原书未改动")
+
+    def test_pending_correction_survives_accepting_other_side(self):
+        panel, pages = self.app.review, self.pages
+        with self.app.workspace.use() as db, db.guard, db.conn:
+            db.conn.execute("DELETE FROM questions WHERE name='0.png'")
+        panel.load()
+        self.wait(lambda: not panel.busy and pages.pages and pages.pages.names[1] == "1.png")
+        pages.rotate_buttons[0].invoke()
+        pages.side_accept[0].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and pages.pages.queued[0] == 90)
+        pages.rotate_buttons[0].invoke()
+        shown = pages.images[0].copy()
+        pages.rotate_buttons[2].invoke()
+        pages.side_accept[2].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and pages.pages.queued[2] == 90)
+        self.assertEqual(pages.angles, [90, 0, 0])
+        self.assertEqual(pages.images[0], shown)
+        self.assertTrue(pages.side_accept[0].winfo_manager())
+        self.assertEqual(self.queued(), {"0.png": 90, "2.png": 90})
+
+    def test_pending_correction_survives_write_of_old_turn(self):
+        panel, pages = self.app.review, self.pages
+        source = self.queue_left(2)
+        pages.rotate_buttons[2].invoke()
+        self.app.run.cancel.invoke()
+        self.wait(lambda: not self.app.stopping and not panel.busy and pages.pages and not pages.reserved(2)
+                  and digest(self.book) != self.original)
+        # 现书已是旧角度，未提交的改转继续显示，接受后再写入差值。
+        self.assertEqual(pages.angles, [0, 0, 90])
+        self.assertEqual(pages.images[2], source.rotate(-270, expand=True))
+        pages.side_accept[2].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and pages.pages.queued[2] == 90)
+        self.assertEqual(self.queued(), {"1.png": 90})
+        self.assertEqual(pages.angles, [0, 0, 0])
+        self.assertEqual(pages.images[2], source.rotate(-270, expand=True))
+
+    def test_turn_failed_while_out_of_view_shows_current_book(self):
+        panel, pages = self.app.review, self.pages
+        source = self.queue_left(2)
+        pages.rotate_buttons[2].invoke()
+
+        def move(direction, center):
+            pages.arrows[direction].invoke()
+            self.wait(lambda: not pages.move_future and pages.pages.names[1] == center)
+
+        for center in ("1.png", "2.png", "3.png"):
+            move(-1, center)
+        with patch.object(history, "repair_batch", side_effect=PermissionError("占用")):
+            self.app.run.cancel.invoke()
+            self.wait(lambda: not self.app.stopping and panel.failed_jobs == 1)
+        self.assertEqual(pages.pages.names[1], "3.png")
+        move(1, "2.png")
+        self.assertEqual(pages.reserved(0), "写回失败")
+        self.assertEqual(pages.angles[0], 0)
+        self.assertEqual(pages.images[0], source)
+        self.assertTrue(pages.rotate_buttons[0].instate(["disabled"]))
+
+    def test_queued_turn_can_be_corrected_after_moving_to_center(self):
+        panel, pages = self.app.review, self.pages
+        source = self.queue_left(2)
+        pages.rotate_buttons[2].invoke()
+        pages.arrows[-1].invoke()
+        self.wait(lambda: not pages.move_future and pages.shifted)
+        self.assertEqual(pages.images[1], source.rotate(-270, expand=True))
+        self.assertIn("已排队旋转  ·  改为右 270°", pages.labels[1])
+        self.assertIn("还没写回", panel.notice.get())
+        self.assertTrue(all(b.instate(["disabled"]) for b in pages.join_buttons.values()))
+        pages.rotate_buttons[1].invoke()
+        self.assertEqual(pages.accept["text"], "保留原向")
+        # 翻到别的页再回来，仍保留没提交的试转。
+        pages.arrows[-1].invoke()
+        self.wait(lambda: not pages.move_future and pages.pages.names[1] == "2.png")
+        self.assertEqual(pages.accept["text"], "接受转向")
+        self.assertTrue(pages.accept.instate(["disabled"]))
+        self.assertEqual(pages.images[0], source)
+        pages.rotate_buttons[0].invoke()
+        pages.side_accept[0].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and pages.pages.queued[2] == 90)
+        self.assertEqual(self.queued(), {"1.png": 90})
+        self.assertEqual(panel.current["name"], "0.png")
+        self.assertEqual(pages.images[2], source.rotate(-90, expand=True))
+
+    def test_correcting_blank_page_does_not_reapply_trial(self):
+        # 纯色页转半圈后画面不变，不能因为看起来一样就把已提交的试转再叠加一次。
+        panel, pages = self.app.review, self.pages
+        blank = Image.new("RGB", (20, 30), "white")
+        with ZipFile(self.book, "w") as z, BytesIO() as buf:
+            blank.save(buf, "PNG")
+            for i in range(5):
+                z.writestr(f"{i}.png", buf.getvalue())
+        with self.app.workspace.use() as db:
+            db.finish(self.book, stamp(self.book), digest(self.book), "checked",
+                      Report(pages=5, review={f"{i}.png": {} for i in range(5)}))
+        panel.load()
+        self.wait(lambda: not panel.busy and pages.pages and pages.images[2] == blank)
+        self.queue_left(1)
+        pages.rotate_buttons[2].invoke()
+        pages.rotate_buttons[2].invoke()
+        pages.side_accept[2].invoke()
+        self.wait(lambda: not panel.busy and pages.pages and pages.pages.queued[2] == 270)
+        self.assertEqual(pages.angles, [0, 0, 0])
+        self.assertFalse(pages.side_accept[2].winfo_manager())
+
+    def test_failed_or_stale_correction_keeps_saved_turn(self):
+        panel, pages = self.app.review, self.pages
+        self.queue_left(2)
+        with self.app.workspace.use() as db, db.guard, db.conn:
+            db.conn.execute("UPDATE repair_queue SET angle=90")
+        pages.rotate_buttons[2].invoke()
+        pages.side_accept[2].invoke()
+        with self.assertRaisesRegex(AssertionError, "排队转向已变化"):
+            self.wait(lambda: False)
+        self.errors.clear()
+        self.assertEqual(self.queued(), {"1.png": 90})
+        # 写回失败的页仍只显示状态，重试后才能改。
+        with self.app.workspace.use() as db, db.guard, db.conn:
+            db.conn.execute("UPDATE repair_queue SET error='占用'")
+        panel.load()
+        self.wait(lambda: not panel.busy and pages.pages and pages.reserved(2) == "写回失败")
+        self.assertTrue(pages.rotate_buttons[2].instate(["disabled"]))
+        self.app.retry_button.invoke()
+        self.wait(lambda: pages.pages and pages.reserved(2) == "已排队旋转")
+        self.assertTrue(pages.rotate_buttons[2].instate(["!disabled"]))
+
     def test_accepted_pair_turn_stays_visible_until_written(self):
         panel = self.app.review
         pair = dict(first="0.png", second="1.png", names=["1.png", "0.png"], angles=[0, 0],
