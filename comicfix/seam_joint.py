@@ -23,7 +23,8 @@ s 为沿缝斜率。单看一条线只能确定一条直线上的 (o, g)，不�
 from functools import lru_cache
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, gaussian_filter1d, maximum_filter, minimum_filter1d, sobel
+from scipy.ndimage import (gaussian_filter, gaussian_filter1d, maximum_filter, maximum_filter1d, minimum_filter1d,
+                           sobel)
 
 from .seam_fit import AUTO_MAX_GAP, MAX_OFFSET, _strip, choose_spacing
 
@@ -217,6 +218,21 @@ _SEG_RATIO = 2.0
 _SEG_MARGIN = 2.0
 # 加宽间距后的直线支持度乘以这一比例仍超过贴合时，多半缺了画面，不按贴合定位移。
 _SEG_KEEP = .75
+
+# 两页都裁到画面的齐边时应当直接贴合，只剩位移未知，看两页边上的画面沿缝错开多少最像。取样从这两行起，
+# 往里外推得远些，容许再偏 _FLUSH_DRIFT 像素；贴合处间距至多放宽到 _FLUSH_GAP，抵消裁切的误差。
+_FLUSH_ROWS = 1, 11
+_FLUSH_DRIFT = 2
+_FLUSH_GAP = 3
+# 间距已定，只找位移，范围可以放宽。整幅跨页两次扫描上下错开几十像素并不少见。
+FLUSH_OFFSET = 2 * MAX_OFFSET
+# 相似度的下限。不相干的两页在任何位移下都不到 .21。
+_FLUSH_SCORE = .22
+# 须达到相距 _MIN_CHANGE 以上的其他位移的这么多倍，横线等按周期重复的画面分不出是哪一个。
+_FLUSH_RIVAL = 1.5
+# 另有估计落在最高峰的这个范围内时，领先其他位移这么多倍即可。
+_FLUSH_NEAR = 10
+_FLUSH_LEAD = 1.1
 
 
 def _parabolic(a, m, b):
@@ -600,12 +616,14 @@ def _splat(pos, value, n, pad):
     return out[:n]
 
 
-def _dense_maps(a, b, max_gap, first=1, edges=(0, 0)):
-    """两页沿走向外推到缝中间后的归一化互相关，以及把第二页沿缝错开的对照组。各页从画面边再往里 first 行起取样。"""
+def _dense_maps(a, b, max_gap, first=1, edges=(0, 0), offsets=_OFFSETS):
+    """两页沿走向外推到缝中间后在 offsets 各位移上的归一化互相关，以及把第二页沿缝错开的对照组。
+
+    各页从画面边再往里 first 行起取样。"""
     length = a.shape[1]
     ya, sa, wa = _orientations(a, -1, first + edges[0])
     yb, sb, wb = _orientations(b, 1, first + edges[1])
-    pad = MAX_OFFSET + int(np.ceil(_DENSE_SLOPE * (max_gap + 1) / 2)) + 8
+    pad = int(offsets[-1]) + int(np.ceil(_DENSE_SLOPE * (max_gap + 1) / 2)) + 8
     n = int(np.ceil((length + 2 * pad) / 64) * 64)
     ha = np.empty((max_gap + 1, n))
     hb = np.empty((max_gap + 1, n))
@@ -615,9 +633,8 @@ def _dense_maps(a, b, max_gap, first=1, edges=(0, 0)):
         hb[g] = _splat(yb - sb * half, wb, n, pad)
     energy = np.sqrt((ha * ha).sum(1).mean() * (hb * hb).sum(1).mean()) + 1e-12
     c = np.fft.irfft(np.fft.rfft(ha, axis=1) * np.conj(np.fft.rfft(hb, axis=1)), n=n, axis=1) / energy
-    shifts = _OFFSETS
-    score = c[:, shifts % n].T
-    chance = max(float(c[:, (shifts + int(round(f * length))) % n].max()) for f in _SHIFTS)
+    score = c[:, offsets % n].T
+    chance = max(float(c[:, (offsets + int(round(f * length))) % n].max()) for f in _SHIFTS)
     return score, chance
 
 
@@ -983,7 +1000,7 @@ def _segment_shift(a, b, old, edges, steep=False):
     return offset, old[1]
 
 
-def _decide(a, b, old, max_gap, adjacent=True, respace=None, edges=(0, 0), pinned=False):
+def _decide(a, b, old, max_gap, adjacent=True, respace=None, edges=(0, 0), pinned=False, whole=False):
     """a、b 为两页内缘条带（第 0 行贴缝，取值 0~1）。返回新组合，没有把握时返回 None。
 
     adjacent 为假时两页内缘去掉过较宽的白边，不按领先量单独改位移（脊线经密集相关印证后仍可只改位移），
@@ -992,6 +1009,7 @@ def _decide(a, b, old, max_gap, adjacent=True, respace=None, edges=(0, 0), pinne
     edges 为两页画面边的深度，跨缝直线和密集相关都从那里起取样。这时贴缝留着一条宽窄不一的白纸，
     两侧画面已隔开一段距离，线条要的黑缝多半随白纸宽窄而变，只采纳间距不变的结果（重测间距的除外）。
     结果只差几像素间距时，改在原间距上（pinned）再判断一次，同样须胜过原建议。
+    whole 表示两页画面都完整印到纸边以内，扫描没有丢掉装订边，不判为缺条。
     """
     old = int(np.clip(old[0], -MAX_OFFSET, MAX_OFFSET)), int(np.clip(old[1], 0, max_gap))
     new, lead, votes, matched, lines, ridge = _crossing_vote(a.mean(axis=2), b.mean(axis=2), old, max_gap,
@@ -1001,7 +1019,7 @@ def _decide(a, b, old, max_gap, adjacent=True, respace=None, edges=(0, 0), pinne
         if found is None:
             return None
         if any(edges) and found[1] != old[1]:
-            return None if pinned else _decide(a, b, old, max_gap, adjacent, respace, edges, pinned=True)
+            return None if pinned else _decide(a, b, old, max_gap, adjacent, respace, edges, pinned=True, whole=whole)
         return found if adjacent else _drift(lines, found, a.shape[1])
 
     if lead == "regap":
@@ -1010,9 +1028,9 @@ def _decide(a, b, old, max_gap, adjacent=True, respace=None, edges=(0, 0), pinne
         # 新位移上重测间距，再按原规则复核一遍，如同 seam_fit 一开始就给出这个位移。
         offset = new[0] if adjacent else _drift(lines, new, a.shape[1])[0]
         moved = offset, int(np.clip(respace(offset), 0, max_gap))
-        return _decide(a, b, moved, max_gap, adjacent, edges=edges) or moved
+        return _decide(a, b, moved, max_gap, adjacent, edges=edges, whole=whole) or moved
     shift = lead == "shift"
-    strip = not old[1] and matched is not None and matched < _MATCHED and max_gap >= MISSING_GAP
+    strip = not whole and not old[1] and matched is not None and matched < _MATCHED and max_gap >= MISSING_GAP
     if new is None and ridge is None and not strip:
         return None
     dense, chance = _dense_maps(a, b, max_gap, edges=edges)
@@ -1036,8 +1054,10 @@ def _decide(a, b, old, max_gap, adjacent=True, respace=None, edges=(0, 0), pinne
     return settle(found)
 
 
-def choose_joint(pages, vertical, trim, suggestion, max_gap):
-    """在 seam_fit 的建议 (位移, 间距) 之上联合估计。返回新组合，没有把握时返回 None。"""
+def choose_joint(pages, vertical, trim, suggestion, max_gap, whole=False):
+    """在 seam_fit 的建议 (位移, 间距) 之上联合估计。返回新组合，没有把握时返回 None。
+
+    whole 表示至少一页裁到了画面的齐边，线外还有白纸，看不出扫描丢了装订边。"""
     axis = int(vertical)
     lengths = [p.size[1 - axis] for p in pages]
     length = min(lengths)
@@ -1060,14 +1080,14 @@ def choose_joint(pages, vertical, trim, suggestion, max_gap):
         # 与 seam_fit 一样测间距，只是位移改用联合估计给出的值。
         return choose_spacing(pages, vertical, trim, max_gap=spacing, offset=offset)[1]
 
-    found = _decide(*strips, suggestion, max_gap, adjacent, respace)
+    found = _decide(*strips, suggestion, max_gap, adjacent, respace, whole=whole)
     missing = found is not None and found[1] == MISSING_GAP and not suggestion[1]
     if (found is None or missing) and not adjacent:
         # 贴缝取样看不出结果、或看来缺了一条装订边时，可能是贴缝几行仍是白纸，改从两页各自的画面边起再看一次；
         # 从画面边看接得上，就不是缺条。
         edges = tuple(_art_edge(strip) for strip in strips)
         if any(edges):
-            found = _decide(*strips, suggestion, max_gap, adjacent, respace, edges) or found
+            found = _decide(*strips, suggestion, max_gap, adjacent, respace, edges, whole=whole) or found
     if found is None and tuple(suggestion) == (0, 0) and room >= _SEG_DEPTH:
         # 都没有结论时，贴缝留着白纸的接缝再分段计票。
         deep = take(_SEG_DEPTH)
@@ -1078,3 +1098,26 @@ def choose_joint(pages, vertical, trim, suggestion, max_gap):
         edges = tuple(_art_edge(strip) for strip in strips)
         found = _kept_drift(*(strip.mean(axis=2) for strip in strips), tuple(map(int, suggestion)), max_gap, edges)
     return found
+
+
+def choose_flush(pages, vertical, trim, guess=None):
+    """两页都裁到画面的齐边时，按贴合处的画面定位移，没有把握时返回 None。
+
+    guess 是另行估计的位移。最高峰就在它附近时互为印证，略高于其他峰即可。"""
+    axis = int(vertical)
+    lengths = [p.size[1 - axis] for p in pages]
+    length = min(lengths)
+    if (length < _MIN_LENGTH or length < .85 * max(lengths)
+            or min(p.size[axis] - cut for p, cut in zip(pages, trim)) < _DEPTH):
+        return None
+    a, b = (_strip(page, vertical, i == 0, cut, length, _DEPTH) for i, (page, cut) in enumerate(zip(pages, trim)))
+    offsets = np.arange(-FLUSH_OFFSET, FLUSH_OFFSET + 1)
+    near, deep = (_dense_maps(a, b, _FLUSH_GAP, first, offsets=offsets)[0].max(axis=1) for first in _FLUSH_ROWS)
+    score = (near + maximum_filter1d(deep, 2 * _FLUSH_DRIFT + 1)) / 2
+    at = int(score.argmax())
+    offset = int(offsets[at])
+    rival = score[abs(offsets - offset) >= _MIN_CHANGE].max()
+    lead = _FLUSH_RIVAL if guess is None or abs(offset - guess) > _FLUSH_NEAR else _FLUSH_LEAD
+    if score[at] < max(_FLUSH_SCORE, lead * rival):
+        return None
+    return offset if abs(offset) >= _MIN_SHIFT else 0

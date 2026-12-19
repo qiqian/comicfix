@@ -102,7 +102,7 @@ def _queued_image(z, member, plan):
     with ExitStack() as stack:
         images, _, _ = spread._read_pair(z, plan, stack)
         trim, vertical = plan.get("trim", [0, 0]), plan["vertical"]
-        bands, _ = spread._checked_edges(images, vertical, trim)
+        bands, _ = spread._checked_edges(images, vertical, trim, spread._manual_trim(plan), "lean" in plan)
         return spread._assemble(images, vertical, trim, bands, gap=plan.get("gap", 0),
                                 gap_color=plan.get("gap_color", "black"), offset=plan.get("offset", 0))[0]
 

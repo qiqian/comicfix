@@ -20,22 +20,29 @@ from PIL import Image
 
 from .pages import MAX_ITEM, PACKAGES, _members, _write_package
 from .rotation import MAX_PIXELS, _open, prepare_image
+from .seam_edge import MAX_TILT, edge_cut, edge_flush, edge_lean, find_edge, lean_page
 from .seam_fit import MAX_OFFSET, choose_alignment, choose_spacing
-from .seam_joint import choose_joint
+from .seam_joint import FLUSH_OFFSET, choose_flush, choose_joint
 from .seam_rim import black_edges, clear_rim, faded_edges
 from .viewer import _natural, _picture_names, _spine
 
 
 MAX_GAP = 96
-# 手调位移上限（原图像素）。自动推荐只在 ±MAX_OFFSET 内搜索。
+# 齐边外至少露出这么多像素白纸，裁到离齐边不超过这么多像素，就算整幅画面都还在。
+_NEAR_EDGE = 5
+# 手动裁进画面不超过这么多像素时，照常对齐。
+_OVERCUT = 3
+# 画面裁到了齐边、外面还有白纸时，不采纳联合估计给出的这么窄的黑缝。
+_SLIM_GAP = 16
+# 手调位移上限（原图像素）。自动推荐只在 ±MAX_OFFSET 内搜索，两页都裁到齐边时放宽到 ±FLUSH_OFFSET。
 MAX_SHIFT = 300
 # 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
-SEAM_VERSION = "seam-8"
+SEAM_VERSION = "seam-9"
 # 缩小图片时不占用解释器锁，可以和接缝计算同时进行。合成图超过这个像素数时改为逐一处理，免得占用过多内存。
 _SHRINK = ThreadPoolExecutor(max_workers=3, thread_name_prefix="comicfix-preview")
 _EAGER_PIXELS = 24_000_000
 _REQUIRED = {"names", "angles", "vertical", "stamp"}
-_OPTIONAL = {"trim", "gap", "gap_color", "offset", "tuning"}
+_OPTIONAL = {"trim", "lean", "gap", "gap_color", "offset", "tuning"}
 
 
 def _check_gap(gap):
@@ -48,9 +55,9 @@ def _check_offset(offset, limit=MAX_SHIFT):
         raise ValueError("拼接偏移量无效")
 
 
-def _check_tuning(spec):
+def _check_tuning(spec, recorded):
     tuning = spec["tuning"]
-    if (type(tuning) is not dict or tuning.keys() != {"model", "spacing", "offset"}
+    if (type(tuning) is not dict or tuning.keys() - {"trim"} != {"model", "spacing", "offset"}
             or type(tuning["model"]) is not str or not tuning["model"]):
         raise ValueError("拼接微调记录不完整")
     for key in ("spacing", "offset"):
@@ -60,8 +67,18 @@ def _check_tuning(spec):
                 or type(item["auto"]) is not int or type(item["final"]) is not int
                 or (not item["manual"] and item["auto"] != item["final"])):
             raise ValueError("拼接微调数值或来源无效")
-    _check_offset(tuning["offset"]["auto"], MAX_OFFSET)
+    _check_offset(tuning["offset"]["auto"], FLUSH_OFFSET)
     spacing = tuning["spacing"]
+    if "trim" in tuning:
+        item = tuning["trim"]
+        if type(item) is not dict or item.keys() != {"auto", "final", "manual"} or item["manual"] is not True:
+            raise ValueError("拼接裁边记录不完整")
+        trim, final = spec.get("trim", [0, 0]), _trim_pair(item["final"])
+        # 写回后还可能追加去白边，记录里的实际裁量只会比手调时更宽。
+        same = all(a >= b for a, b in zip(trim, final)) if recorded else trim == final
+        # 手动裁边时两侧各有裁量，间距只表示加缝，不再用负值表示裁边。
+        if not same or _trim_pair(item["auto"]) == final or min(spacing["auto"], spacing["final"]) < 0:
+            raise ValueError("拼接裁边记录与确认的预览不一致")
     # 先去白边再加缝时裁量与间距并存，历史上还可能追加去白边。
     if (not -MAX_PIXELS <= spacing["auto"] <= MAX_GAP
             or max(0, spacing["final"]) != spec.get("gap", 0)
@@ -70,17 +87,24 @@ def _check_tuning(spec):
         raise ValueError("拼接微调记录与确认的预览不一致")
 
 
-def validate(spec):
+def validate(spec, *, recorded=False):
+    """recorded 表示核对已写回的记录，手动裁边后可能又追加过去白边。"""
     if not isinstance(spec, dict) or spec.keys() - _OPTIONAL != _REQUIRED:
         raise ValueError("拼接参数不完整")
     _trim_pair(spec.get("trim", [0, 0]))
+    if "lean" in spec:
+        lean = spec["lean"]
+        # 摆正是去白边的一部分，不裁边就保留原样。
+        if (type(lean) is not list or len(lean) != 2 or any(type(n) is not int for n in lean)
+                or not any(lean) or not any(spec.get("trim", ()))):
+            raise ValueError("接缝摆正参数无效")
     _check_offset(spec.get("offset", 0))
     if "gap" in spec or "gap_color" in spec:
         if not spec.get("gap") or spec.get("gap_color") not in ("black", "white"):
             raise ValueError("拼接间距或填色无效")
         _check_gap(spec["gap"])
     if "tuning" in spec:
-        _check_tuning(spec)
+        _check_tuning(spec, recorded)
     names, angles = spec["names"], spec["angles"]
     if (type(names) is not list or len(names) != 2 or names[0] == names[1]
             or any(type(n) is not str or not n or "\0" in n for n in names)
@@ -603,10 +627,10 @@ def _ink_map(light, rgb, jpeg, rims):
 
 
 def _paper_width(light, rgb, jpeg, rims, marks=None, limit=None):
-    """返回原有宽度和跳过污点后的宽度。marks 是两页互相印证的透印和装订孔，limit 是可裁上限。"""
+    """返回原有宽度、跳过污点后的宽度和其中不靠齐边的宽度。marks 是两页互相印证的透印和装订孔，limit 是可裁上限。"""
     found = _ink_map(light, rgb, jpeg, rims)
     if found is None:
-        return 0, 0
+        return 0, 0, 0
     paper, contrast, tint, base, saturation, ink = found
 
     def settle(cut):
@@ -638,6 +662,7 @@ def _paper_width(light, rgb, jpeg, rims, marks=None, limit=None):
         return max(plain, settle(more)) if more > cut else plain
 
     colored = tint > saturation
+    clear = ink
     wider = _skip_specks(ink, cut, light, colored)
     if wider <= cut:
         wider = _grey_margin(ink, cut, light, colored)
@@ -664,7 +689,17 @@ def _paper_width(light, rgb, jpeg, rims, marks=None, limit=None):
         # 以免退回原有宽度、反比单页的结果少裁。
         if limit is None or more < limit:
             result = max(result, more)
-    return plain, result
+    rough = result
+    # 许多笔画齐齐断在一条直线上时，线外是纸边，直接裁到这条线。
+    edge = find_edge(clear, light, colored, paper)
+    more = edge_cut(edge)
+    if more > result and (limit is None or more < limit):
+        result = max(result, widen(more))
+    if result > plain:
+        flush = edge_flush(edge, result)
+        if limit is None or flush < limit:
+            result = flush
+    return plain, result, rough
 
 
 _MAX_BANDS = 16
@@ -693,18 +728,19 @@ def _strip(page, vertical, first, limit):
 def _margin(page, vertical, first, limit, strip=None, marks=None):
     """测量直边，再逐行测量剩下的窄条白纸。没有发现可靠画面边界时不直切。"""
     if limit <= 0:
-        return 0, 0, None
+        return 0, 0, 0, None
     light, rgb, jpeg, rims = strip or _strip(page, vertical, first, limit)
-    cut, wider = _paper_width(light, rgb, jpeg, rims, marks, limit)
+    cut, wider, rough = _paper_width(light, rgb, jpeg, rims, marks, limit)
     if cut >= limit:
         cut = cut if cut == limit else 0
-        return cut, cut, None
+        return cut, cut, cut, None
     # 斜边额外让出的部分比普通纸边更严格，不能包含画线、彩色或尘点。
     band = rgb[cut:min(limit, cut + _MAX_SLOPE)]
     blank = (band.min(axis=2) >= (239 if jpeg else 255)) & (np.ptp(band, axis=2) <= 8)
     for edge, length in rims.items():
         blank[:max(0, length - cut), edge] = True
-    return cut, (wider if wider < limit else cut), np.logical_and.accumulate(blank, axis=0).sum(axis=0)
+    wider, rough = (more if more < limit else cut for more in (wider, rough))
+    return cut, wider, rough, np.logical_and.accumulate(blank, axis=0).sum(axis=0)
 
 
 def _sloped_seam(left, right):
@@ -881,26 +917,30 @@ def _set_off(strips, previous):
     return marks
 
 
-def _measure_edges(pages, vertical, previous=(0, 0)):
-    """返回原有裁量、斜缝，以及跳过白边污点后的直切量。"""
-    result, wider, runs = [], [], []
+def _measure_edges(pages, vertical, previous=(0, 0), level=False):
+    """返回原有裁量、斜缝、跳过白边污点后的直切量，以及其中不靠画面齐边的直切量。level 表示两页已摆正。"""
+    result, wider, rough, runs = [], [], [], []
     limits = [_limit(page.size[int(vertical)] + old) - old for page, old in zip(pages, previous)]
     strips = [_strip(page, vertical, i == 0, limit) if limit > 0 else None
               for i, (page, limit) in enumerate(zip(pages, limits))]
     marks = _set_off(strips, previous)
     for i, (page, old, limit) in enumerate(zip(pages, previous, limits)):
-        amount, more, remaining = _margin(page, vertical, i == 0, limit, strips[i], marks[i])
+        amount, more, less, remaining = _margin(page, vertical, i == 0, limit, strips[i], marks[i])
         result.append(old + amount)
         wider.append(old + more)
+        rough.append(old + less)
         runs.append(remaining)
     extra, bands = _sloped_seam(*runs) if all(result) else (0, [])
+    if level and sum(result) + extra <= sum(wider):
+        # 摆正后齐边与接缝平行，直裁能裁得更多时不必再分段。
+        extra, bands = 0, []
     result[1] += extra
-    return result, bands, wider
+    return result, bands, wider, rough
 
 
 def _plan(pages, vertical, previous=(0, 0)):
     # 斜缝只按原有直边判断，跳过污点不改变斜缝裁量。
-    result, bands, wider = _measure_edges(pages, vertical, previous)
+    result, bands, wider, _ = _measure_edges(pages, vertical, previous)
     return (result, bands) if bands else (wider, bands)
 
 
@@ -908,11 +948,41 @@ def _detect(pages, vertical, previous=(0, 0)):
     return _plan(pages, vertical, previous)[0]
 
 
-def _join_edges(pages, vertical):
-    """取可裁上限，沿用旧白边优先级，已入队的斜边参数不会改变。"""
-    trim, bands, wider = _measure_edges(pages, vertical)
+def _cut_edge(page, vertical, first):
+    """画面齐边的深度（取最浅处）、它相对接缝斜了多少像素，以及是不是整幅画面都断在这里。
+    找不到齐边或齐边是画格边框时深度为 None，不必摆正时斜度为 0。"""
+    limit = _limit(page.size[int(vertical)])
+    light, rgb, jpeg, rims = _strip(page, vertical, first, limit)
+    found = _ink_map(light, rgb, jpeg, rims)
+    if found is None:
+        return None, 0, False
+    paper, _, tint, _, saturation, ink = found
+    edge = find_edge(ink, light, tint > saturation, paper)
+    lean = edge_lean(edge)
+    depth = float(edge.depth.min()) if edge and not edge.framed else None
+    return depth, lean if abs(lean) <= limit else 0, bool(edge and edge.sliced)
+
+
+def _cut_edges(pages, vertical):
+    """两页齐边的深度和斜度。没有整幅画面的齐边时深度为 None。"""
+    found = [_cut_edge(page, vertical, i == 0) for i, page in enumerate(pages)]
+    # 留白多的一页断口少，单看它拿不准。另一页确是整幅画面被切断时，两页多半是同一幅跨页，也认它的齐边。
+    sure = any(sliced for *_, sliced in found)
+    return [depth if sure else None for depth, *_ in found], [lean for _, lean, _ in found]
+
+
+def _straighten(pages, vertical, leans):
+    """按齐边摆正两页，没有斜边的一页原样返回。"""
+    return [lean_page(page, vertical, i == 0, lean) if lean else page
+            for i, (page, lean) in enumerate(zip(pages, leans))]
+
+
+def _find_trim(pages, vertical, level=False):
+    """取可裁上限，沿用旧白边优先级，已入队的斜边参数不会改变。level 表示两页已摆正。
+    返回裁量、分段、是否黑边，以及不靠画面齐边时的裁量。"""
+    trim, bands, wider, rough = _measure_edges(pages, vertical, level=level)
     if bands:
-        return trim, bands, False
+        return trim, bands, False, trim
     least = 0
     if not any(trim):
         # 两侧的弱证据互相印证时才成立，先于只看单侧的清理。
@@ -921,11 +991,20 @@ def _join_edges(pages, vertical):
         else:
             black = black_edges(pages, vertical)
             if any(black):
-                return black, [], True
+                return black, [], True, black
     # 跳过污点后的裁量与原有结果各自再清理纸边，取较宽者，保证不比原来少裁。
-    clean = [max(least, *(clear_rim(page, vertical, i == 0, edge) for edge in {old, cut}))
-             for i, (page, old, cut) in enumerate(zip(pages, trim, wider))]
-    return clean, [], False
+    clean, loose = [], []
+    for i, (page, *cuts) in enumerate(zip(pages, trim, wider, rough)):
+        rim = {cut: clear_rim(page, vertical, i == 0, cut) for cut in set(cuts)}
+        old, cut, less = (rim[cut] for cut in cuts)
+        clean.append(max(least, old, cut))
+        loose.append(max(least, old, less))
+    return clean, [], False, loose
+
+
+def _join_edges(pages, vertical, level=False):
+    """返回裁量、分段和是否黑边。"""
+    return _find_trim(pages, vertical, level)[:3]
 
 
 def cross_layout(first, second, offset=0):
@@ -959,7 +1038,7 @@ def layout(sizes, angles, vertical, trim=(0, 0), *, gap=0, offset=0):
 
 def check_details(details, first):
     """从操作记录恢复前核对像素边界，拒绝损坏的记录。"""
-    validate({k: details[k] for k in _REQUIRED | _OPTIONAL if k in details})
+    validate({k: details[k] for k in _REQUIRED | _OPTIONAL if k in details}, recorded=True)
     sizes = details.get("sizes")
     positions = details.get("positions")
     if (not isinstance(sizes, list) or len(sizes) != 2
@@ -976,6 +1055,11 @@ def check_details(details, first):
     offset = details.get("offset", 0)
     size, boxes = layout(sizes, details["angles"], details["vertical"], trim,
                          gap=details.get("gap", 0), offset=offset)
+    axis = int(details["vertical"])
+    for box, cut, lean in zip(boxes, trim, details.get("lean", (0, 0))):
+        width, length = box[2+axis] - box[axis] + cut, box[3-axis] - box[1-axis]
+        if abs(lean) > min(length * MAX_TILT + 1, _limit(width)):
+            raise ValueError("拼接记录的摆正幅度无效")
     if any(w*h > MAX_PIXELS for w,h in sizes):
         raise ValueError("拼接记录中的原图尺寸超出限制")
     if size != details.get("output_size") or boxes != details.get("boxes") or size[0]*size[1] > MAX_PIXELS:
@@ -1033,6 +1117,9 @@ def restore_part(merged, details, index):
                     page.paste(strip, _seam_box(vertical, amount, *band))
             else:
                 page.paste("white", _seam_box(vertical, split-details.get("gap", 0), *band))
+        lean = details.get("lean", (0, 0))[index]
+        if lean:
+            page = stack.enter_context(lean_page(page, vertical, index == 0, lean, undo=True))
         return page.rotate(details["angles"][index], expand=True)
 
 
@@ -1049,11 +1136,18 @@ def _read_pair(z, spec, stack):
         with prepare_image(data) as image:
             sizes.append(list(image.size))
             images.append(stack.enter_context(image.rotate(-angle, expand=True)))
+    if "lean" in spec:
+        # 排队预览与写回都从原页重新测量，原书或算法变过就不按旧的幅度搬动画面。
+        _, leans = _cut_edges(images, spec["vertical"])
+        if leans != spec["lean"]:
+            raise ValueError("接缝摆正幅度与预览不一致，请重新预览")
+        images = _straighten(images, spec["vertical"], spec["lean"])
     return images, sizes, formats
 
 
 def _assemble(images, vertical, trim, bands=(), *, gap=0, gap_color="black", offset=0):
-    if gap_color not in ("black", "white") or (bands and not all(trim)):
+    # 分段让给右页的像素都取自第二页裁掉的那条。再次去白边时第一页可能已裁够，这次的裁量可以是 0。
+    if gap_color not in ("black", "white") or any(band[2] > trim[1] for band in bands):
         raise ValueError("拼接间距或填色无效")
     if bands and offset:
         raise ValueError("分段接缝不支持偏移")
@@ -1104,11 +1198,18 @@ def straight_limit(trim, bands):
     return [trim[0], trim[1] - max((band[2] for band in bands or ()), default=0)]
 
 
-def _checked_edges(images, vertical, trim):
+def _manual_trim(spec):
+    return "trim" in spec.get("tuning", ())
+
+
+def _checked_edges(images, vertical, trim, manual=False, level=False):
     """排队预览与写回使用相同的边界。只核对选定裁量，不再调整用户选好的间距。"""
     if not any(trim):
         return [], False
-    detected, bands, black = _join_edges(images, vertical)
+    detected, bands, black = _join_edges(images, vertical, level)
+    if manual:
+        # 用户看着预览定的裁量不受检测结果约束，一律直裁，只由 layout 核对四分之一上限。
+        return [], black
     if trim == detected:
         return bands, black
     if any(t > cap for t, cap in zip(trim, straight_limit(detected, bands))):
@@ -1120,7 +1221,7 @@ def _compose(z, first, spec):
     with ExitStack() as stack:
         images, sizes, formats = _read_pair(z, spec, stack)
         trim = spec.get("trim", [0, 0])
-        bands, black = _checked_edges(images, spec["vertical"], trim)
+        bands, black = _checked_edges(images, spec["vertical"], trim, _manual_trim(spec), "lean" in spec)
         joined, boxes = _assemble(images, spec["vertical"], trim, bands, offset=spec.get("offset", 0),
                                   gap=spec.get("gap", 0), gap_color=spec.get("gap_color", "black"))
         with joined:
@@ -1133,12 +1234,15 @@ class BookChanged(ValueError):
 
 def preview_join(path, spec, max_side=2200, *, loaded=None):
     """返回全裁预览及可裁上限。仅在本次预览附带原缝、自动调距缩略图和建议。
+    spec 带 trim 时按指定裁量直裁，不检测白边，只重新对齐和调距。
 
     两页读进内存后调用 loaded。之后不再打开原书，调用方可以先放开书锁。
     """
     from .ledger import stamp
 
     validate(spec)
+    # 每次都从原页重新测量要不要摆正，不沿用上一次预览的幅度。
+    spec = {k: v for k, v in spec.items() if k != "lean"}
     path = Path(path)
     if path.suffix.lower() not in PACKAGES or stamp(path) != spec["stamp"]:
         raise BookChanged("原书已变化，请重新打开前后页")
@@ -1153,31 +1257,60 @@ def preview_join(path, spec, max_side=2200, *, loaded=None):
         return _fit_join(images, spec, max_side)
 
 
+def _levelled(pages, vertical, leans, edges, found):
+    """摆正是否让白边裁得更干净。found 是摆正后的裁量，edges 是齐边深度。"""
+    trim, bands, black = found[:3]
+    if black or not any(trim):
+        return False
+    if not bands and all(cut >= edge - _NEAR_EDGE for cut, edge, lean in zip(trim, edges, leans) if lean):
+        return True
+    # 没裁到齐边，说明线外有东西挡着，或这条斜线没认准。摆正本身平均每侧多去掉一半斜度的白纸，
+    # 连同裁量合计仍不如原页裁得多时，保留原页。
+    return sum(trim) + sum(map(abs, leans)) / 2 >= sum(_join_edges(pages, vertical)[0])
+
+
 def _fit_join(images, spec, max_side):
     """按内存中的两页找出裁边、位移和间距，合成各种缩略图。"""
     vertical = spec["vertical"]
-    trim, bands, black = _join_edges(images, vertical)
+    given = list(spec["trim"]) if "trim" in spec else None
+    # 画面齐边是斜的就先摆正，裁边、位移和间距都按摆正后的画面算。不裁边时保留原页。
+    pages = images
+    edges, lean = _cut_edges(pages, vertical)
+    found = None
+    if any(lean):
+        images = _straighten(pages, vertical, lean)
+        # 手动裁边时也按自动裁量决定要不要摆正，调裁量时画面不会忽斜忽正。
+        if given is None or any(given):
+            found = _find_trim(images, vertical, True)
+        if found and not _levelled(pages, vertical, lean, edges, found):
+            found = None
+        if not found:
+            images, lean = pages, [0, 0]
+    if given is not None:
+        trim, bands, black, rough = given, [], False, given
+    else:
+        trim, bands, black, rough = found or _find_trim(pages, vertical)
     sizes = [im.size for im in images]
     axis = int(vertical)
     base_trim = any(trim) and not black
     base = trim if base_trim else [0, 0]
 
-    def thumbnail(cuts, seam, offset, **extra):
-        with _assemble(images, vertical, cuts, seam, offset=offset, **extra)[0] as joined:
+    def thumbnail(source, cuts, seam, offset, **extra):
+        with _assemble(source, vertical, cuts, seam, offset=offset, **extra)[0] as joined:
             size = joined.size
             joined.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
             if offset:
                 joined.info["offset"] = offset
             return joined.copy(), size
 
-    def alternate(cuts, offset):
+    def alternate(source, cuts, offset):
         (w, h), boxes = layout(sizes, [0, 0], vertical, cuts, offset=offset)
         if w*h <= MAX_PIXELS:
-            return thumbnail(cuts, (), offset)[0]
+            return thumbnail(source, cuts, (), offset)[0]
         # 未裁时可能超限。按原布局直接绘制缩略图，不分配原尺寸画布或丢掉偏移。
         scale = min(max_side / max(w, h), (MAX_PIXELS / (w*h)) ** .5)
         out = Image.new("RGB", (max(1, int(w*scale)), max(1, int(h*scale))), "white")
-        for i, (page, box) in enumerate(zip(images, boxes)):
+        for i, (page, box) in enumerate(zip(source, boxes)):
             x, y, r, b = (int(n*scale) for n in box)
             bounds = [0, 0, *page.size]
             if i == 0:
@@ -1199,49 +1332,94 @@ def _fit_join(images, spec, max_side):
         return _SHRINK.submit(job, *args, **extra).result if eager else partial(job, *args, **extra)
 
     def views(offset):
-        # 全裁图和未裁图只随位移变化，与间距无关。
-        return (start(thumbnail, trim, bands, offset),
-                start(alternate, [0, 0], offset) if any(trim) else None)
+        # 全裁图和未裁图只随位移变化，与间距无关。未裁图用原页，摆正过的另备一张，供手动裁边时立即显示。
+        return (start(thumbnail, images, trim, bands, offset),
+                start(alternate, pages, [0, 0], offset) if any(trim) else None,
+                start(alternate, images, [0, 0], offset) if any(lean) else None)
 
     # 多数拼接最后都不移位。先按居中合成，与下面的计算同时进行，真要移位时再重做。
     ready = views(offset)
-    fallback_gap = 0
-    if not bands and "offset" not in spec:
-        offset, fallback_gap = choose_alignment(images, vertical, trim)
-    raw, _ = layout(sizes, [0, 0], vertical, base, offset=offset)
-    if offset and raw[0]*raw[1] > MAX_PIXELS:
-        if "offset" in spec:
-            raise ValueError("拼接后像素超过单页上限，保留原书")
-        # 自动建议不能让原本可用的拼接越过像素上限。
-        offset, fallback_gap = 0, 0
-        raw, _ = layout(sizes, [0, 0], vertical, base)
-    available = MAX_PIXELS // raw[1-axis] - raw[axis]
-    suggested, gap = choose_spacing(images, vertical, trim, bands, black=black,
-                                    max_gap=max(0, min(MAX_GAP, available)), offset=offset,
-                                    fallback_gap=fallback_gap)
-    if not (bands or black or vertical or "offset" in spec):
-        # 联合估计只在有把握时改写，移动后仍须满足像素上限。
-        joint = choose_joint(images, vertical, trim, (offset, gap), max(0, min(MAX_GAP, available)))
-        if joint:
-            moved, _ = layout(sizes, [0, 0], vertical, base, offset=joint[0])
-            if moved[0]*moved[1] <= MAX_PIXELS and joint[1] <= MAX_PIXELS // moved[1-axis] - moved[axis]:
+    # 齐边外露着白纸，说明扫描没有丢掉这一页的装订边。两页都是，裁到齐边后多半直接贴合即可。
+    # 画面一直印到扫描边缘时看不出丢没丢，仍按原来的方法找。只为个别笔尖留下几像素时也算裁到了。
+    paper = [edge is not None and edge >= _NEAR_EDGE and edge - cut <= max(_NEAR_EDGE, edge / 6)
+             for edge, cut in zip(edges, trim)]
+    complete = any(paper) and None not in edges
+    # 只有一页露着白纸时，齐边还须改变裁量或摆正画面，才足以断定没有缺条。
+    whole = all(paper) or complete and (any(lean) or trim != rough)
+    # 横拼才把位移和间距放在一起估计，用户定好位移时不再改。
+    free = not (bands or black or vertical or "offset" in spec)
+
+    def room(offset):
+        """错开 offset 后还能加多宽的间距，像素已经超限时为负。"""
+        size, _ = layout(sizes, [0, 0], vertical, base, offset=offset)
+        return MAX_PIXELS // size[1-axis] - size[axis]
+
+    def estimate(cuts, offset):
+        """按裁量 cuts 处的画面估计建议裁量、位移和间距。"""
+        fallback_gap = 0
+        if not bands and "offset" not in spec:
+            offset, fallback_gap = choose_alignment(images, vertical, cuts)
+            if offset and room(offset) < 0:
+                # 自动建议不能让原本可用的拼接越过像素上限。
+                offset, fallback_gap = 0, 0
+        limit = max(0, min(MAX_GAP, room(offset)))
+        suggested, gap = choose_spacing(images, vertical, cuts, bands, black=black, max_gap=limit, offset=offset,
+                                        fallback_gap=fallback_gap)
+        if free:
+            # 联合估计只在有把握时改写，移动后仍须满足像素上限。
+            joint = choose_joint(images, vertical, cuts, (offset, gap), limit, whole)
+            if joint and complete and 0 < joint[1] <= _SLIM_GAP:
+                # 看得出没有缺条，窄缝多半是位移没找准时凑出来的。附近有贴合的峰值就用它。
+                shift = choose_flush(images, vertical, cuts, guess=joint[0])
+                joint = joint[0] if shift is None else shift, 0
+            if joint and joint[1] <= room(joint[0]):
                 offset, gap = joint
+        return suggested, offset, gap
+
+    if "offset" in spec and offset and room(offset) < 0:
+        raise ValueError("拼接后像素超过单页上限，保留原书")
+    flush = None
+    if free and all(paper):
+        # 手动裁进画面时缝上缺了一条，两边不再对得上。先在齐边处量位移，量不出再按实际裁量找。
+        edge = [min(cut, round(depth)) for cut, depth in zip(trim, edges)]
+        if sum(trim) - sum(edge) > _OVERCUT:
+            flush = choose_flush(images, vertical, edge)
+        if flush is None:
+            flush = choose_flush(images, vertical, trim)
+    if flush is not None:
+        suggested, offset, gap = list(trim), flush if room(flush) >= 0 else 0, 0
+    else:
+        suggested, offset, gap = estimate(trim, offset)
+        extra = sum(trim) - sum(rough)
+        if not (bands or black) and 0 < extra <= 2 * _SLIM_GAP:
+            # 按齐边多裁一点不该让结论翻转。按原裁量再估计一遍，从间距里扣掉多裁的部分，相差明显时以它为准。
+            # 摆正搬动过画面，只用来核对新冒出来的黑缝。
+            _, shift, less = estimate(rough, guess)
+            less = max(0, less - extra)
+            if any(lean):
+                gap = gap if less else 0
+            elif abs(less - gap) >= _NEAR_EDGE or not offset and abs(shift) > _OVERCUT:
+                offset, gap = shift, less
 
     if offset != guess:
         ready = views(offset)
     color = "black"
-    spaced = start(thumbnail, base, bands, offset, gap=gap, gap_color=color) if gap else None
-    whole, uncut = ready
+    spaced = start(thumbnail, images, base, bands, offset, gap=gap, gap_color=color) if gap else None
+    whole, uncut, level = ready
     preview, size = whole()
     preview.info["prefer_trim"] = any(suggested)
+    if given is not None:
+        preview.info["given_trim"] = True
     if base_trim:
         preview.info["base_trim"] = True
+    if level:
+        preview.info.update(lean=lean, level=level())
     if gap:
         preview.info.update(gap=gap, gap_color=color, spaced=spaced()[0])
     if uncut:
         preview.info["untrimmed"] = uncut()
         if not base_trim and any(suggested) and suggested != trim:
-            preview.info["adjusted"] = alternate(suggested, offset)
+            preview.info["adjusted"] = alternate(images, suggested, offset)
             preview.info["suggested_trim"] = suggested
     if bands:
         preview.info["seam"] = bands

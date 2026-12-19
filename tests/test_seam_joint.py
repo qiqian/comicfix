@@ -449,7 +449,7 @@ class JointTests(TestCase):
         pages = strokes(12)
         decide = seam_joint._decide
 
-        def missing_at_the_seam(a, b, old, max_gap, adjacent=True, respace=None, edges=(0, 0)):
+        def missing_at_the_seam(a, b, old, max_gap, adjacent=True, respace=None, edges=(0, 0), whole=False):
             if any(edges):
                 return decide(a, b, old, max_gap, adjacent, respace, edges)
             return old[0], seam_joint.MISSING_GAP

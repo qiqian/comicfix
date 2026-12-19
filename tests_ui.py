@@ -876,7 +876,7 @@ def check(root, app_class):
                     window.swap_button.invoke()
                     wait(lambda: window.confirm_button.instate(["!disabled"]))
                     assert window.spacing_entry.get() == "0" and window.spacing_minus.instate(["disabled"])
-                    assert "去白边 10 像素，直接贴合" in window.trim_status["text"]
+                    assert "去白边 左 4、右 6 像素，直接贴合" in window.trim_status["text"]
                     assert window.spec["trim"] == [4, 6] and window.spread.size == (190, 90)
                     assert "gap" not in window.spec and "gap_color" not in window.spec
                     assert window.spread.getpixel((95, 8)) == (0, 0, 255)

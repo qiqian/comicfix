@@ -491,6 +491,87 @@ class DeferredUI(TestCase):
             self.assertIn("自动调距", window.trim_status["text"])
             self.assertEqual(window.spec["trim"], [1, 2])
 
+    def test_panel_refresh_keeps_manual_cut_and_queues_it(self):
+        panel, window = self.app.review, self.pages
+        window.join_buttons[2, False].invoke()
+        self.wait_for_preview()
+        self.assertEqual([text.get() for text in window.trim_texts], ["0", "0"])
+        for side, value in enumerate((3, 1)):
+            window.trim_controls[side][1].delete(0, "end")
+            window.trim_controls[side][1].insert(0, str(value))
+        window.offset_plus.invoke()
+        panel.start_comparison(window, trial=window.snapshot())
+        # 刷新后先显示恢复的裁量，重新对齐完才能接受。
+        self.wait(lambda: window.trim_choice)
+        self.assertTrue(window.confirm_button.instate(["disabled"]))
+        self.wait_for_preview()
+        self.assertEqual([text.get() for text in window.trim_texts], ["3", "1"])
+        self.assertIn("手动裁边 左 3、右 1 像素", window.trim_status["text"])
+        self.assertEqual((window.spec["trim"], window.spec["offset"]), ([3, 1], 1))
+        # 关着裁边时刷新，再打开仍是原来的手动裁量。
+        window.trim_toggle.invoke()
+        panel.start_comparison(window, trial=window.snapshot())
+        self.wait_for_preview()
+        self.assertNotIn("trim", window.spec)
+        window.trim_toggle.invoke()
+        self.wait_for_preview()
+        self.assertEqual(window.spec["trim"], [3, 1])
+        window.confirm_button.invoke()
+        self.wait(lambda: self.app.queued_jobs == 1 and not panel.busy)
+        with self.app.workspace.use() as db:
+            (saved,), = db.conn.execute("SELECT join_info FROM repair_queue")
+        saved = json.loads(saved)
+        self.assertEqual((saved["trim"], saved["offset"]), ([3, 1], 1))
+        self.assertEqual(saved["tuning"]["trim"], dict(auto=[0, 0], final=[3, 1], manual=True))
+        self.assertEqual(digest(self.book), self.original)
+
+    def test_dragging_divider_leaves_room_for_both_cuts(self):
+        root, window = self.root, self.pages
+        root.attributes("-alpha", 0)
+        root.geometry("%dx%d+-6000+-5000" % root.minsize())
+        root.deiconify()
+        right = window.win.master
+        divider = right.master
+        window.join_buttons[2, False].invoke()
+        self.wait_for_preview()
+
+        def check_visible():
+            for control in (window.trim_auto, window.trim_toggle, window.confirm_button,
+                            *(c for side in window.trim_controls for c in side)):
+                with self.subTest(vertical=window.vertical, control=str(control)):
+                    self.assertGreaterEqual(control.winfo_width(), control.winfo_reqwidth())
+                    # 放不下时控件仍报告正常尺寸，是被上层容器裁掉的，逐层检查。
+                    parent = control.master
+                    while parent is not root:
+                        x = control.winfo_rootx() - parent.winfo_rootx()
+                        self.assertGreaterEqual(x, 0)
+                        self.assertLessEqual(x + control.winfo_width(), parent.winfo_width())
+                        parent = parent.master
+
+        for vertical in (False, True):
+            # 第二轮是在分隔条已拖到最窄时直接切到竖拼，控件不能因换了箭头而放不下。
+            window.axis_buttons[vertical].invoke()
+            self.wait_for_preview()
+            root.update()
+            check_visible()
+            needed = max(window.options.winfo_reqwidth() + 28, window.trim_box.winfo_reqwidth() + 20)
+            total, y = divider.winfo_width(), divider.winfo_height() // 2
+            for start in (total // 2, None):
+                # 先从中间拖，再从停住的地方继续往右拖。拖动中和停手后都要留够位置。
+                if start:
+                    divider.sashpos(0, start)
+                    root.update()
+                start = divider.sashpos(0)
+                root.tk.call("ttk::panedwindow::Press", divider, start + 1, y)
+                for x in range(start + 1, total - 90, 23):
+                    root.tk.call("ttk::panedwindow::Drag", divider, x, y)
+                    root.update()
+                    self.assertGreaterEqual(right.winfo_width(), needed)
+                root.tk.call("ttk::panedwindow::Release", divider, x, y)
+                root.update()
+                self.assertLess(right.winfo_width(), needed + 30)
+                check_visible()
+
     def test_gap_and_manual_spacing_use_original_pixel_units_and_no_rereads(self):
         window = self.pages
 
@@ -573,7 +654,7 @@ class DeferredUI(TestCase):
             self.wait_for_preview()
             self.assertIs(window.spread, spaced)
             self.assertIn("38 × 30", window.preview_title["text"])
-            self.assertIn("去白边 7 像素，加黑缝 5 像素", window.trim_status["text"])
+            self.assertEqual(window.trim_status["text"], "自动去白边 左 3、右 4 像素，自动加黑缝 5 像素")
             self.assertIn("0 直接贴合", window.spacing_hint["text"])
             self.assertEqual(window.spacing_entry.get(), "5")
             self.assertEqual(window.spec["trim"], [3, 4])

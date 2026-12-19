@@ -71,10 +71,12 @@ class SpreadGapTests(TestCase):
         spread.validate(dict(spec, tuning=tuning))
         # 手调位移可超出自动搜索范围，自动值仍须在搜索范围内。
         spread.validate(dict(spec, offset=66, tuning=dict(tuning, offset=dict(offset, final=66, manual=True))))
+        # 两页都裁到切断线时，自动位移可到 96。
+        spread.validate(dict(spec, offset=-96, tuning=dict(tuning, offset=dict(offset, auto=-96, final=-96))))
         for bad in (None, {}, dict(tuning, spacing=dict(spacing, manual=1)),
                     dict(tuning, spacing=dict(spacing, final=-4)), dict(tuning, spacing=dict(spacing, final=1)),
                     dict(tuning, offset=dict(offset, auto=1)), dict(tuning, offset=dict(offset, auto=False)),
-                    dict(tuning, offset=dict(offset, auto=-49, manual=True)),
+                    dict(tuning, offset=dict(offset, auto=-97, manual=True)),
                     dict(tuning, offset=dict(offset, final=3, manual=True))):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 spread.validate(dict(spec, tuning=bad))

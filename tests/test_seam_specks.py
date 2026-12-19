@@ -195,8 +195,9 @@ def old_rule(ink, cut, *args):
 
 @contextmanager
 def old_rules():
-    # 越过污点的两条规则都不用，即原来的结果。
-    with patch("comicfix.spread._skip_specks", old_rule), patch("comicfix.spread._grey_margin", old_rule):
+    # 越过污点的规则和按齐边裁都不用，即原来的结果。
+    with (patch("comicfix.spread._skip_specks", old_rule), patch("comicfix.spread._grey_margin", old_rule),
+          patch("comicfix.spread.find_edge", return_value=None)):
         yield
 
 

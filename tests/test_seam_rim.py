@@ -191,16 +191,16 @@ class ClearRimTests(TestCase):
     def test_join_only_adds_to_plain_plan_and_keeps_bands(self):
         pages = [Image.fromarray(rim_sample()).convert("RGB") for _ in range(2)]
         pages[0] = pages[0].transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-        with patch("comicfix.spread._measure_edges", return_value=([2, 1], [], [2, 1])):
+        with patch("comicfix.spread._measure_edges", return_value=([2, 1], [], [2, 1], [2, 1])):
             self.assertEqual(_join_edges(pages, False), ([6, 6], [], False))
         bands = [(0, 800, 2, 1), (800, 1600, 1, 2)]
-        with patch("comicfix.spread._measure_edges", return_value=([2, 2], bands, [2, 2])):
+        with patch("comicfix.spread._measure_edges", return_value=([2, 2], bands, [2, 2], [2, 2])):
             self.assertEqual(_join_edges(pages, False), ([2, 2], bands, False))
 
     def test_black_borders_and_faded_pair_keep_their_own_result(self):
         black = black_sample(True, 8), black_sample(False, 11)
         faded = sample(True), sample(False)
-        with patch("comicfix.spread._measure_edges", return_value=([0, 0], [], [0, 0])):
+        with patch("comicfix.spread._measure_edges", return_value=([0, 0], [], [0, 0], [0, 0])):
             self.assertEqual(_join_edges(black, False), ([8, 11], [], True))
             trim, bands, is_black = _join_edges(faded, False)
             self.assertTrue(min(trim) >= 1 and not bands and not is_black)

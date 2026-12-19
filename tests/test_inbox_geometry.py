@@ -46,8 +46,11 @@ class InboxGeometryTests(TestCase):
         self.submit = Mock()
         def detect(spec):
             preview, size = neighbors.spread_preview([image, current], [image.size, current.size], spec["vertical"])
+            # 手动裁边后会重新对齐，照指定的裁量返回。
+            trim = spec.get("trim", [0, 0])
+            preview.info["base_trim"] = any(trim)
             result = Future()
-            result.set_result((preview, size, [0, 0]))
+            result.set_result((preview, size, trim))
             return result
         inline.show(current, 90, "stamp", pages, self.submit, detect)
         self.inline = inline
@@ -151,7 +154,10 @@ class InboxGeometryTests(TestCase):
                 pages.axis_buttons[vertical].invoke()
                 self.check_controls(*pages.axis_buttons.values(), pages.swap_button, pages.trim_auto,
                                     pages.spacing_minus, pages.spacing_entry, pages.spacing_plus,
-                                    pages.discard_button, pages.confirm_button, pages.rotate_spread_button, pages.trim_toggle)
+                                    pages.discard_button, pages.confirm_button, pages.rotate_spread_button, pages.trim_toggle,
+                                    *pages.trim_names, *(c for side in pages.trim_controls for c in side))
+                # 状态里有两侧裁量和可输入的范围，不能被控件挤没。
+                self.assertGreaterEqual(pages.trim_status.winfo_width(), .7 * pages.trim_status.winfo_reqwidth())
                 discard, confirm = pages.discard_button, pages.confirm_button
                 self.assertEqual(confirm.winfo_x(), discard.winfo_x() + discard.winfo_width() + 4)
                 self.assertGreater(pages.rotate_spread_button.winfo_x(), confirm.winfo_x() + confirm.winfo_width())
@@ -161,6 +167,27 @@ class InboxGeometryTests(TestCase):
             self.check_pages()
             self.submit.assert_not_called()
             reposition.assert_not_called()
+
+    def test_tab_follows_visible_order_when_cut_controls_wrap(self):
+        self.open_pages(96, "529x281")
+        pages = self.inline
+        pages.join_buttons[0, False].invoke()
+        while not pages.spacing_views:
+            self.root.update()
+        cuts = [c for side in pages.trim_controls for c in side]
+        buttons = [pages.discard_button, pages.rotate_spread_button, pages.trim_toggle]
+        for size, above in (("529x281", True), ("1400x800", False), ("529x281", True)):
+            with self.subTest(size=size):
+                self.root.geometry(size)
+                pages.adjust_trim(0, 1)
+                pages.adjust_trim(1, 1)
+                self.check_controls(*cuts, *buttons)
+                self.assertEqual(pages.trim_box.winfo_y() < pages.discard_button.winfo_y(), above)
+                passed = [pages.trim_auto]
+                while (widget := passed[-1].tk_focusNext()) not in passed:
+                    passed.append(widget)
+                self.assertEqual([w for w in passed if w in cuts or w in buttons],
+                                 [*cuts, *buttons] if above else [*buttons, *cuts])
 
 
 def tearDownModule():

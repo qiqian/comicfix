@@ -41,7 +41,7 @@ class SpreadOffsetTests(TestCase):
         self.assertEqual(spread.cross_layout(20, 27, -48), (71, 51, 0))
         spec = self.book(pair())
         # 手调位移可超出自动搜索范围。
-        self.assertGreater(spread.MAX_SHIFT, spread.MAX_OFFSET)
+        self.assertGreater(spread.MAX_SHIFT, spread.FLUSH_OFFSET)
         for good in (66, -spread.MAX_SHIFT, spread.MAX_SHIFT):
             spread.validate(dict(spec, offset=good))
         self.assertEqual(spread.cross_layout(20, 27, 66), (90, 0, 63))
