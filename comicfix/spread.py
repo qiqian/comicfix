@@ -3,7 +3,9 @@
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 from hashlib import sha256
 from io import BytesIO
 from itertools import groupby
@@ -29,6 +31,9 @@ MAX_GAP = 96
 MAX_SHIFT = 300
 # 间距、平移的推荐算法独立于单页转向模型。改变推荐逻辑时更新此版本。
 SEAM_VERSION = "seam-8"
+# 缩小图片时不占用解释器锁，可以和接缝计算同时进行。合成图超过这个像素数时改为逐一处理，免得占用过多内存。
+_SHRINK = ThreadPoolExecutor(max_workers=3, thread_name_prefix="comicfix-preview")
+_EAGER_PIXELS = 24_000_000
 _REQUIRED = {"names", "angles", "vertical", "stamp"}
 _OPTIONAL = {"trim", "gap", "gap_color", "offset", "tuning"}
 
@@ -1122,92 +1127,125 @@ def _compose(z, first, spec):
             return _encode(joined, formats[first]), *joined.size, sizes, boxes, bands, black
 
 
-def preview_join(path, spec, max_side=2200):
-    """返回全裁预览及可裁上限。仅在本次预览附带原缝、自动调距缩略图和建议。"""
+class BookChanged(ValueError):
+    """预览所依据的原书已被改写，这个版本的拼接不能再提交。"""
+
+
+def preview_join(path, spec, max_side=2200, *, loaded=None):
+    """返回全裁预览及可裁上限。仅在本次预览附带原缝、自动调距缩略图和建议。
+
+    两页读进内存后调用 loaded。之后不再打开原书，调用方可以先放开书锁。
+    """
     from .ledger import stamp
 
     validate(spec)
     path = Path(path)
     if path.suffix.lower() not in PACKAGES or stamp(path) != spec["stamp"]:
-        raise ValueError("原书已变化，请重新打开前后页")
-    with ZipFile(path) as z, ExitStack() as stack:
-        _members(z, path.suffix.lower() == ".epub")
-        images, _, _ = _read_pair(z, spec, stack)
-        vertical = spec["vertical"]
-        trim, bands, black = _join_edges(images, vertical)
-        sizes = [im.size for im in images]
-        axis = int(vertical)
-        base_trim = any(trim) and not black
-        base = trim if base_trim else [0, 0]
-        offset = spec.get("offset", 0)
-        fallback_gap = 0
-        if not bands and "offset" not in spec:
-            offset, fallback_gap = choose_alignment(images, vertical, trim)
-        raw, _ = layout(sizes, [0, 0], vertical, base, offset=offset)
-        if offset and raw[0]*raw[1] > MAX_PIXELS:
-            if "offset" in spec:
-                raise ValueError("拼接后像素超过单页上限，保留原书")
-            # 自动建议不能让原本可用的拼接越过像素上限。
-            offset, fallback_gap = 0, 0
-            raw, _ = layout(sizes, [0, 0], vertical, base)
-        available = MAX_PIXELS // raw[1-axis] - raw[axis]
-        suggested, gap = choose_spacing(images, vertical, trim, bands, black=black,
-                                        max_gap=max(0, min(MAX_GAP, available)), offset=offset,
-                                        fallback_gap=fallback_gap)
-        if not (bands or black or vertical or "offset" in spec):
-            # 联合估计只在有把握时改写，移动后仍须满足像素上限。
-            joint = choose_joint(images, vertical, trim, (offset, gap), max(0, min(MAX_GAP, available)))
-            if joint:
-                moved, _ = layout(sizes, [0, 0], vertical, base, offset=joint[0])
-                if moved[0]*moved[1] <= MAX_PIXELS and joint[1] <= MAX_PIXELS // moved[1-axis] - moved[axis]:
-                    offset, gap = joint
-
-        def thumbnail(cuts, seam=(), **extra):
-            # 逐一合成、缩小，窗口只同时保留当前组合的缩略图。
-            with _assemble(images, vertical, cuts, seam, offset=offset, **extra)[0] as joined:
-                size = joined.size
-                joined.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-                if offset:
-                    joined.info["offset"] = offset
-                return joined.copy(), size
-
-        preview, size = thumbnail(trim, bands)
-        preview.info["prefer_trim"] = any(suggested)
-        if base_trim:
-            preview.info["base_trim"] = True
-        if gap:
-            color = "black"
-            spaced = thumbnail(base, bands, gap=gap, gap_color=color)[0]
-            preview.info.update(gap=gap, gap_color=color, spaced=spaced)
-        if any(trim):
-            def alternate(cuts):
-                (w, h), boxes = layout(sizes, [0, 0], vertical, cuts, offset=offset)
-                if w*h <= MAX_PIXELS:
-                    return thumbnail(cuts)[0]
-                # 未裁时可能超限。按原布局直接绘制缩略图，不分配原尺寸画布或丢掉偏移。
-                scale = min(max_side / max(w, h), (MAX_PIXELS / (w*h)) ** .5)
-                out = Image.new("RGB", (max(1, int(w*scale)), max(1, int(h*scale))), "white")
-                for i, (page, box) in enumerate(zip(images, boxes)):
-                    x, y, r, b = (int(n*scale) for n in box)
-                    bounds = [0, 0, *page.size]
-                    if i == 0:
-                        bounds[axis + 2] -= cuts[0]
-                    else:
-                        bounds[axis] = cuts[1]
-                    with page.resize((max(1, r-x), max(1, b-y)), Image.Resampling.LANCZOS, box=bounds) as part:
-                        out.paste(part, (x, y))
-                if offset:
-                    out.info["offset"] = offset
-                return out
-            preview.info["untrimmed"] = alternate([0, 0])
-            if not base_trim and any(suggested) and suggested != trim:
-                preview.info["adjusted"] = alternate(suggested)
-                preview.info["suggested_trim"] = suggested
+        raise BookChanged("原书已变化，请重新打开前后页")
+    with ExitStack() as stack:
+        with ZipFile(path) as z:
+            _members(z, path.suffix.lower() == ".epub")
+            images, _, _ = _read_pair(z, spec, stack)
         if stamp(path) != spec["stamp"]:
-            raise ValueError("预览期间原书已变化，请重新打开前后页")
-        if bands:
-            preview.info["seam"] = bands
-        return preview, size, trim
+            raise BookChanged("预览期间原书已变化，请重新打开前后页")
+        if loaded:
+            loaded()
+        return _fit_join(images, spec, max_side)
+
+
+def _fit_join(images, spec, max_side):
+    """按内存中的两页找出裁边、位移和间距，合成各种缩略图。"""
+    vertical = spec["vertical"]
+    trim, bands, black = _join_edges(images, vertical)
+    sizes = [im.size for im in images]
+    axis = int(vertical)
+    base_trim = any(trim) and not black
+    base = trim if base_trim else [0, 0]
+
+    def thumbnail(cuts, seam, offset, **extra):
+        with _assemble(images, vertical, cuts, seam, offset=offset, **extra)[0] as joined:
+            size = joined.size
+            joined.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            if offset:
+                joined.info["offset"] = offset
+            return joined.copy(), size
+
+    def alternate(cuts, offset):
+        (w, h), boxes = layout(sizes, [0, 0], vertical, cuts, offset=offset)
+        if w*h <= MAX_PIXELS:
+            return thumbnail(cuts, (), offset)[0]
+        # 未裁时可能超限。按原布局直接绘制缩略图，不分配原尺寸画布或丢掉偏移。
+        scale = min(max_side / max(w, h), (MAX_PIXELS / (w*h)) ** .5)
+        out = Image.new("RGB", (max(1, int(w*scale)), max(1, int(h*scale))), "white")
+        for i, (page, box) in enumerate(zip(images, boxes)):
+            x, y, r, b = (int(n*scale) for n in box)
+            bounds = [0, 0, *page.size]
+            if i == 0:
+                bounds[axis + 2] -= cuts[0]
+            else:
+                bounds[axis] = cuts[1]
+            with page.resize((max(1, r-x), max(1, b-y)), Image.Resampling.LANCZOS, box=bounds) as part:
+                out.paste(part, (x, y))
+        if offset:
+            out.info["offset"] = offset
+        return out
+
+    guess = offset = spec.get("offset", 0)
+    w, h = layout(sizes, [0, 0], vertical, offset=offset)[0]
+    eager = w*h <= _EAGER_PIXELS
+
+    def start(job, *args, **extra):
+        """返回取结果的函数。图不大时立即在后台合成，图很大时等取结果时才逐一合成。"""
+        return _SHRINK.submit(job, *args, **extra).result if eager else partial(job, *args, **extra)
+
+    def views(offset):
+        # 全裁图和未裁图只随位移变化，与间距无关。
+        return (start(thumbnail, trim, bands, offset),
+                start(alternate, [0, 0], offset) if any(trim) else None)
+
+    # 多数拼接最后都不移位。先按居中合成，与下面的计算同时进行，真要移位时再重做。
+    ready = views(offset)
+    fallback_gap = 0
+    if not bands and "offset" not in spec:
+        offset, fallback_gap = choose_alignment(images, vertical, trim)
+    raw, _ = layout(sizes, [0, 0], vertical, base, offset=offset)
+    if offset and raw[0]*raw[1] > MAX_PIXELS:
+        if "offset" in spec:
+            raise ValueError("拼接后像素超过单页上限，保留原书")
+        # 自动建议不能让原本可用的拼接越过像素上限。
+        offset, fallback_gap = 0, 0
+        raw, _ = layout(sizes, [0, 0], vertical, base)
+    available = MAX_PIXELS // raw[1-axis] - raw[axis]
+    suggested, gap = choose_spacing(images, vertical, trim, bands, black=black,
+                                    max_gap=max(0, min(MAX_GAP, available)), offset=offset,
+                                    fallback_gap=fallback_gap)
+    if not (bands or black or vertical or "offset" in spec):
+        # 联合估计只在有把握时改写，移动后仍须满足像素上限。
+        joint = choose_joint(images, vertical, trim, (offset, gap), max(0, min(MAX_GAP, available)))
+        if joint:
+            moved, _ = layout(sizes, [0, 0], vertical, base, offset=joint[0])
+            if moved[0]*moved[1] <= MAX_PIXELS and joint[1] <= MAX_PIXELS // moved[1-axis] - moved[axis]:
+                offset, gap = joint
+
+    if offset != guess:
+        ready = views(offset)
+    color = "black"
+    spaced = start(thumbnail, base, bands, offset, gap=gap, gap_color=color) if gap else None
+    whole, uncut = ready
+    preview, size = whole()
+    preview.info["prefer_trim"] = any(suggested)
+    if base_trim:
+        preview.info["base_trim"] = True
+    if gap:
+        preview.info.update(gap=gap, gap_color=color, spaced=spaced()[0])
+    if uncut:
+        preview.info["untrimmed"] = uncut()
+        if not base_trim and any(suggested) and suggested != trim:
+            preview.info["adjusted"] = alternate(suggested, offset)
+            preview.info["suggested_trim"] = suggested
+    if bands:
+        preview.info["seam"] = bands
+    return preview, size, trim
 
 
 def _trimmed(merged, details, requested=None):

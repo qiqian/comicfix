@@ -854,10 +854,10 @@ def check(root, app_class):
                     wait(lambda: not window.poll_id and not window.redraw)
                     started = Event()
                     detect_join = spread.preview_join
-                    def slow_detect(*args):
+                    def slow_detect(*args, **kw):
                         started.set()
                         assert allow_detection.wait(10)
-                        return detect_join(*args)
+                        return detect_join(*args, **kw)
 
                     with patch.object(spread, "preview_join", slow_detect):
                         window.join_buttons[2, False].invoke()
@@ -906,6 +906,7 @@ def check(root, app_class):
                         # 只模拟旧版预览未检出白边，真实写回、拆页和历史去白边流程照常执行。
                         window.discard_button.invoke()
                         legacy = neighbors.spread_preview([window.images[2], window.images[1]], [(100, 90)] * 2, False)
+                        window.detect.futures.clear()  # 同一组合已算过，清掉后才会重新计算。
                         with patch.object(spread, "preview_join", return_value=(*legacy, [0, 0])):
                             window.join_buttons[2, False].invoke()
                             wait(lambda: window.confirm_button.instate(["!disabled"]))

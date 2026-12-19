@@ -33,23 +33,24 @@ def _fit_edges(gray, span, threshold, *, smooth=False):
     """分明暗极性追踪梯度峰。返回边线在首列的位置、向内斜率、残差和强度。"""
     grad = gray[:, span:] - gray[:, :-span]
     for sign in (-1, 1):
-        points, strengths = [], []
-        for column in grad * sign:
-            y = np.flatnonzero((column[1:-1] > threshold) & (column[1:-1] > column[:-2])
-                               & (column[1:-1] >= column[2:])) + 1
-            if not y.size:
-                break
-            a, b = column[y-1], column[y+1]
-            if smooth:
-                # 平滑后宽梯度峰用抛物线插值，避免网点改变斜率。
-                line = y + span/2 + .5*(b-a)/(2*column[y]-a-b)
-            else:
-                a, b = np.maximum(a, 0), np.maximum(b, 0)
-                line = y + (b-a) / (a+b+column[y])
-            if not points:
-                points.append(line)
-                strengths.append(column[y])
-                continue
+        signed = grad * sign
+        inner = signed[:, 1:-1]
+        column, y = np.nonzero((inner > threshold) & (inner > signed[:, :-2]) & (inner >= signed[:, 2:]))
+        stops = np.searchsorted(column, np.arange(len(grad) + 1))
+        if not np.diff(stops).all():
+            yield None
+            continue
+        y += 1
+        a, peak, b = signed[column, y-1], signed[column, y], signed[column, y+1]
+        if smooth:
+            # 平滑后宽梯度峰用抛物线插值，避免网点改变斜率。
+            lines = y + span/2 + .5*(b-a)/(2*peak-a-b)
+        else:
+            a, b = np.maximum(a, 0), np.maximum(b, 0)
+            lines = y + (b-a) / (a+b+peak)
+        points, strengths = [lines[:stops[1]]], [peak[:stops[1]]]
+        for start, stop in zip(stops[1:-1], stops[2:]):
+            line = lines[start:stop]
             if len(points) == 1:
                 prediction = points[0]
             elif span == 1:
@@ -60,10 +61,7 @@ def _fit_edges(gray, span, threshold, *, smooth=False):
             lo, hi = np.maximum(idx-1, 0), np.minimum(idx, len(line)-1)
             nearest = np.where(abs(line[lo]-prediction) < abs(line[hi]-prediction), lo, hi)
             points.append(line[nearest])
-            strengths.append(column[y[nearest]])
-        if len(points) != len(grad):
-            yield None
-            continue
+            strengths.append(peak[start:stop][nearest])
         y = np.stack(points)
         x = np.arange(len(y)) - (len(y)-1)/2
         slope = (x[:, None] * y).sum(axis=0) / (x*x).sum()

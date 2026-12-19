@@ -20,6 +20,8 @@ ON_ACCENT = "#072521"
 TINT = "#194740"
 SELECT = "#225678"
 AMBER = "#ffcf83"
+NOTICE = "#4d3713"
+DONE = "#23695c"
 ERROR = "#ff9998"
 
 

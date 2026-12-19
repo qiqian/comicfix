@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -107,6 +108,8 @@ class DeferredUI(TestCase):
             self.wait(lambda: self.app.closed)
         # 关闭窗口无需等待在途预览，销毁临时书前要让线程释放文件和 Tk 引用。
         self.app.review.neighbor_pool.shutdown(wait=True)
+        self.app.review.join_pool.shutdown(wait=True)
+        self.app.review.ahead_pool.shutdown(wait=True)
         self.app.review.index_pool.shutdown(wait=True)
         self.app.review.pool.shutdown(wait=True)
         import gc
@@ -415,7 +418,7 @@ class DeferredUI(TestCase):
     def test_spacing_switches_use_cached_images_and_submit_only_after_redraw(self):
         window = self.pages
         # 缩略图刻意与实际尺寸不同，避免误把显示尺寸作为原图裁量。
-        def compare(path, spec):
+        def compare(path, spec, **_):
             image = Image.new("RGB", (8, 6), "red")
             image.info.update(prefer_trim=True, suggested_trim=[1, 2],
                               adjusted=Image.new("RGB", (9, 6), "green"),
@@ -464,7 +467,7 @@ class DeferredUI(TestCase):
 
     def test_manual_border_choice_follows_preview_and_resets_on_new_join(self):
         panel, window = self.app.review, self.pages
-        def compare(path, spec):
+        def compare(path, spec, **_):
             image = Image.new("RGB", (37, 30), "red")
             image.info.update(prefer_trim=True, untrimmed=Image.new("RGB", (40, 30), "green"))
             return image, image.size, [1, 2]
@@ -491,7 +494,7 @@ class DeferredUI(TestCase):
     def test_gap_and_manual_spacing_use_original_pixel_units_and_no_rereads(self):
         window = self.pages
 
-        def compare(path, spec):
+        def compare(path, spec, **_):
             # 横向没有可裁边，纵向同时有裁边上限与建议加缝。两种情况均应使用未裁原图加缝。
             vertical = spec["vertical"]
             image = Image.new("RGB", (10, 27) if vertical else (20, 15), "green")
@@ -683,6 +686,346 @@ class DeferredUI(TestCase):
         self.assertIn("新增黑色间距 28 像素", panel.details.get())
         self.assertTrue(panel.trim_button.instate(["disabled"]))
         self.assertEqual([image.size for image in panel.images[0]], [(20, 30), (20, 30)])
+
+    def test_sketch_is_marked_until_result_arrives(self):
+        window = self.pages
+        resume = Event()
+        self.addCleanup(resume.set)
+        real = spread.preview_join
+
+        def slow(*args, **kw):
+            self.assertTrue(resume.wait(6))
+            return real(*args, **kw)
+
+        with patch.object(spread, "preview_join", slow):
+            window.join_buttons[2, False].invoke()
+            self.wait(lambda: not window.redraw)
+            self.assertIn("正在计算", window.join_status["text"])
+            self.assertEqual(window.spread.size, (40, 30))
+            for control in (window.spacing_entry, window.spacing_plus, window.offset_entry, window.offset_plus,
+                            window.trim_auto, window.confirm_button):
+                self.assertTrue(control.instate(["disabled"]))
+            # 换向、放弃仍可用，不必等算完。
+            self.assertTrue(window.axis_buttons[True].instate(["!disabled"]))
+            self.assertTrue(window.discard_button.instate(["!disabled"]))
+            with patch.object(desktop, "fit_picture") as fit, patch.object(window, "draw_progress") as bar:
+                window.draw()
+                fit.assert_called_once_with(window.join_canvas, window.spread, dim=True)
+                bar.assert_called_once_with()
+            resume.set()
+            self.wait_for_preview()
+            self.assertIn("已算完，可手动调整", window.join_status["text"])
+            self.assertTrue(window.spacing_plus.instate(["!disabled"]))
+            self.assertTrue(window.offset_plus.instate(["!disabled"]))
+            with patch.object(desktop, "fit_picture") as fit, patch.object(window, "draw_progress") as bar:
+                window.draw()
+                fit.assert_called_once_with(window.join_canvas, window.spread, dim=False)
+                bar.assert_not_called()
+            # 手动调整不重新计算，状态保持已算完。
+            window.spacing_plus.invoke()
+            self.assertIn("已算完", window.join_status["text"])
+            self.wait_for_preview()
+
+    def test_progress_card_fits_any_canvas_and_moves(self):
+        window = self.pages
+        canvas = window.join_canvas
+        window.computing = True
+        self.addCleanup(setattr, window, "computing", False)
+        for width, height in ((900, 600), (420, 90), (200, 30), (30, 8), (1, 1)):
+            with self.subTest(size=(width, height)), \
+                    patch.object(canvas, "winfo_width", return_value=width), \
+                    patch.object(canvas, "winfo_height", return_value=height):
+                canvas.delete("all")
+                window.progress = None
+                window.draw_progress()
+                if not window.progress:
+                    self.assertLess(height, 30)
+                    self.assertFalse(canvas.find_all())
+                    continue
+                left, top, right, bottom = canvas.bbox("all")
+                self.assertGreaterEqual(left, 0)
+                self.assertLessEqual(right, width)
+                if height >= 90:
+                    self.assertGreaterEqual(top, 0)
+                    self.assertLessEqual(bottom, height)
+                if height == 600:
+                    texts = [canvas.itemcget(i, "text") for i in canvas.find_all() if canvas.type(i) == "text"]
+                    self.assertEqual(len(texts), 2)
+                    self.assertTrue(any("草图" in text for text in texts))
+                bar = window.progress[0]
+                with patch.object(desktop.time, "monotonic", side_effect=[0, .5]):
+                    window.move_progress()
+                    before = canvas.coords(bar)
+                    window.move_progress()
+                self.assertNotEqual(canvas.coords(bar), before)
+
+    def test_waiting_for_book_lock_is_shown_then_computed(self):
+        window = self.pages
+        lock = self.app.workspace.book(self.book)
+        lock.acquire()
+        try:
+            window.join_buttons[2, False].invoke()
+            self.wait(lambda: window.join_state == "blocked")
+            self.assertIn("等本书空闲", window.join_status["text"])
+            self.assertTrue(window.confirm_button.instate(["disabled"]))
+        finally:
+            lock.release()
+        self.wait_for_preview()
+        self.assertEqual(window.join_state, "done")
+
+    def test_same_join_is_computed_once_and_shown_without_sketch(self):
+        window = self.pages
+        with patch.object(spread, "preview_join", wraps=spread.preview_join) as detect:
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            first = window.spread
+            window.axis_buttons[True].invoke()
+            self.wait_for_preview()
+            self.assertEqual(detect.call_count, 2)
+            with patch.object(window, "sketch") as sketch:
+                window.axis_buttons[False].invoke()
+                self.assertNotEqual(window.join_state, "busy")
+                self.assertTrue(window.confirm_button.instate(["disabled"]))
+                self.wait_for_preview()
+                self.assertIs(window.spread, first)
+                window.discard_button.invoke()
+                window.join_buttons[2, False].invoke()
+                self.wait_for_preview()
+                self.assertIs(window.spread, first)
+                sketch.assert_not_called()
+            self.assertEqual(detect.call_count, 2)
+            # 换了角度就是另一组拼接。
+            window.discard_button.invoke()
+            window.turn(2)
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertEqual(detect.call_count, 3)
+            self.assertEqual(window.spec["angles"], [90, 0])
+
+    def test_failed_join_is_retried(self):
+        window = self.pages
+        with patch.object(spread, "preview_join", side_effect=ValueError("无法测量")):
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            self.assertIn("按原边拼接", window.join_status["text"])
+            self.assertEqual(window.spread.size, (40, 30))
+            self.assertFalse(window.computing)
+            self.assertIsNone(window.progress)
+        window.discard_button.invoke()
+        window.join_buttons[2, False].invoke()
+        self.wait_for_preview()
+        self.assertEqual(window.join_state, "done")
+
+    def test_rewritten_book_cannot_be_accepted_from_cached_preview(self):
+        window = self.pages
+        window.join_buttons[2, False].invoke()
+        self.wait_for_preview()
+        window.axis_buttons[True].invoke()
+        self.wait_for_preview()
+        stat = self.book.stat()
+        os.utime(self.book, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        with patch.object(window, "submit") as submit:
+            # 算好的横拼和没算过的换位都要认出原书已变。
+            for button in (window.axis_buttons[False], window.swap_button):
+                button.invoke()
+                self.wait(lambda: not window.detection and not window.redraw)
+                self.assertEqual(window.join_state, "stale")
+                self.assertIn("原书已变化", window.preview_title["text"])
+                self.assertEqual(window.spread.size, (40, 30))
+                self.assertTrue(window.confirm_button.instate(["disabled"]))
+                window.confirm()
+            submit.assert_not_called()
+        window.discard_button.invoke()
+        self.assertTrue(window.join_buttons[2, False].instate(["!disabled"]))
+
+    def test_slow_version_check_shows_waiting_state(self):
+        window = self.pages
+        window.join_buttons[2, False].invoke()
+        self.wait_for_preview()
+        shown = window.spread
+        window.axis_buttons[True].invoke()
+        self.wait_for_preview()
+        resume = Event()
+        self.addCleanup(resume.set)
+
+        def slow(path):
+            self.assertTrue(resume.wait(6))
+            return stamp(path)
+
+        with patch.object(desktop, "stamp", slow):
+            window.axis_buttons[False].invoke()
+            self.assertEqual(window.join_state, "done")
+            self.wait(lambda: window.computing)
+            self.assertEqual(window.join_state, "busy")
+            self.assertTrue(window.confirm_button.instate(["disabled"]))
+            resume.set()
+            self.wait_for_preview()
+        self.assertEqual(window.join_state, "done")
+        self.assertIs(window.spread, shown)
+
+    def test_oversized_join_is_not_announced_as_possible(self):
+        window = self.pages
+        with patch.object(spread, "MAX_PIXELS", 40*30 - 1):
+            window.join_buttons[2, False].invoke()
+            self.wait(lambda: not window.detection and not window.redraw)
+            self.assertIn("不能拼接", window.join_status["text"])
+            self.assertIn("过大", window.trim_status["text"])
+            self.assertTrue(window.confirm_button.instate(["disabled"]))
+
+    def test_status_does_not_invite_adjusting_while_stopping(self):
+        window = self.pages
+        window.join_buttons[2, False].invoke()
+        self.wait_for_preview()
+        self.app.review.buttons(False)
+        self.assertTrue(window.spacing_plus.instate(["disabled"]))
+        self.assertIn("暂不能调整", window.join_status["text"])
+        self.app.review.buttons(True)
+        self.assertTrue(window.spacing_plus.instate(["!disabled"]))
+        self.assertIn("可手动调整", window.join_status["text"])
+        # 停止期间才算完的也一样。
+        window.axis_buttons[True].invoke()
+        self.app.review.buttons(False)
+        self.wait(lambda: window.join_state == "done" and not window.redraw)
+        self.assertIn("暂不能调整", window.join_status["text"])
+        self.app.review.buttons(True)
+        self.assertIn("可手动调整", window.join_status["text"])
+
+    def test_book_is_released_while_join_is_computed(self):
+        window = self.pages
+        computing, resume = Event(), Event()
+        self.addCleanup(resume.set)
+        real = spread._fit_join
+
+        def slow(*args):
+            computing.set()
+            self.assertTrue(resume.wait(6))
+            return real(*args)
+
+        with patch.object(spread, "_fit_join", slow):
+            window.join_buttons[2, False].invoke()
+            self.wait(computing.is_set)
+            self.assertFalse(self.app.workspace.book(self.book).locked())
+            resume.set()
+            self.wait_for_preview()
+
+    def test_switching_back_restores_every_detail(self):
+        window = self.pages
+
+        def compare(path, spec, **_):
+            if spec["vertical"]:
+                return Image.new("RGB", (20, 60), "gray"), (20, 60), [0, 0]
+            image = Image.new("RGB", (33, 30), "red")
+            image.info.update(base_trim=True, gap=5, gap_color="black", spaced=Image.new("RGB", (38, 30), "green"),
+                              untrimmed=Image.new("RGB", (40, 30), "blue"))
+            return image, image.size, [3, 4]
+
+        def state():
+            window.trim_toggle.invoke()
+            uncut = window.spread
+            window.trim_toggle.invoke()
+            self.wait_for_preview()
+            return (window.spec, window.spread, uncut, window.spacing_entry.get(), window.offset_entry.get(),
+                    window.trim_status["text"], window.preview_title["text"], window.spacing_hint["text"])
+
+        with patch.object(spread, "preview_join", side_effect=compare) as detect:
+            window.join_buttons[2, False].invoke()
+            self.wait_for_preview()
+            before = state()
+            self.assertEqual(before[0]["gap"], 5)
+            for _ in range(2):
+                window.axis_buttons[True].invoke()
+                self.wait_for_preview()
+                window.axis_buttons[False].invoke()
+                self.wait_for_preview()
+                self.assertEqual(state(), before)
+            self.assertEqual(detect.call_count, 2)
+
+    def test_click_does_not_wait_for_joins_computed_ahead(self):
+        window = self.pages
+        running, resume = Event(), Event()
+        self.addCleanup(resume.set)
+        real = spread._fit_join
+
+        def slow(images, spec, max_side):
+            if not spec["vertical"]:
+                running.set()
+                self.assertTrue(resume.wait(6))
+            return real(images, spec, max_side)
+
+        with patch.object(spread, "_fit_join", side_effect=slow) as detect:
+            for order in ((2, 1), (1, 2)):
+                window.ahead.append(window.detect(window.join_spec(order, [0, 0], False), ahead=True))
+            self.wait(running.is_set)
+            # 没提前算的立即开始。
+            window.join_buttons[2, True].invoke()
+            self.wait_for_preview()
+            self.assertEqual(window.join_state, "done")
+            self.assertEqual(detect.call_count, 2)
+            # 还在排队的改为立即开始，不等前一组算完。
+            resume.set()
+            window.axis_buttons[False].invoke()
+            self.wait_for_preview()
+            window.swap_button.invoke()
+            self.wait_for_preview()
+            self.assertEqual(sum(not c.args[1]["vertical"] for c in detect.call_args_list), 2)
+
+    def test_suggested_join_is_ready_before_click(self):
+        panel, window = self.app.review, self.pages
+        book = self.another_book()
+        match = dict(first="1.png", second="2.png", names=["2.png", "1.png"], angles=[90, 270],
+                     vertical=True, score=.95, reason="试拼")
+        with self.app.workspace.use() as db:
+            db.finish(book, stamp(book), digest(book), "checked", Report(pages=5, review={}),
+                      pairs=pairscan.Result(digest(book), True, "default", [match],
+                                            order=[f"{i}.png" for i in range(5)]))
+        with patch.object(spread, "preview_join", wraps=spread.preview_join) as detect:
+            panel.load()
+            self.wait(lambda: not panel.busy and any(r.get("pair") for r in panel.rows))
+            row = next(r for r in panel.rows if r.get("pair"))
+            panel.table.selection_set(str(row["id"]))
+            self.wait(lambda: not panel.busy and panel.current["id"] == row["id"] and window.ahead
+                      and all(f.done() for f in window.ahead))
+            detect.assert_called_once()
+            self.assertIsNone(window.spread)  # 只在后台计算，不改变三页对照。
+            spec = detect.call_args.args[1]
+            with patch.object(window, "sketch") as sketch:
+                window.suggested_button.invoke()
+                self.wait_for_preview()
+                sketch.assert_not_called()
+            self.assertEqual({k: window.spec[k] for k in spec}, spec)
+            self.assertEqual((spec["names"], spec["angles"], spec["vertical"]), (["2.png", "1.png"], [90, 270], True))
+            detect.assert_called_once()
+
+    def test_hinted_direction_is_ready_on_both_sides(self):
+        panel, window = self.app.review, self.pages
+        with self.app.workspace.use() as db, db.guard, db.conn:
+            db.conn.execute("UPDATE questions SET precheck='manual',review_reason=? WHERE name='2.png'",
+                            ("检查拼接 · 可能横拼，人物跨出画面",))
+        with patch.object(spread, "preview_join", wraps=spread.preview_join) as detect:
+            panel.load()
+            self.wait(lambda: not panel.busy and any(r.get("review_reason") for r in panel.rows))
+            row = next(r for r in panel.rows if r.get("review_reason"))
+            panel.table.selection_set(str(row["id"]))
+            self.wait(lambda: not panel.busy and panel.current["id"] == row["id"] and len(window.ahead) == 2
+                      and all(f.done() for f in window.ahead))
+            self.assertEqual(sorted(tuple(c.args[1]["names"]) for c in detect.call_args_list),
+                             [("2.png", "1.png"), ("3.png", "2.png")])
+            for partner in (0, 2):
+                window.join_buttons[partner, False].invoke()
+                self.wait_for_preview()
+                window.discard_button.invoke()
+            self.assertEqual(detect.call_count, 2)
+
+    def test_leaving_row_cancels_joins_computed_ahead(self):
+        window = self.pages
+        waiting, plain = Mock(), Mock()
+        window.ahead[:] = [waiting, plain]
+        window.ahead_poll = window.win.after(60_000, self.fail)
+        window.clear()
+        waiting.cancel.assert_called_once_with()
+        plain.cancel.assert_called_once_with()
+        self.assertFalse(window.ahead)
+        self.assertIsNone(window.ahead_poll)
 
     def test_seam_error_can_only_submit_without_trim(self):
         window = self.pages

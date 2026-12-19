@@ -20,6 +20,8 @@ s 为沿缝斜率。单看一条线只能确定一条直线上的 (o, g)，不�
 原建议的位移照用时也这样检查，只是取有线条的那一截的中点。
 """
 
+from functools import lru_cache
+
 import numpy as np
 from scipy.ndimage import gaussian_filter, gaussian_filter1d, maximum_filter, minimum_filter1d, sobel
 
@@ -249,9 +251,43 @@ def _refine(grad, pos, slope, rows, window=1.6, max_error=.9, share=.7):
     return start, fitted, ok
 
 
+def _shear(band, at, t, length):
+    """band 各行按「斜率 × 行」错开 at + t 像素后取平均，返回各斜率在沿缝 length 处的均值。
+
+    中间量用双精度，每加一行舍入回单精度。这一运算次序决定末位，改动会让临界的线时有时无。
+    """
+    wide = band.astype(np.float64)
+    near, far = np.empty(length), np.empty(length)
+    out = np.zeros((len(at), length), np.float32)
+    for acc, starts, parts in zip(out, at, t):
+        for row, i, part in zip(wide, starts, parts):
+            np.multiply(row[i:i + length], 1 - part, out=near)
+            np.multiply(row[i + 1:i + 1 + length], part, out=far)
+            near += far
+            acc += near
+    out /= len(band)
+    return out
+
+
+def _shear_at(band, at, t, k, pos):
+    """与 _shear 相同，只算第 k 种斜率在 pos 处的值。"""
+    acc = np.zeros(len(k), np.float32)
+    for r, row in enumerate(band):
+        i, part = at[k, r] + pos, t[k, r]
+        acc += (1 - part) * row[i] + part * row[i + 1]
+    return acc / len(band)
+
+
 def _crossings(gray, start, depth, sigma):
     """用斜向叠加找跨缝直线，返回外推到第 0 行的位置、斜率、明暗极性、强度和两侧灰度。"""
-    smooth = gaussian_filter(gray[:start + depth + 6], (.6*sigma, sigma))
+    # 换一组条件复核时常在同一条带上重找一遍，按内容记住最近的结果。
+    rows = gray[:start + depth + 6]
+    return _find_crossings(rows.tobytes(), rows.dtype.str, rows.shape, start, depth, sigma)
+
+
+@lru_cache(maxsize=16)
+def _find_crossings(data, dtype, shape, start, depth, sigma):
+    smooth = gaussian_filter(np.frombuffer(data, dtype).reshape(shape), (.6*sigma, sigma))
     grad = np.zeros_like(smooth)
     grad[:, 1:-1] = (smooth[:, 2:] - smooth[:, :-2]) / 2
     band = grad[start:start + depth]
@@ -259,28 +295,21 @@ def _crossings(gray, start, depth, sigma):
     rows = np.arange(depth) - (depth - 1) / 2
     pad = int(np.ceil(abs(_SLOPES).max() * depth / 2)) + 2
     padded = np.pad(band, ((0, 0), (pad, pad)))
+    shift = _SLOPES[:, None] * rows
+    at = np.floor(shift).astype(int)
+    part = shift - at
+    at += pad
+    stack = _shear(padded, at, part, length)
     magnitude = np.abs(padded)
-    stack = np.empty((len(_SLOPES), length), np.float32)
-    total = np.empty((len(_SLOPES), length), np.float32)
-    for i, s in enumerate(_SLOPES):
-        acc = np.zeros(length, np.float32)
-        acc_abs = np.zeros(length, np.float32)
-        for r in range(depth):
-            shift = s * rows[r]
-            f = int(np.floor(shift))
-            t = shift - f
-            at = pad + f
-            acc += (1-t) * padded[r, at:at + length] + t * padded[r, at + 1:at + 1 + length]
-            acc_abs += (1-t) * magnitude[r, at:at + length] + t * magnitude[r, at + 1:at + 1 + length]
-        stack[i] = acc / depth
-        total[i] = acc_abs / depth
     middle = smooth[start + depth // 2]
     p = np.arange(length, dtype=np.float32)
     found = []
     for sign in (1, -1):
         v = stack * sign
-        peak = (v == maximum_filter(v, size=(3, 5), mode="nearest")) & (v > _THRESHOLD) & (v > _COHERENCE * total)
-        si, pi = np.nonzero(peak)
+        si, pi = np.nonzero((v == maximum_filter(v, size=(3, 5), mode="nearest")) & (v > _THRESHOLD))
+        # 相干度只需在少数候选处核对。
+        ok = v[si, pi] > _COHERENCE * _shear_at(magnitude, at, part, si, pi)
+        si, pi = si[ok], pi[ok]
         last = v.shape[0] - 1
         ds = _parabolic(v[np.clip(si - 1, 0, last), pi], v[si, pi], v[np.clip(si + 1, 0, last), pi])
         dp = _parabolic(v[si, np.clip(pi - 1, 0, length - 1)], v[si, pi], v[si, np.clip(pi + 1, 0, length - 1)])
@@ -292,7 +321,10 @@ def _crossings(gray, start, depth, sigma):
         found.append((pos - slope * (start + (depth - 1) / 2), slope, np.full(si.size, sign, np.int8),
                       v[si, pi], np.interp(pos - 4, p, middle), np.interp(pos + 4, p, middle)))
     y, s, polarity, weight, low, high = (np.concatenate(x) for x in zip(*found))
-    return dict(y=y, s=s, polarity=polarity, weight=weight, low=low, high=high)
+    lines = dict(y=y, s=s, polarity=polarity, weight=weight, low=low, high=high)
+    for x in lines.values():
+        x.flags.writeable = False
+    return lines
 
 
 def _pairs(a, b, offsets=_OFFSETS):

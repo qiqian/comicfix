@@ -318,35 +318,90 @@ class Zoom:
         self.draw(sum(self.canvas.xview())/2, sum(self.canvas.yview())/2)
 
 
-def fit_picture(canvas, image):
+def fit_picture(canvas, image, *, dim=False):
     w, h = canvas.winfo_width(), canvas.winfo_height()
     ratio = min(max(1, w-14)/image.width, max(1, h-14)/image.height)
     size = tuple(max(1, round(x*ratio)) for x in image.size)
-    photo = ImageTk.PhotoImage(image.resize(size, Image.Resampling.LANCZOS), master=canvas)
+    shown = image.resize(size, Image.Resampling.LANCZOS)
+    if dim:
+        shown = shown.point(lambda v: v * 2 // 5)
+    photo = ImageTk.PhotoImage(shown, master=canvas)
     canvas.create_image(w/2, h/2, image=photo)
     return photo
 
 
-def book_preview(pool, workspace, path, read, *args):
-    """在独立预览线程等书锁。换页、放弃预览和关闭窗口都可以取消等待。"""
+def book_preview(pool, workspace, path, read, *args, release=False):
+    """在独立预览线程等书锁。换页、放弃预览和关闭窗口都可以取消等待。
+
+    release 表示 read 读完原书会调用 loaded 提前还锁，之后的计算不挡同书的写回和其他预览。
+    """
     result = Future()
+    result.blocked = False  # 书锁被写回、扫描或其他读取占着，供窗口说明在等什么。
     lock = workspace.book(path)
 
     def run():
         while not result.cancelled():
             if not lock.acquire(timeout=.15):
+                result.blocked = True
                 continue
+            held = True
+
+            def loaded():
+                nonlocal held
+                if held:
+                    held = False
+                    lock.release()
+
             try:
                 if result.set_running_or_notify_cancel():
-                    result.set_result(read(*args))
+                    result.set_result(read(*args, **({"loaded": loaded} if release else {})))
             except Exception as exc:
                 result.set_exception(exc)
             finally:
-                lock.release()
+                loaded()
             return
 
     pool.submit(run)
     return result
+
+
+def finished(future):
+    """已经算出结果，可以直接显示。"""
+    return future.done() and not future.cancelled() and future.exception() is None
+
+
+class JoinPreviews:
+    """一次三页对照里算过的拼接。两页、朝向和位置都相同时只算一次，来回切换直接取用。"""
+    LIMIT = 4
+
+    def __init__(self, pool, ahead_pool, workspace, path):
+        self.pool, self.ahead_pool, self.workspace, self.path = pool, ahead_pool, workspace, path
+        self.futures = {}
+
+    def __call__(self, spec, *, ahead=False):
+        key = tuple(spec["names"]), tuple(spec["angles"]), bool(spec["vertical"]), spec["stamp"]
+        future = self.futures.pop(key, None)
+        if future and not ahead:
+            # 提前计算还在排队就撤下来，改为立即开始。已经开始或算完的不受影响。
+            future.cancel()
+        if future is None or future.done() and not finished(future):
+            future = book_preview(self.ahead_pool if ahead else self.pool, self.workspace, self.path,
+                                  spread.preview_join, self.path, spec, release=True)
+        self.futures[key] = future
+        if len(self.futures) > self.LIMIT:
+            del self.futures[next(iter(self.futures))]
+        return self.recheck(future, spec["stamp"]) if finished(future) and not ahead else future
+
+    def recheck(self, future, signature):
+        """算好的画面马上可用，但原书可能已被改写。核对版本要访问书库所在的网络盘，放在后台。"""
+        def check():
+            if stamp(self.path) != signature:
+                raise spread.BookChanged("原书已变化，请重新打开前后页")
+            return future.result()
+
+        checked = self.pool.submit(check)
+        checked.image = future.result()[0]
+        return checked
 
 
 def load_neighbors(workspace, path, name, signature):
@@ -443,6 +498,14 @@ def _fit_popup(win, *, opening=False, trim=False):
 class PageComparison:
     """待处理和历史弹窗共用。下标始终是上、当、下，阅读方向只改变布局。"""
     PAGES = ("上一页", "当前页", "下一页")
+    JOIN_STATES = {
+        "busy": ("正在计算拼接…", theme.AMBER, theme.NOTICE),
+        "blocked": ("等本书空闲再计算…", theme.AMBER, theme.NOTICE),
+        "done": ("✓ 已算完，可手动调整", theme.TEXT, theme.DONE),
+        "failed": ("没算出来，按原边拼接", theme.AMBER, theme.NOTICE),
+        "refused": ("图太大，不能拼接", theme.AMBER, theme.NOTICE),
+        "stale": ("本书已更新，预览作废", theme.AMBER, theme.NOTICE),
+    }
 
     def __init__(self, win, *, order_host=None, on_order=None):
         self.win = win
@@ -451,6 +514,8 @@ class PageComparison:
         self.enabled = False
         self.future = self.submit = self.detect = None
         self.detection = self.detection_poll = None
+        self.computing = False
+        self.join_state = self.progress = None
         self.spacing_choice = self.spacing_views = None
         self.trim_enabled = True
         self.uncut_view = None
@@ -587,12 +652,19 @@ class PageComparison:
 
     def make_preview(self):
         self.preview_pane = frame = ttk.Frame(self.win)
-        self.preview_title = ttk.Label(frame, width=1, anchor="center", padding=3 if self.inline else 7,
+        header = ttk.Frame(frame)
+        # 算没算完固定显示在左上角。各状态等宽，切换时右边的标题不会跟着挪动。
+        self.join_status = ttk.Label(header, width=19, anchor="center", padding=3 if self.inline else 7)
+        self.join_status.pack(side="left")
+        self.show_state("busy")
+        self.preview_title = ttk.Label(header, width=1, anchor="center", padding=3 if self.inline else 7,
                                        foreground=theme.ACCENT, background=theme.TINT)
+        self.preview_title.pack(side="left", fill="x", expand=True)
         self.join_canvas = tk.Canvas(frame, bg=theme.CANVAS, width=1, height=1,
                                      highlightthickness=0, cursor="hand2")
         self.join_canvas.bind("<Configure>", self.resize)
-        self.join_canvas.bind("<Button-1>", lambda e: Zoom(self.win, self.spread, "拼接预览"))
+        self.join_canvas.bind("<Button-1>", lambda e: Zoom(
+            self.win, self.spread, "拼接草图（还没算完）" if self.computing else "拼接预览"))
         padding = (3, 2) if self.inline else (8, 6)
         actions = ttk.Frame(frame, padding=(4, 2) if self.inline else (6, 5))
         actions.columnconfigure(3, weight=1)
@@ -649,7 +721,7 @@ class PageComparison:
         # pack 先为操作区留位置，再让图像使用剩余高度。
         footer.pack(side="bottom", fill="x")
         actions.pack(side="bottom", fill="x")
-        self.preview_title.pack(fill="x")
+        header.pack(fill="x")
         self.join_canvas.pack(fill="both", expand=True)
 
     def layout_preview(self, event):
@@ -660,11 +732,11 @@ class PageComparison:
         else:
             self.options.grid_configure(row=0, column=3, columnspan=1)
 
-    def resize(self, event=None):
+    def resize(self, event=None, *, delay=60):
         if self.redraw:
             self.win.after_cancel(self.redraw)
         self.update_controls()
-        self.redraw = self.win.after(60, self.draw)
+        self.redraw = self.win.after(delay, self.draw)
 
     def page_title(self, i):
         return self.PAGES[i] + "  ·  " + clockwise_label(self.angles[i])
@@ -691,6 +763,9 @@ class PageComparison:
         for button in (*self.axis_buttons.values(), self.swap_button,
                        self.rotate_spread_button, self.discard_button):
             button.configure(state="normal" if self.enabled and self.spread else "disabled")
+        if self.join_state == "done":
+            # 安全停止期间全部按钮禁用，不能仍说可以调整。
+            self.join_status.configure(text=self.JOIN_STATES["done"][0] if self.enabled else "✓ 已算完，暂不能调整")
         adjustable = self.enabled and self.spacing_views
         self.trim_toggle.configure(text="关闭裁边" if self.trim_enabled else "开启裁边",
                                    state="normal" if adjustable and self.uncut_view else "disabled")
@@ -724,6 +799,7 @@ class PageComparison:
         self.resize()
         if self.inline and (self.review.current.get("pair") or join_check(self.review.current)):
             self.review.preview_labels()
+            self.plan_ahead()
 
     def turn(self, index):
         if self.enabled and self.images[index] and not self.spread and not self.reserved(index):
@@ -775,22 +851,23 @@ class PageComparison:
         self.spread_angle = (self.spread_angle + 90) % 360
         self.compose()
 
+    def join_spec(self, order, angles, vertical):
+        return dict(names=[self.pages.names[i] for i in order], angles=list(angles), vertical=vertical,
+                    stamp=self.signature)
+
     def compose(self, *, offset_choice=None):
         self.cancel_detection()
         self.offset_choice = offset_choice
-        self.spec = None
         self.confirm_button.configure(state="disabled")
-        images, sizes, angles, names, labels = [], [], [], [], []
+        sizes, angles, labels = [], [], []
         for i in self.pair:
             angle = (self.angles[i] + self.spread_angle) % 360
             angles.append(angle)
-            names.append(self.pages.names[i])
             labels.append(f"{self.PAGES[i]} {clockwise_label(angle)}")
             size = self.pages.sizes[i]
             sizes.append(size[::-1] if angle % 180 else size)
-            image = self.images[i]
-            images.append(image.rotate(-self.spread_angle, expand=True) if self.spread_angle else image)
-        self.spec = dict(names=names, angles=angles, vertical=self.vertical, stamp=self.signature)
+        self.spec = self.join_spec(self.pair, angles, self.vertical)
+        self.sizes = sizes
         self.first_extent = sizes[0][int(self.vertical)]
         self.cross_lengths = tuple(size[1-int(self.vertical)] for size in sizes)
         for active, button in self.axis_buttons.items():
@@ -800,20 +877,46 @@ class PageComparison:
         self.offset_minus.configure(text="←" if self.vertical else "↑")
         self.offset_plus.configure(text="→" if self.vertical else "↓")
         first, second = ("上", "下") if self.vertical else ("左", "右")
-        self.heading = f"拼接预览    ·    {first}侧 {labels[0]}    |    {second}侧 {labels[1]}"
-        # 先用现有缩略图响应换向、换位。后台只读选中两页，按实际旋转方向和原始尺寸计算接缝。
-        image, size = neighbors.spread_preview(images, sizes, self.vertical)
-        self.show_result(image, size)
+        self.heading = f"{first}侧 {labels[0]}  |  {second}侧 {labels[1]}"
         self.spacing_text.set("")
         self.offset_text.set("")
         self.spacing_hint.configure(text="接受后书中只保留拼接页。")
-        self.trim_status.configure(text="正在比较接缝…", foreground=theme.SECONDARY)
         try:
+            # 后台只读选中两页，按实际旋转方向和原始尺寸计算接缝。
             self.detection = self.detect(self.spec)
         except Exception as error:
             self.trim_failed(error)
             return
-        self.detection_poll = self.win.after(40, self.check_detection, self.detection)
+        ready = self.detection.result()[0] if finished(self.detection) else getattr(self.detection, "image", None)
+        if ready:
+            # 已经算好，核对过版本就显示最终画面，不再闪一下草图。
+            self.spread = ready
+            self.update_controls()
+            self.grace = time.monotonic() + .2
+        else:
+            self.show_sketch()
+        self.detection_poll = self.win.after(1, self.check_detection, self.detection)
+
+    def show_sketch(self):
+        # 先用现有缩略图响应换向、换位。压暗并盖上进度，免得把草图当成结果。
+        self.computing = True
+        self.show_state("busy")
+        self.show_result(*self.sketch())
+        self.trim_status.configure(text="算完后可调整间距和位移", foreground=theme.AMBER)
+
+    def sketch(self):
+        """按现有缩略图直接相接，未去白边、未对齐。"""
+        images = [self.images[i] for i in self.pair]
+        if self.spread_angle:
+            images = [image.rotate(-self.spread_angle, expand=True) for image in images]
+        return neighbors.spread_preview(images, self.sizes, self.vertical)
+
+    def show_state(self, state):
+        if state != self.join_state:
+            self.join_state = state
+            text, color, background = self.JOIN_STATES[state]
+            self.join_status.configure(text=text, foreground=color, background=background)
+            return True
 
     def show_result(self, image, size):
         # 重绘完成前仍可能看到上一张图，不允许按已切换的新参数确认。
@@ -822,10 +925,12 @@ class PageComparison:
         if not self.spacing_valid:
             self.trim_status.configure(text="拼接图过大，请减小间距或偏移", foreground=theme.AMBER)
         self.spread = image
-        self.preview_title.configure(text=f"{self.heading}    ·    {size[0]} × {size[1]} 像素")
+        self.preview_title.configure(text=f"{self.heading}  ·  {size[0]} × {size[1]}")
         self.resize()
 
     def cancel_detection(self):
+        self.computing = False
+        self.progress = None
         self.spacing_views = self.uncut_view = None
         self.spacing_valid = True
         if self.detection_poll:
@@ -836,11 +941,23 @@ class PageComparison:
             self.detection = None
 
     def trim_failed(self, error):
-        # 保留已显示的未裁预览；原书的版本与相邻关系仍由提交路径核验。
+        # 显示未裁的草图；原书的版本与相邻关系仍由提交路径核验。
+        if not self.computing:
+            self.show_result(*self.sketch())
+        self.computing = False
         self.spacing_text.set("0")
         self.offset_text.set("0")
-        self.trim_status.configure(text="检测失败，保留原边（裁 0 像素）" if self.spacing_valid else "拼接图过大",
-                                   foreground=theme.AMBER)
+        state, status = "failed", "检测失败，保留原边（裁 0 像素）"
+        if isinstance(error, spread.BookChanged):
+            # 按旧版本提交一定会被退回，不再让人接受。
+            self.spec = None
+            state, status = "stale", "请重新打开前后页"
+        elif not self.spacing_valid:
+            state, status = "refused", "拼接图过大"
+        self.show_state(state)
+        self.trim_status.configure(text=status, foreground=theme.AMBER)
+        if state != "failed":
+            self.spacing_hint.configure(text="")
         self.preview_title.configure(text=f"无法检查接缝    ·    {error}")
         self.resize()
 
@@ -848,7 +965,17 @@ class PageComparison:
         if future is not self.detection:
             return
         if not future.done():
-            self.detection_poll = self.win.after(50, self.check_detection, future)
+            if not self.computing:
+                # 正在核对原书版本，通常几毫秒就好。网络盘迟迟没有回应时才显示等待状态。
+                if time.monotonic() < self.grace:
+                    self.detection_poll = self.win.after(5, self.check_detection, future)
+                    return
+                self.show_sketch()
+            waiting = getattr(future, "blocked", False) and not future.running()
+            if self.show_state("blocked" if waiting else "busy") and self.progress:
+                self.resize(delay=1)
+            self.move_progress()
+            self.detection_poll = self.win.after(25, self.check_detection, future)
             return
         # 换向、交换、退出都会撤销旧轮询，只有当前组合可以更新预览和提交参数。
         self.detection = self.detection_poll = None
@@ -857,11 +984,14 @@ class PageComparison:
         except Exception as error:
             self.trim_failed(error)
             return
+        self.computing = False
+        self.show_state("done")
         # 白边先裁，间距 0 对应裁后贴合；无白边时从原图微调。裁量和间距均按原图像素计。
         axis = int(self.vertical)
         base_size = list(size)
+        # 同一结果切换回来时还要再用，只读取附带的缩略图，不从中取走。
         if any(trim):
-            original = image.info.pop("untrimmed", self.spread)
+            original = image.info.get("untrimmed") or self.sketch()[0]
             uncut_size = list(size)
             uncut_size[axis] += sum(trim)
             self.uncut_view = original, tuple(uncut_size), [0, 0]
@@ -887,9 +1017,9 @@ class PageComparison:
         self.trim_hint = hint
         self.trim_min = self.spacing_min
         self.recommended = self.spacing_min if image.info.get("prefer_trim") else 0
-        adjusted = image.info.pop("adjusted", None)
-        suggested = image.info.pop("suggested_trim", None)
-        spaced = image.info.pop("spaced", None)
+        adjusted = image.info.get("adjusted")
+        suggested = image.info.get("suggested_trim")
+        spaced = image.info.get("spaced")
         gap = image.info.get("gap", 0)
         self.gap_color = image.info.get("gap_color", "black")
         if gap and spaced is not None:
@@ -903,6 +1033,9 @@ class PageComparison:
             adjusted_size[axis] -= sum(suggested)
             self.spacing_views[self.recommended] = adjusted, tuple(adjusted_size), list(suggested)
         self.apply_trim_mode()
+        if "join" in self.photos:
+            # 画布已经排好版，不必等防抖，算完立即换上最终画面。
+            self.resize(delay=1)
 
     def toggle_trim(self):
         if self.enabled and self.spacing_views and self.uncut_view:
@@ -1076,16 +1209,64 @@ class PageComparison:
             self.submit(self, spec)
 
     def draw(self):
-        self.redraw = None
+        self.redraw = self.progress = None
         self.photos.clear()
         if self.spread:
             self.join_canvas.delete("all")
-            self.photos["join"] = fit_picture(self.join_canvas, self.spread)
+            self.photos["join"] = fit_picture(self.join_canvas, self.spread, dim=self.computing)
+            if self.computing:
+                self.draw_progress()
             if self.enabled and self.spec and not self.detection and self.spacing_valid:
                 self.confirm_button.configure(state="normal")
             return
         for i in range(3):
             self.draw_page(i)
+
+    def draw_progress(self):
+        """草图上盖一块说明和来回移动的进度条。画布太矮时只留进度条。"""
+        canvas = self.join_canvas
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        unit = canvas.winfo_fpixels("1p")
+        width = min(w - 8*unit, 330*unit)
+        if width < 40*unit or h < 10*unit:
+            return
+        title, detail = "正在计算拼接", "正在去白边、对齐、调间距。"
+        ending = "底下只是草图，算完会自动换成最终画面，之后可以手动调整。"
+        if self.join_state == "blocked":
+            title, detail = "正在等本书空闲", "同书的写回、扫描或读取结束后自动计算。"
+            if not self.inline:
+                # 待处理里的三页对照会随写回自动刷新，独立窗口不会。
+                ending = "底下只是草图。如果本书被改写，要重新打开前后页。"
+        lines = []
+        top = h/2
+        for text, size, color in ((title, 15, theme.AMBER), (f"{detail}\n{ending}", 10, theme.TEXT)):
+            item = canvas.create_text(w/2, top, text=text, anchor="n", justify="center", fill=color,
+                                      width=width - 28*unit, font=("Microsoft YaHei UI", size))
+            lines.append(item)
+            top = canvas.bbox(item)[3] + 8*unit
+        # 先排好再整体居中。放不下时从说明开始去掉。
+        while lines and top - h/2 + 30*unit > h:
+            top = canvas.bbox(lines[-1])[1]
+            canvas.delete(lines.pop())
+        shift = -(top - h/2 + 4*unit) / 2
+        for item in lines:
+            canvas.move(item, 0, shift)
+        x, y, bar = w/2 - width/2 + 14*unit, top + shift + 2*unit, 4*unit
+        card = canvas.create_rectangle(w/2 - width/2, h/2 + shift - 12*unit, w/2 + width/2, y + bar + 12*unit,
+                                       fill=theme.PANEL, outline=theme.AMBER, width=max(1, round(unit)))
+        for item in lines:
+            canvas.tag_raise(item, card)
+        length = width - 28*unit
+        canvas.create_rectangle(x, y, x + length, y + bar, fill=theme.WELL, width=0)
+        item = canvas.create_rectangle(x, y, x, y + bar, fill=theme.AMBER, width=0)
+        self.progress = item, x, y, length, bar
+        self.move_progress()
+
+    def move_progress(self):
+        if self.progress:
+            item, x, y, length, bar = self.progress
+            place = abs(time.monotonic() * .8 % 2 - 1) * length * .7
+            self.join_canvas.coords(item, x + place, y, x + place + length * .3, y + bar)
 
     def draw_page(self, index):
         # 试转时立即重绘这一页，避免连点时标题和图像短暂显示不同的方向。
@@ -1146,10 +1327,12 @@ class PageTrial:
 
 class InlinePages(PageComparison):
     """待办选择锚定不变，箭头按屏幕左右移动三页对照。"""
+    AHEAD_DELAY = 150  # 快速翻列表时不为一闪而过的记录计算。
 
     def __init__(self, review, host, order_host):
         self.review = review
         self.move_future = self.move_poll = None
+        self.ahead, self.ahead_poll = [], None
         self.trial_angles = {}
         super().__init__(host, order_host=order_host,
                          on_order=lambda rtl: review.set_order(review.current, rtl))
@@ -1217,6 +1400,11 @@ class InlinePages(PageComparison):
         if self.move_future:
             self.move_future.cancel()
         self.move_future = self.move_poll = None
+        if self.ahead_poll:
+            self.win.after_cancel(self.ahead_poll)
+        self.ahead_poll = None
+        while self.ahead:
+            self.ahead.pop().cancel()
         self.trial_angles.clear()
         super().clear()
 
@@ -1336,6 +1524,29 @@ class InlinePages(PageComparison):
         if set(order) not in ({0, 1}, {1, 2}) or any(not self.images[i] or self.reserved(i) for i in order):
             return ()
         return order
+
+    def plan_ahead(self):
+        """停在有拼接建议的记录上时，趁用户看图提前算好，点预览直接出最终画面。"""
+        if self.pages and self.submit:
+            self.ahead_poll = self.win.after(self.AHEAD_DELAY, self.compute_ahead)
+
+    def compute_ahead(self):
+        self.ahead_poll = None
+        if not self.enabled or not self.pages or self.spread or self.move_future or self.review.app.closing:
+            return
+        specs = []
+        if order := self.suggested_order():
+            pair = self.review.current["pair"]
+            specs.append(self.join_spec(order, pair["angles"], pair["vertical"]))
+        elif not self.shifted and not self.reserved(1):
+            # 复核已指明方向时，高亮的就是两侧这个方向的预览按钮。
+            vertical = check_axis(join_check(self.review.current), self.angles[1])
+            for i in (0, 2):
+                if vertical is not None and self.images[i] and not self.reserved(i):
+                    order = sorted((1, i), reverse=self.rtl and not vertical)
+                    specs.append(self.join_spec(order, [self.angles[k] for k in order], vertical))
+        for spec in specs:
+            self.ahead.append(self.detect(spec, ahead=True))
 
     def dismiss_pair(self):
         if self.review.deferred_list:
@@ -1609,6 +1820,10 @@ class Review:
         self.order_future = None
         self.order_skipped = set()
         self.neighbor_pool = ThreadPoolExecutor(max_workers=1)
+        # 拼接计算不占用读邻页的线程。一组还没算完就换到另一组时也不用排队。
+        self.join_pool = ThreadPoolExecutor(max_workers=3)
+        # 提前计算逐个进行，不和用户点开的预览抢线程。
+        self.ahead_pool = ThreadPoolExecutor(max_workers=1)
         self.neighbor_window = None
         self.trim_window = None
         self.preview_stamp = None
@@ -2626,8 +2841,7 @@ class Review:
             future = book_preview(self.neighbor_pool, self.app.workspace, path,
                                   load_neighbors, self.app.workspace, path, name, self.preview_stamp)
 
-        def detect(spec):
-            return book_preview(self.neighbor_pool, self.app.workspace, path, spread.preview_join, path, spec)
+        detect = JoinPreviews(self.join_pool, self.ahead_pool, self.app.workspace, path)
 
         def submit(window, spec):
             if self.app.closing:
@@ -3015,6 +3229,8 @@ class App:
         if self.review.trim_window:
             self.review.trim_window.close()
         self.review.neighbor_pool.shutdown(wait=False, cancel_futures=True)
+        self.review.join_pool.shutdown(wait=False, cancel_futures=True)
+        self.review.ahead_pool.shutdown(wait=False, cancel_futures=True)
         if self.bridge:
             self.bridge.stop()
         self.worker.stop()
